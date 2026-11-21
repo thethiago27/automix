@@ -1,0 +1,76 @@
+"""Motor DSP de estúdio do AutoMix."""
+
+from .crossover import (
+    LR4ThreeBandFilter,
+    apply_3band_isolator,
+    apply_isolator_allpass,
+    design_lr4_3band,
+    split_3band,
+)
+from .effects import (
+    apply_effect_clip,
+    apply_track_effects,
+    effect_beat_repeat,
+    effect_echo_out,
+    effect_eq_kill,
+    effect_filter_sweep,
+    effect_flanger,
+    effect_reverb_wash,
+    effect_vinyl_brake,
+)
+from .filters import dj_color_filter, svf_filter
+from .mastering import (
+    crossfade_gains,
+    measure_lufs,
+    measure_true_peak_db,
+    normalize_loudness,
+    true_peak_limiter,
+)
+from .stretch import (
+    ensure_stereo,
+    estimate_alignment_lag,
+    extract_segment,
+    fit_length,
+    refine_kick_phase,
+    shift_audio,
+    take_samples,
+    tempo_ramp_output_times,
+    tempo_ramp_source_times,
+    time_stretch_constant,
+    warp_to_tempo_ramp,
+)
+
+__all__ = [
+    "LR4ThreeBandFilter",
+    "apply_3band_isolator",
+    "apply_effect_clip",
+    "apply_isolator_allpass",
+    "apply_track_effects",
+    "crossfade_gains",
+    "design_lr4_3band",
+    "dj_color_filter",
+    "effect_beat_repeat",
+    "effect_echo_out",
+    "effect_eq_kill",
+    "effect_filter_sweep",
+    "effect_flanger",
+    "effect_reverb_wash",
+    "effect_vinyl_brake",
+    "ensure_stereo",
+    "estimate_alignment_lag",
+    "extract_segment",
+    "fit_length",
+    "measure_lufs",
+    "measure_true_peak_db",
+    "normalize_loudness",
+    "refine_kick_phase",
+    "shift_audio",
+    "split_3band",
+    "svf_filter",
+    "take_samples",
+    "tempo_ramp_output_times",
+    "tempo_ramp_source_times",
+    "time_stretch_constant",
+    "true_peak_limiter",
+    "warp_to_tempo_ramp",
+]

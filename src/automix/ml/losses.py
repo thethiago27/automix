@@ -1,0 +1,139 @@
+"""Função de perda psicoacústica composta para otimização DDSP e treino da rede neural DJ."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+
+from ..domain import TransitionStyle
+from .ddsp_mixer import DecodedCurves, TransitionContext
+
+
+@dataclass(frozen=True)
+class LossWeights:
+    loudness: float = 2.4
+    bass_clash: float = 3.8
+    vocal_clash: float = 4.2
+    spectral_masking: float = 1.4
+    smoothness: float = 1.2
+    band_balance: float = 0.9
+    filter_reg: float = 0.35
+
+
+def weights_for_style(style: TransitionStyle) -> LossWeights:
+    """Ajusta os pesos psicoacústicos conforme a intenção musical do estilo DJ."""
+    if style == "bass_swap":
+        return LossWeights(
+            loudness=2.5, bass_clash=5.0, vocal_clash=4.0, spectral_masking=1.3, smoothness=1.0, filter_reg=0.8,
+        )
+    if style == "eq_blend":
+        return LossWeights(
+            loudness=2.8, bass_clash=3.6, vocal_clash=4.2, spectral_masking=1.8, smoothness=1.8, filter_reg=0.9,
+        )
+    if style == "filter_sweep":
+        return LossWeights(
+            loudness=2.2, bass_clash=3.5, vocal_clash=3.8, spectral_masking=1.5, smoothness=1.3, filter_reg=0.08,
+        )
+    if style == "echo_out":
+        return LossWeights(
+            loudness=1.8, bass_clash=4.0, vocal_clash=4.5, spectral_masking=1.6, smoothness=0.9, filter_reg=0.25,
+        )
+    if style == "stem_vocal_bridge":
+        return LossWeights(
+            loudness=2.4, bass_clash=4.5, vocal_clash=5.5, spectral_masking=1.4, smoothness=1.4, filter_reg=0.5,
+        )
+    if style == "drop_swap":
+        return LossWeights(
+            loudness=2.6, bass_clash=5.2, vocal_clash=4.0, spectral_masking=1.8, smoothness=0.5, filter_reg=0.4,
+        )
+    # vinyl_brake_cut
+    return LossWeights(
+        loudness=1.5, bass_clash=4.5, vocal_clash=4.5, spectral_masking=1.8, smoothness=0.4, filter_reg=0.3,
+    )
+
+
+class PsychoacousticMixLoss(nn.Module):
+    """Avalia a qualidade de engenharia de som de uma transição de forma 100% diferenciável."""
+
+    def __init__(self, weights: LossWeights | None = None):
+        super().__init__()
+        self.w = weights or LossWeights()
+
+    def forward(
+        self,
+        ctx: TransitionContext,
+        curves: DecodedCurves,
+        mix: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        t = ctx.low_a.shape[1]
+        u = torch.linspace(0.0, 1.0, t, device=ctx.low_a.device, dtype=ctx.low_a.dtype).unsqueeze(0)
+
+        # 1. Continuidade de Loudness (log-energia para refletir percepção em dB!)
+        target_loud = (1.0 - u) * mix["ref_a_loud"] + u * mix["ref_b_loud"]
+        eps = 1e-4
+        log_mix = torch.log(mix["mix_loud"] + eps)
+        log_ref = torch.log(target_loud + eps)
+        l_loud = torch.mean((log_mix - log_ref) ** 2)
+
+        # 2. Penalidade de Choque de Grave (Bass Clash): nunca somar dois kicks/sub-basses!
+        bass_norm = torch.mean(ctx.low_a + ctx.low_b, dim=1, keepdim=True) + eps
+        l_bass = torch.mean(torch.sqrt(mix["p_low_a"] * mix["p_low_b"] + 1e-9) / bass_norm)
+
+        # 3. Penalidade de Choque Vocal (Vocal Clash): evita duas vozes cantando juntas!
+        l_vocal = torch.mean(torch.sqrt(mix["p_voc_a"] * mix["p_voc_b"] + 1e-9))
+
+        # 4. Mascaramento Espectral & Tensão Harmônica (Tonnetz):
+        # Quanto maior a distância harmônica Tonnetz entre A e B, maior o custo de sobrepor médios/agudos
+        harm_weight = 1.0 + 2.5 * ctx.tonnetz_dist
+        mid_norm = torch.mean(ctx.mid_a + ctx.mid_b, dim=1, keepdim=True) + eps
+        high_norm = torch.mean(ctx.high_a + ctx.high_b, dim=1, keepdim=True) + eps
+        mid_overlap = torch.sqrt(mix["p_mid_a"] * mix["p_mid_b"] + 1e-9) / mid_norm
+        high_overlap = torch.sqrt(mix["p_high_a"] * mix["p_high_b"] + 1e-9) / high_norm
+        l_mask = torch.mean(harm_weight * (0.7 * mid_overlap + 0.3 * high_overlap))
+
+        # 5. Equilíbrio Espectral por Banda (evita buraco total de grave ou excesso de agudo no meio)
+        target_low = (1.0 - u) * ctx.low_a + u * ctx.low_b
+        target_mid = (1.0 - u) * ctx.mid_a + u * ctx.mid_b
+        target_high = (1.0 - u) * ctx.high_a + u * ctx.high_b
+        l_bal = (
+            torch.mean((torch.log(mix["mix_low"] + eps) - torch.log(target_low + eps)) ** 2)
+            + 0.7 * torch.mean((torch.log(mix["mix_mid"] + eps) - torch.log(target_mid + eps)) ** 2)
+            + 0.5 * torch.mean((torch.log(mix["mix_high"] + eps) - torch.log(target_high + eps)) ** 2)
+        ) / 2.2
+
+        # 6. Suavidade dos movimentos de fader/EQ/filtro (1ª e 2ª derivadas finitas)
+        all_curves = torch.stack([
+            curves.gain_a, curves.gain_b,
+            curves.eq_a_low, curves.eq_a_mid, curves.eq_a_high,
+            curves.eq_b_low, curves.eq_b_mid, curves.eq_b_high,
+            curves.filter_a_knob, curves.filter_b_knob,
+        ], dim=-1)  # (B, T, 10)
+        d1 = all_curves[:, 1:, :] - all_curves[:, :-1, :]
+        d2 = d1[:, 1:, :] - d1[:, :-1, :]
+        l_smooth = torch.mean(d1 ** 2) * 3.0 + torch.mean(d2 ** 2) * 18.0
+
+        # 7. Regularização de filtro (só ativa Color FX quando realmente ajuda a limpar o espectro)
+        l_flt = torch.mean(curves.filter_a_knob ** 2 + curves.filter_b_knob ** 2)
+
+        total = (
+            self.w.loudness * l_loud
+            + self.w.bass_clash * l_bass
+            + self.w.vocal_clash * l_vocal
+            + self.w.spectral_masking * l_mask
+            + self.w.band_balance * l_bal
+            + self.w.smoothness * l_smooth
+            + self.w.filter_reg * l_flt
+        )
+
+        terms = {
+            "total": total,
+            "loudness": l_loud,
+            "bass_clash": l_bass,
+            "vocal_clash": l_vocal,
+            "spectral_masking": l_mask,
+            "band_balance": l_bal,
+            "smoothness": l_smooth,
+        }
+        return total, terms

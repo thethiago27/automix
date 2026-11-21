@@ -1,0 +1,169 @@
+"""Testes ponta a ponta da API e engine do AutoMix Studio GUI."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from automix.gui import StudioState, create_app
+
+
+def _wait_job(client: TestClient, job_id: str, timeout: float = 45.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        resp = client.get(f"/api/jobs/{job_id}")
+        assert resp.status_code == 200
+        data = resp.json()
+        if data["status"] in ("done", "error"):
+            return data
+        time.sleep(0.1)
+    raise AssertionError(f"Job {job_id} excedeu timeout de {timeout}s")
+
+
+def test_gui_full_studio_workflow(tmp_path: Path) -> None:
+    state = StudioState(workspace_dir=tmp_path / "studio_ws")
+    app = create_app(state)
+    client = TestClient(app)
+
+    # 1. Health & SPA index
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    spa = client.get("/")
+    assert spa.status_code == 200
+    assert "AutoMix Studio" in spa.text
+
+    # 2. Gerar Pack Demo (4 faixas musicais estéreo)
+    demo_res = client.post("/api/tracks/demo")
+    assert demo_res.status_code == 200
+    demo_job = _wait_job(client, demo_res.json()["job_id"])
+    assert demo_job["status"] == "done", demo_job.get("error")
+
+    st = client.get("/api/state").json()
+    assert len(st["tracks"]) == 4
+    first_track = st["tracks"][0]
+    tid = first_track["track_id"]
+
+    # 3. Waveform RGB 3-bandas + Range audio streaming
+    wf = client.get(f"/api/tracks/{tid}/waveform")
+    assert wf.status_code == 200
+    wf_data = wf.json()
+    assert len(wf_data["waveform"]["amp"]) == 420
+    assert len(wf_data["waveform"]["low"]) == 420
+    assert len(wf_data["beats"]) > 20
+
+    audio_r = client.get(f"/api/audio/track/{tid}", headers={"Range": "bytes=0-1023"})
+    assert audio_r.status_code in (200, 206)
+    assert len(audio_r.content) > 0
+
+    # 4. Planejar AutoMix AI com DDSP
+    plan_res = client.post(
+        "/api/plan/auto",
+        json={
+            "energy_arc": "warmup_peak_cooldown",
+            "target_lufs": -14.0,
+            "allow_pitch_shift": True,
+            "use_stems": False,
+            "add_track_fx": True,
+            "ddsp_steps": 30,
+        },
+    )
+    assert plan_res.status_code == 200
+    plan_job = _wait_job(client, plan_res.json()["job_id"])
+    assert plan_job["status"] == "done", plan_job.get("error")
+
+    plan = client.get("/api/state").json()["plan"]
+    assert plan is not None
+    assert len(plan["tracks"]) == 4
+    assert len(plan["transitions"]) == 3
+
+    # 5. Editar transição + recalcular métricas em tempo real
+    upd_tr = client.put(
+        "/api/plan/transitions/0",
+        json={"style": "filter_sweep", "beats": 16, "template": "bass_swap"},
+    )
+    assert upd_tr.status_code == 200
+    assert upd_tr.json()["plan"]["transitions"][0]["style"] == "filter_sweep"
+    assert "ddsp_loss" in upd_tr.json()["plan"]["transitions"][0]["metrics"]
+
+    # 6. Otimizar transição isolada via PyTorch DDSP
+    opt_tr = client.post("/api/plan/transitions/0/optimize", json={"steps": 30, "style": "bass_swap"})
+    assert opt_tr.status_code == 200
+    assert "ddsp_metrics" in opt_tr.json()
+
+    # 7. Audição de transição única + espectrograma Mel
+    aud_tr = client.post("/api/plan/transitions/0/audition")
+    assert aud_tr.status_code == 200
+    aud_data = aud_tr.json()
+    assert aud_data["audio_url"].startswith("/api/audio/artifact/")
+    assert len(aud_data["mel_spectrogram"]) == 56
+
+    # 8. Editar Cues & Pitch na faixa do plano + Reordenar setlist
+    upd_trk = client.put("/api/plan/tracks/0", json={"pitch_shift_semitones": 1, "gain_db": -0.5})
+    assert upd_trk.status_code == 200
+    assert upd_trk.json()["plan"]["tracks"][0]["pitch_shift_semitones"] == 1
+
+    orig_ids = [t["id"] for t in upd_trk.json()["plan"]["tracks"]]
+    reordered = [orig_ids[1], orig_ids[0], orig_ids[2], orig_ids[3]]
+    re_res = client.post("/api/plan/reorder", json={"order": reordered})
+    assert re_res.status_code == 200
+    assert [t["id"] for t in re_res.json()["plan"]["tracks"]] == reordered
+
+    # 9. Roundtrip YAML bidirecional
+    yaml_text = re_res.json()["plan"]["yaml"]
+    yaml_res = client.put("/api/plan/yaml", json={"yaml_text": yaml_text})
+    assert yaml_res.status_code == 200
+
+    # 10. FX Lab preview + anexar ao MixPlan
+    fx_res = client.post(
+        "/api/fx/preview",
+        json={
+            "track_id": tid,
+            "kind": "beat_repeat",
+            "at_beat": 16,
+            "duration_beats": 4,
+            "params": {"divisions": [0.5, 0.25, 0.125]},
+        },
+    )
+    assert fx_res.status_code == 200
+    assert fx_res.json()["wet_url"].startswith("/api/audio/artifact/")
+
+    fx_apply = client.post(
+        "/api/fx/apply-to-plan",
+        json={"track_id": tid, "kind": "echo_out", "at_beat": 12, "duration_beats": 4, "params": {}},
+    )
+    assert fx_apply.status_code == 200
+
+    # 11. Matriz Camelot
+    cam = client.get("/api/camelot/matrix")
+    assert cam.status_code == 200
+    assert len(cam.json()["tracks"]) == 4
+
+    # 12. Renderizar Mix Masterizado + Prévia + Diagnóstico PNG
+    rend_res = client.post("/api/render", json={"format": "wav", "include_preview": True})
+    assert rend_res.status_code == 200
+    rend_job = _wait_job(client, rend_res.json()["job_id"], timeout=60.0)
+    assert rend_job["status"] == "done", rend_job.get("error")
+    assert rend_job["result"]["diagnostic_url"] is not None
+    assert rend_job["result"]["true_peak_db"] <= -0.5
+
+    # 13. Treinamento rápido da Rede Neural com histórico por época
+    tr_res = client.post(
+        "/api/train",
+        json={
+            "output_name": "test_policy.pt",
+            "epochs": 4,
+            "n_pairs": 24,
+            "batch_size": 12,
+            "lr": 0.003,
+            "device": "cpu",
+        },
+    )
+    assert tr_res.status_code == 200
+    tr_job = _wait_job(client, tr_res.json()["job_id"], timeout=45.0)
+    assert tr_job["status"] == "done", tr_job.get("error")
+    assert len(tr_job["result"]["history"]) == 4
+    assert Path(tr_job["result"]["checkpoint_path"]).exists()

@@ -1,0 +1,1425 @@
+"""Servidor FastAPI do AutoMix Studio — REST API, streaming de áudio com Range e SPA estática."""
+
+from __future__ import annotations
+
+import math
+import shutil
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Annotated, Any
+
+import librosa
+import numpy as np
+import torch
+import yaml
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .. import __version__
+from ..analysis import load_audio
+from ..domain import (
+    EFFECT_KINDS,
+    TRANSITION_STYLES,
+    AutomationCurves,
+    BeatGrid,
+    EffectSpec,
+    MasterConfig,
+    MixPlan,
+    MusicalKey,
+    TempoRamp,
+    TrackEntry,
+    TransitionSpec,
+    harmonic_compatibility,
+)
+from ..dsp import apply_track_effects, design_lr4_3band, extract_segment, normalize_loudness, true_peak_limiter
+from ..io import dump_mixplan, load_mixplan, save_mixplan
+from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp, train_policy_net
+from ..planner import AutoMixPlanner, PlanOptions
+from ..render import (
+    TimelinePart,
+    analyze_or_load,
+    assemble_timeline,
+    extract_transitions_preview_audio,
+    prepare_deck,
+    render_diagnostic_sheet,
+    render_mix,
+    render_solo_part,
+    render_transition,
+    save_audio,
+)
+from .state import AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+# --- Schemas Pydantic ---
+
+
+class ImportTracksRequest(BaseModel):
+    paths: list[str]
+    reanalyze: bool = False
+    use_stems: bool = False
+    no_neural: bool = True  # librosa por padrão é imediato; neural opcional
+
+
+class AutoPlanRequest(BaseModel):
+    track_ids: list[str] | None = None
+    energy_arc: str = "warmup_peak_cooldown"
+    target_lufs: float = -14.0
+    true_peak_db: float = -1.0
+    transition_beats: int | None = None
+    allow_pitch_shift: bool = True
+    use_stems: bool = False
+    add_track_fx: bool = True
+    ddsp_steps: int = Field(default=100, ge=10, le=500)
+    model_path: str | None = None
+
+
+class LoadPlanRequest(BaseModel):
+    path: str
+
+
+class SavePlanRequest(BaseModel):
+    path: str | None = None
+
+
+class UpdateYamlRequest(BaseModel):
+    yaml_text: str
+
+
+class UpdateTrackEntryRequest(BaseModel):
+    cue_in: int | None = None
+    cue_out: int | None = None
+    pitch_shift_semitones: int | None = None
+    gain_db: float | None = None
+    fx: list[dict[str, Any]] | None = None
+
+
+class ReorderTracksRequest(BaseModel):
+    order: list[str]  # lista de TrackEntry.id na nova ordem
+
+
+class UpdateTransitionRequest(BaseModel):
+    style: str | None = None
+    beats: int | None = Field(default=None, ge=2, le=128)
+    tempo_ramp: str | None = None
+    use_stems: bool | None = None
+    stem_mode: str | None = None
+    fx_out: dict[str, Any] | None = None
+    fx_in: dict[str, Any] | None = None
+    clear_fx_out: bool = False
+    clear_fx_in: bool = False
+    curves: dict[str, list[float]] | None = None
+    template: str | None = None  # "equal_power" | "bass_swap"
+
+
+class OptimizeTransitionRequest(BaseModel):
+    steps: int = Field(default=120, ge=20, le=500)
+    style: str | None = None
+
+
+class RenderMixRequest(BaseModel):
+    output_path: str | None = None
+    format: str = "wav"  # wav | flac | mp3 | m4a
+    include_preview: bool = True
+    target_lufs: float | None = None
+    true_peak_db: float | None = None
+
+
+class FxPreviewRequest(BaseModel):
+    track_id: str
+    kind: str
+    at_beat: float
+    duration_beats: float = Field(default=8.0, gt=0.25, le=128.0)
+    params: dict[str, Any] = Field(default_factory=dict)
+    margin_beats: float = Field(default=6.0, ge=1.0, le=32.0)
+
+
+class FxApplyToPlanRequest(BaseModel):
+    track_id: str
+    kind: str
+    at_beat: float
+    duration_beats: float = Field(default=8.0, gt=0.25, le=128.0)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
+class FxExportRequest(BaseModel):
+    track_id: str
+    kind: str
+    at_beat: float
+    duration_beats: float = Field(default=8.0, gt=0.25, le=128.0)
+    params: dict[str, Any] = Field(default_factory=dict)
+    output_path: str | None = None
+    lufs: float = -14.0
+
+
+class TrainRequest(BaseModel):
+    track_ids: list[str] | None = None
+    output_name: str = "automix_policy.pt"
+    epochs: int = Field(default=25, ge=2, le=200)
+    n_pairs: int = Field(default=192, ge=16, le=2048)
+    batch_size: int = Field(default=32, ge=4, le=256)
+    lr: float = Field(default=2e-3, gt=1e-5, le=1e-1)
+    device: str = "auto"
+
+
+# --- Helpers de serialização ---
+
+
+def _collect_audio_paths(raw_paths: list[str]) -> list[Path]:
+    found: list[Path] = []
+    for raw in raw_paths:
+        p = Path(raw).expanduser()
+        if not p.exists():
+            raise FileNotFoundError(f"Caminho não encontrado: {p}")
+        if p.is_dir():
+            files = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXTS)
+            found.extend(files)
+        elif p.suffix.lower() in AUDIO_EXTS:
+            found.append(p)
+    unique = list(dict.fromkeys(f.resolve() for f in found))
+    if not unique:
+        raise ValueError("Nenhum arquivo de áudio suportado (.wav, .mp3, .flac, .m4a, .ogg, .aiff) encontrado.")
+    return unique
+
+
+def _audio_url_for_track(track_id: str) -> str:
+    return f"/api/audio/track/{urllib.parse.quote(track_id)}"
+
+
+def _audio_url_for_artifact(path: Path, workspace_dir: Path) -> str:
+    rel = path.resolve().relative_to(workspace_dir.resolve()).as_posix()
+    ts = int(path.stat().st_mtime * 1000) if path.exists() else int(time.time() * 1000)
+    return f"/api/audio/artifact/{urllib.parse.quote(rel)}?v={ts}"
+
+
+def _resolve_plan_file(path_str: str, base_dir: Path | None) -> Path:
+    p = Path(path_str)
+    if p.is_absolute() or base_dir is None:
+        return p.resolve()
+    return (base_dir / p).resolve()
+
+
+def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
+    plan = state.plan
+    if plan is None:
+        return None
+
+    base_dir = state.plan_base_dir
+    track_entries: list[dict[str, Any]] = []
+    entry_map: dict[str, dict[str, Any]] = {}
+
+    for idx, t in enumerate(plan.tracks):
+        rec = state.find_track_by_path(t.file, base_dir=base_dir)
+        resolved = _resolve_plan_file(t.file, base_dir)
+        if resolved.exists():
+            state.register_allowed_file(resolved)
+
+        if rec is not None:
+            grid = rec.analysis.grid
+            cue_in_sec = grid.time(t.cue_in)
+            cue_out_sec = grid.time(t.cue_out)
+            total_sec = rec.analysis.duration
+            total_beats = len(grid)
+            sections = [s.to_dict() for s in rec.analysis.sections]
+            drop = rec.analysis.drop
+            energy = round(rec.analysis.mean_energy, 3)
+            audio_url = _audio_url_for_track(rec.track_id)
+            track_id = rec.track_id
+        else:
+            beat_sec = 60.0 / max(1.0, t.bpm)
+            cue_in_sec = t.cue_in * beat_sec
+            cue_out_sec = t.cue_out * beat_sec
+            total_sec = max(cue_out_sec, (t.cue_out + 8) * beat_sec)
+            total_beats = t.cue_out + 8
+            sections = []
+            drop = None
+            energy = 0.65
+            audio_url = f"/api/audio/path?path={urllib.parse.quote(str(resolved))}"
+            track_id = None
+
+        item = {
+            "index": idx,
+            "id": t.id,
+            "track_id": track_id,
+            "name": resolved.stem,
+            "filename": resolved.name,
+            "file": t.file,
+            "resolved_path": str(resolved),
+            "audio_url": audio_url,
+            "bpm": round(t.bpm, 2),
+            "key": t.key,
+            "lufs": round(t.lufs, 2),
+            "cue_in": t.cue_in,
+            "cue_out": t.cue_out,
+            "cue_in_sec": round(cue_in_sec, 3),
+            "cue_out_sec": round(cue_out_sec, 3),
+            "duration_sec": round(total_sec, 3),
+            "playable_sec": round(max(0.0, cue_out_sec - cue_in_sec), 3),
+            "total_beats": total_beats,
+            "pitch_shift_semitones": t.pitch_shift_semitones,
+            "gain_db": round(t.gain_db, 2),
+            "fx": [fx.to_dict() for fx in t.fx],
+            "sections": sections,
+            "drop": drop,
+            "mean_energy": energy,
+        }
+        track_entries.append(item)
+        entry_map[t.id] = item
+
+    transitions: list[dict[str, Any]] = []
+    for idx, tr in enumerate(plan.transitions):
+        ta = entry_map[tr.from_id]
+        tb = entry_map[tr.to_id]
+        ramp = TempoRamp(
+            bpm_start=float(ta["bpm"]),
+            bpm_end=float(tb["bpm"]),
+            beats=float(tr.beats),
+            curve=tr.tempo_ramp,
+        )
+        try:
+            ka = MusicalKey.parse(ta["key"]).transpose(int(ta["pitch_shift_semitones"]))
+            kb = MusicalKey.parse(tb["key"]).transpose(int(tb["pitch_shift_semitones"]))
+            hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
+            relation = hm.relation
+            compat_score = hm.score
+        except Exception:
+            relation = "unknown"
+            compat_score = float(tr.metrics.get("camelot_compat", 0.5))
+
+        curves = tr.curves or AutomationCurves.equal_power(33)
+        audition = state.transition_auditions.get(idx)
+        transitions.append({
+            "index": idx,
+            "from_id": tr.from_id,
+            "to_id": tr.to_id,
+            "from_name": ta["name"],
+            "to_name": tb["name"],
+            "from_track_id": ta["track_id"],
+            "to_track_id": tb["track_id"],
+            "bpm_a": ta["bpm"],
+            "bpm_b": tb["bpm"],
+            "key_a": ta["key"],
+            "key_b": tb["key"],
+            "style": tr.style,
+            "beats": tr.beats,
+            "duration_sec": round(ramp.duration, 3),
+            "tempo_ramp": tr.tempo_ramp,
+            "use_stems": tr.use_stems,
+            "stem_mode": tr.stem_mode,
+            "fx_out": tr.fx_out.to_dict() if tr.fx_out else None,
+            "fx_in": tr.fx_in.to_dict() if tr.fx_in else None,
+            "curves": curves.to_dict(),
+            "metrics": {k: round(float(v), 4) for k, v in tr.metrics.items()},
+            "camelot_relation": relation,
+            "camelot_score": round(compat_score, 3),
+            "audition": audition,
+        })
+
+    # Estima duração total do set
+    total_set_sec = sum(t["playable_sec"] for t in track_entries) - sum(tr["duration_sec"] for tr in transitions)
+
+    return {
+        "plan_path": str(state.plan_path) if state.plan_path else None,
+        "master": {
+            "sample_rate": plan.master.sample_rate,
+            "target_lufs": round(plan.master.target_lufs, 2),
+            "true_peak_db": round(plan.master.true_peak_db, 2),
+            "energy_arc": plan.master.energy_arc,
+            "crossover_low_hz": round(plan.master.crossover_low_hz, 1),
+            "crossover_high_hz": round(plan.master.crossover_high_hz, 1),
+        },
+        "tracks": track_entries,
+        "transitions": transitions,
+        "notes": list(plan.notes),
+        "estimated_duration_sec": round(max(0.0, total_set_sec), 2),
+        "yaml": dump_mixplan(plan),
+    }
+
+
+def _evaluate_transition_metrics(
+    state: StudioState,
+    plan: MixPlan,
+    idx: int,
+    curves: AutomationCurves,
+    style: str,
+    beats: int,
+) -> dict[str, float]:
+    """Recalcula métricas psicoacústicas DDSP em tempo real para uma transição editada."""
+    tr_a = plan.tracks[idx]
+    tr_b = plan.tracks[idx + 1]
+    rec_a = state.find_track_by_path(tr_a.file, state.plan_base_dir)
+    rec_b = state.find_track_by_path(tr_b.file, state.plan_base_dir)
+    if rec_a is None or rec_b is None:
+        return dict(plan.transitions[idx].metrics)
+
+    ka = rec_a.analysis.key.transpose(tr_a.pitch_shift_semitones)
+    kb = rec_b.analysis.key.transpose(tr_b.pitch_shift_semitones)
+    hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
+
+    ctx = build_transition_context(
+        rec_a.analysis.profile,
+        rec_b.analysis.profile,
+        cue_out_a=tr_a.cue_out,
+        cue_in_b=tr_b.cue_in,
+        n_beats=beats,
+        bpm_a=tr_a.bpm,
+        bpm_b=tr_b.bpm,
+        camelot_score=hm.score,
+        n_points=len(curves.u),
+    )
+    terms = evaluate_curves(ctx, curves, style=style)  # type: ignore[arg-type]
+    base_terms = evaluate_curves(ctx, AutomationCurves.equal_power(len(curves.u)), style=style)  # type: ignore[arg-type]
+    base_tot = max(1e-6, base_terms["total"])
+    imp_pct = (base_tot - terms["total"]) / base_tot * 100.0
+    voc_ov = float(torch.mean(ctx.vocal_a * ctx.vocal_b).item())
+    harm_clash = float(torch.mean(ctx.tonnetz_dist).item())
+
+    return {
+        "camelot_compat": round(hm.score, 4),
+        "vocal_overlap": round(voc_ov, 4),
+        "harmonic_clash": round(harm_clash, 4),
+        "ddsp_loss": round(terms["total"], 4),
+        "ddsp_bass_clash": round(terms["bass_clash"], 4),
+        "ddsp_loudness": round(terms.get("loudness", 0.0), 4),
+        "ddsp_vocal_clash": round(terms.get("vocal_clash", 0.0), 4),
+        "ddsp_improvement_pct": round(imp_pct, 2),
+    }
+
+
+def _compute_mel_matrix(audio: np.ndarray, sr: int, n_mels: int = 56, max_cols: int = 160) -> list[list[float]]:
+    """Calcula espectrograma Mel normalizado [0, 1] compacto para renderização fluida em Canvas."""
+    mono = 0.5 * (audio[0] + audio[1])
+    if mono.shape[0] < 512:
+        return []
+    hop = max(256, int(math.ceil(mono.shape[0] / float(max_cols))))
+    mel = librosa.feature.melspectrogram(y=mono, sr=sr, n_fft=2048, hop_length=hop, n_mels=n_mels)
+    mel_db = librosa.power_to_db(mel, ref=np.max)
+    # Normaliza de [-72 dB, 0 dB] para [0, 1]
+    norm = np.clip((mel_db + 72.0) / 72.0, 0.0, 1.0)
+    return [[round(float(v), 3) for v in row] for row in norm]
+
+
+def create_app(state: StudioState | None = None) -> FastAPI:
+    studio = state or StudioState()
+
+    app = FastAPI(
+        title="AutoMix Studio API",
+        version=__version__,
+        docs_url="/api/docs",
+    )
+    app.state.studio = studio
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _analyze_paths_job(
+        job: Job,
+        paths: list[Path],
+        *,
+        reanalyze: bool = False,
+        use_stems: bool = False,
+        prefer_neural: bool = False,
+    ) -> dict[str, Any]:
+        added: list[dict[str, Any]] = []
+        total = len(paths)
+        for idx, p in enumerate(paths):
+            studio.jobs.update(
+                job,
+                progress=idx / max(1, total) * 0.92,
+                message=f"Analisando [{idx + 1}/{total}] {p.name}...",
+                log=f"[{idx + 1}/{total}] Analisando espectro, batidas e harmonia de {p.name}",
+            )
+            ana, jpath = analyze_or_load(
+                p,
+                cache_json=not reanalyze,
+                prefer_neural_beats=prefer_neural,
+                use_stems=use_stems,
+            )
+            rec = studio.upsert_track(p, ana, jpath)
+            if rec.waveform is None:
+                rec.waveform = compute_rgb_waveform(p, n_bins=420)
+            added.append(rec.summary_dict())
+            studio.jobs.update(
+                job,
+                progress=(idx + 1) / max(1, total) * 0.95,
+                log=(
+                    f"  ✓ {p.name}: {ana.bpm:.1f} BPM | {ana.key.camelot} ({ana.key.short_name}) | "
+                    f"{ana.lufs:.1f} LUFS | drop={ana.drop}"
+                ),
+            )
+        studio.jobs.update(job, message=f"{len(added)} faixa(s) analisada(s) com sucesso!")
+        return {"tracks": added}
+
+    # --- Endpoints de Status & Estado ---
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+        return {
+            "status": "ok",
+            "version": __version__,
+            "device": device,
+            "workspace": str(studio.workspace_dir),
+            "has_ffmpeg": _has_ffmpeg(),
+            "styles": list(TRANSITION_STYLES),
+            "effects": list(EFFECT_KINDS),
+        }
+
+    @app.get("/api/state")
+    def get_state() -> dict[str, Any]:
+        return {
+            "version": __version__,
+            "workspace": str(studio.workspace_dir),
+            "tracks": [r.summary_dict() for r in studio.list_tracks()],
+            "plan": _serialize_plan(studio),
+            "last_render": studio.last_render,
+            "fx_preview": studio.fx_preview,
+            "models": studio.discover_models(),
+            "jobs": studio.jobs.list_recent(8),
+            "train_history": list(studio.train_history),
+        }
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str) -> dict[str, Any]:
+        job = studio.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job não encontrado")
+        return job.to_dict()
+
+    # --- Endpoints de Biblioteca & Análise ---
+
+    @app.post("/api/tracks/import")
+    def import_tracks(req: ImportTracksRequest) -> dict[str, Any]:
+        try:
+            paths = _collect_audio_paths(req.paths)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job = studio.jobs.submit(
+            "analyze",
+            lambda j: _analyze_paths_job(
+                j, paths, reanalyze=req.reanalyze, use_stems=req.use_stems, prefer_neural=not req.no_neural,
+            ),
+        )
+        return {"job_id": job.id, "count": len(paths)}
+
+    @app.post("/api/tracks/upload")
+    async def upload_tracks(files: Annotated[list[UploadFile], File()]) -> dict[str, Any]:
+        saved_paths: list[Path] = []
+        up_dir = studio.workspace_dir / "uploads"
+        up_dir.mkdir(parents=True, exist_ok=True)
+        for uf in files:
+            raw_name = Path(uf.filename or "audio.wav").name
+            ext = Path(raw_name).suffix.lower()
+            if ext not in AUDIO_EXTS:
+                continue
+            dest = (up_dir / raw_name).resolve()
+            content = await uf.read()
+            dest.write_bytes(content)
+            saved_paths.append(dest)
+        if not saved_paths:
+            raise HTTPException(status_code=400, detail="Nenhum arquivo de áudio válido enviado.")
+        job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, saved_paths))
+        return {"job_id": job.id, "count": len(saved_paths)}
+
+    @app.post("/api/tracks/demo")
+    def load_demo_pack() -> dict[str, Any]:
+        def _run(job: Job) -> dict[str, Any]:
+            studio.jobs.update(
+                job,
+                progress=0.08,
+                message="Sintetizando pack demo de estúdio (4 faixas harmônicas)...",
+                log="Gerando 4 faixas eletrônicas estéreo 44.1kHz (8A, 9A, 10A, 8A)...",
+            )
+            paths = generate_demo_tracks(studio.workspace_dir / "demo_tracks")
+            res = _analyze_paths_job(job, paths, reanalyze=False, use_stems=False, prefer_neural=False)
+            return res
+
+        job = studio.jobs.submit("demo", _run)
+        return {"job_id": job.id}
+
+    @app.delete("/api/tracks/{track_id}")
+    def delete_track(track_id: str) -> dict[str, Any]:
+        if not studio.remove_track(track_id):
+            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+        return {"removed": track_id}
+
+    @app.get("/api/tracks/{track_id}/waveform")
+    def get_track_waveform(track_id: str) -> dict[str, Any]:
+        rec = studio.get_track(track_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+        if rec.waveform is None:
+            rec.waveform = compute_rgb_waveform(rec.path, n_bins=420)
+        a = rec.analysis
+        p = a.profile
+        return {
+            "track_id": rec.track_id,
+            "name": rec.name,
+            "duration": round(a.duration, 3),
+            "bpm": round(a.bpm, 2),
+            "key": a.key.camelot,
+            "key_name": a.key.name,
+            "lufs": round(a.lufs, 2),
+            "audio_url": _audio_url_for_track(rec.track_id),
+            "waveform": rec.waveform,
+            "beats": [round(t, 4) for t in a.grid.times],
+            "downbeats": list(a.grid.downbeats),
+            "drop": a.drop,
+            "hits": list(a.hits),
+            "risers": [list(r) for r in a.risers],
+            "sections": [s.to_dict() for s in a.sections],
+            "cue_in_candidates": list(a.cue_in_candidates),
+            "cue_out_candidates": list(a.cue_out_candidates),
+            "spectral": {
+                "energy": [round(float(x), 3) for x in p.energy_normalized()],
+                "vocal": [round(float(x), 3) for x in p.vocal_activity],
+                "percussive": [round(float(x), 3) for x in p.percussive_ratio],
+                "low_db": [round(float(x), 1) for x in p.low_db],
+                "mid_db": [round(float(x), 1) for x in p.mid_db],
+                "high_db": [round(float(x), 1) for x in p.high_db],
+            },
+        }
+
+    # --- Streaming de Áudio (Range Requests via FileResponse) ---
+
+    @app.get("/api/audio/track/{track_id}")
+    def stream_track_audio(track_id: str) -> FileResponse:
+        rec = studio.get_track(track_id)
+        if rec is None or not rec.path.exists():
+            raise HTTPException(status_code=404, detail="Áudio da faixa não encontrado")
+        return FileResponse(path=str(rec.path), filename=rec.filename)
+
+    @app.get("/api/audio/artifact/{rel_path:path}")
+    def stream_artifact(rel_path: str) -> FileResponse:
+        target = (studio.workspace_dir / rel_path).resolve()
+        try:
+            target.relative_to(studio.workspace_dir.resolve())
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail="Acesso negado") from exc
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail="Artefato não encontrado")
+        return FileResponse(path=str(target), filename=target.name)
+
+    @app.get("/api/audio/path")
+    def stream_allowed_path(path: str = Query(...)) -> FileResponse:
+        target = Path(path).resolve()
+        if not studio.is_file_allowed(target) or not target.exists():
+            raise HTTPException(status_code=403, detail="Arquivo não autorizado ou inexistente")
+        return FileResponse(path=str(target), filename=target.name)
+
+    # --- Endpoints de Planejamento AutoMix & MixPlan ---
+
+    @app.post("/api/plan/auto")
+    def create_auto_plan(req: AutoPlanRequest) -> dict[str, Any]:
+        records = studio.list_tracks()
+        if req.track_ids:
+            by_id = {r.track_id: r for r in records}
+            selected = [by_id[tid] for tid in req.track_ids if tid in by_id]
+        else:
+            selected = records
+
+        if len(selected) < 2:
+            raise HTTPException(
+                status_code=400,
+                detail="Importe pelo menos 2 músicas para gerar um AutoMix automático.",
+            )
+
+        def _run(job: Job) -> dict[str, Any]:
+            studio.jobs.update(
+                job,
+                progress=0.12,
+                message=f"Sequenciando {len(selected)} faixas (arco={req.energy_arc}) e otimizando curvas DDSP...",
+                log=(
+                    f"AutoMixPlanner iniciado: {len(selected)} faixas | "
+                    f"arco={req.energy_arc} | DDSP={req.ddsp_steps} passos"
+                ),
+            )
+            analyses = [r.analysis for r in selected]
+            ana_paths = {r.analysis.file: str(r.analysis_json) for r in selected if r.analysis_json}
+
+            opts = PlanOptions(
+                energy_arc=req.energy_arc,  # type: ignore[arg-type]
+                target_lufs=req.target_lufs,
+                true_peak_db=req.true_peak_db,
+                transition_beats=req.transition_beats,
+                allow_pitch_shift=req.allow_pitch_shift,
+                use_stems=req.use_stems,
+                add_track_fx=req.add_track_fx,
+                ddsp_steps=req.ddsp_steps,
+                model_path=req.model_path,
+                base_dir=studio.workspace_dir,
+            )
+            plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths)
+            default_yaml = studio.workspace_dir / "mix.yaml"
+            save_mixplan(plan, default_yaml)
+
+            studio.plan = plan
+            studio.plan_path = default_yaml
+            studio.plan_base_dir = studio.workspace_dir
+            studio.transition_auditions.clear()
+
+            for note in plan.notes:
+                studio.jobs.update(job, log=f"  • {note}")
+            studio.jobs.update(job, progress=0.98, message="Roteiro AutoMix otimizado com sucesso!")
+            return {"plan": _serialize_plan(studio)}
+
+        job = studio.jobs.submit("auto_plan", _run)
+        return {"job_id": job.id}
+
+    @app.post("/api/plan/load")
+    def load_plan_endpoint(req: LoadPlanRequest) -> dict[str, Any]:
+        p = Path(req.path).expanduser().resolve()
+        if not p.exists():
+            raise HTTPException(status_code=404, detail=f"Arquivo YAML não encontrado: {p}")
+        try:
+            plan = load_mixplan(p)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Erro ao ler YAML: {exc}") from exc
+
+        base_dir = p.parent.resolve()
+        studio.plan = plan
+        studio.plan_path = p
+        studio.plan_base_dir = base_dir
+        studio.transition_auditions.clear()
+
+        # Importa automaticamente as faixas referenciadas no plano se existirem no disco
+        missing_paths: list[Path] = []
+        for entry in plan.tracks:
+            resolved = _resolve_plan_file(entry.file, base_dir)
+            if resolved.exists():
+                studio.register_allowed_file(resolved)
+                if studio.find_track_by_path(str(resolved)) is None:
+                    missing_paths.append(resolved)
+
+        job_id = None
+        if missing_paths:
+            job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, missing_paths))
+            job_id = job.id
+
+        return {"plan": _serialize_plan(studio), "job_id": job_id}
+
+    @app.post("/api/plan/save")
+    def save_plan_endpoint(req: SavePlanRequest) -> dict[str, Any]:
+        if studio.plan is None:
+            raise HTTPException(status_code=400, detail="Nenhum roteiro ativo para salvar.")
+        dest = (
+            Path(req.path).expanduser().resolve()
+            if req.path
+            else (studio.plan_path or (studio.workspace_dir / "mix.yaml"))
+        )
+        save_mixplan(studio.plan, dest)
+        studio.plan_path = dest
+        return {"saved_path": str(dest), "yaml": dump_mixplan(studio.plan)}
+
+    @app.put("/api/plan/yaml")
+    def update_plan_from_yaml(req: UpdateYamlRequest) -> dict[str, Any]:
+        try:
+            raw = yaml.safe_load(req.yaml_text)
+            if not isinstance(raw, dict):
+                raise ValueError("Conteúdo YAML inválido")
+            tmp_path = studio.workspace_dir / "_validate_tmp.yaml"
+            tmp_path.write_text(req.yaml_text, encoding="utf-8")
+            try:
+                plan = load_mixplan(tmp_path)
+            finally:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"YAML inválido: {exc}") from exc
+
+        studio.plan = plan
+        if studio.plan_path:
+            save_mixplan(plan, studio.plan_path)
+        studio.transition_auditions.clear()
+        return {"plan": _serialize_plan(studio)}
+
+    @app.put("/api/plan/tracks/{track_index}")
+    def update_plan_track(track_index: int, req: UpdateTrackEntryRequest) -> dict[str, Any]:
+        plan = studio.plan
+        if plan is None or not (0 <= track_index < len(plan.tracks)):
+            raise HTTPException(status_code=404, detail="Faixa do roteiro não encontrada")
+
+        old = plan.tracks[track_index]
+        new_fx = tuple(EffectSpec.from_dict(f) for f in req.fx) if req.fx is not None else old.fx
+        updated = TrackEntry(
+            id=old.id,
+            file=old.file,
+            bpm=old.bpm,
+            key=old.key,
+            lufs=old.lufs,
+            cue_in=int(req.cue_in) if req.cue_in is not None else old.cue_in,
+            cue_out=int(req.cue_out) if req.cue_out is not None else old.cue_out,
+            analysis=old.analysis,
+            pitch_shift_semitones=(
+                int(req.pitch_shift_semitones) if req.pitch_shift_semitones is not None else old.pitch_shift_semitones
+            ),
+            gain_db=float(req.gain_db) if req.gain_db is not None else old.gain_db,
+            fx=new_fx,
+        )
+
+        # Ajusta transições adjacentes se a nova duração útil ficar menor que beats
+        new_tracks = list(plan.tracks)
+        new_tracks[track_index] = updated
+        new_transitions = list(plan.transitions)
+        usable = updated.cue_out - updated.cue_in
+        for t_idx in (track_index - 1, track_index):
+            if 0 <= t_idx < len(new_transitions):
+                tr = new_transitions[t_idx]
+                if tr.beats > usable:
+                    clamped = max(2, usable)
+                    new_transitions[t_idx] = TransitionSpec(
+                        from_id=tr.from_id, to_id=tr.to_id, style=tr.style, beats=clamped,
+                        tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
+                        fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=tr.metrics,
+                    )
+
+        candidate = MixPlan(tracks=new_tracks, transitions=new_transitions, master=plan.master, notes=plan.notes)
+        try:
+            candidate.validate()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        studio.plan = candidate
+        studio.transition_auditions.pop(track_index, None)
+        studio.transition_auditions.pop(track_index - 1, None)
+        if studio.plan_path:
+            save_mixplan(candidate, studio.plan_path)
+        return {"plan": _serialize_plan(studio)}
+
+    @app.post("/api/plan/reorder")
+    def reorder_plan_tracks(req: ReorderTracksRequest) -> dict[str, Any]:
+        plan = studio.plan
+        if plan is None:
+            raise HTTPException(status_code=400, detail="Nenhum roteiro ativo")
+        by_id = {t.id: t for t in plan.tracks}
+        if set(req.order) != set(by_id.keys()) or len(req.order) != len(plan.tracks):
+            raise HTTPException(status_code=400, detail="Lista de IDs inválida para reordenação")
+
+        reordered_tracks = [by_id[tid] for tid in req.order]
+        # Preserva transições existentes para pares consecutivos mantidos; cria bass_swap para novos pares
+        old_pairs = {(tr.from_id, tr.to_id): tr for tr in plan.transitions}
+        new_transitions: list[TransitionSpec] = []
+        for i in range(len(reordered_tracks) - 1):
+            a, b = reordered_tracks[i], reordered_tracks[i + 1]
+            if (a.id, b.id) in old_pairs:
+                tr = old_pairs[(a.id, b.id)]
+                beats = min(tr.beats, a.cue_out - a.cue_in, b.cue_out - b.cue_in)
+                new_transitions.append(TransitionSpec(
+                    from_id=a.id, to_id=b.id, style=tr.style, beats=max(2, beats),
+                    tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=tr.metrics,
+                ))
+            else:
+                beats = min(16, a.cue_out - a.cue_in, b.cue_out - b.cue_in)
+                curves = AutomationCurves.bass_swap_template(33)
+                new_transitions.append(TransitionSpec(
+                    from_id=a.id, to_id=b.id, style="bass_swap", beats=max(4, beats),
+                    tempo_ramp="s_curve", curves=curves,
+                ))
+
+        candidate = MixPlan(tracks=reordered_tracks, transitions=new_transitions, master=plan.master, notes=plan.notes)
+        candidate.validate()
+        # Reavalia métricas para novos pares
+        for i, tr in enumerate(candidate.transitions):
+            if not tr.metrics and tr.curves:
+                metrics = _evaluate_transition_metrics(studio, candidate, i, tr.curves, tr.style, tr.beats)
+                candidate.transitions[i] = TransitionSpec(
+                    from_id=tr.from_id, to_id=tr.to_id, style=tr.style, beats=tr.beats,
+                    tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=metrics,
+                )
+
+        studio.plan = candidate
+        studio.transition_auditions.clear()
+        if studio.plan_path:
+            save_mixplan(candidate, studio.plan_path)
+        return {"plan": _serialize_plan(studio)}
+
+    # --- Endpoints de Edição, Otimização & Audição de Transições ---
+
+    @app.put("/api/plan/transitions/{idx}")
+    def update_transition(idx: int, req: UpdateTransitionRequest) -> dict[str, Any]:
+        plan = studio.plan
+        if plan is None or not (0 <= idx < len(plan.transitions)):
+            raise HTTPException(status_code=404, detail="Transição não encontrada")
+
+        old = plan.transitions[idx]
+        style = req.style if req.style is not None else old.style
+        beats = req.beats if req.beats is not None else old.beats
+        tempo_ramp = req.tempo_ramp if req.tempo_ramp is not None else old.tempo_ramp
+        use_stems = req.use_stems if req.use_stems is not None else old.use_stems
+        stem_mode = req.stem_mode if req.stem_mode is not None else old.stem_mode
+
+        fx_out = None if req.clear_fx_out else (EffectSpec.from_dict(req.fx_out) if req.fx_out else old.fx_out)
+        fx_in = None if req.clear_fx_in else (EffectSpec.from_dict(req.fx_in) if req.fx_in else old.fx_in)
+
+        if req.curves is not None:
+            curves = AutomationCurves.from_dict(req.curves)
+        elif req.template == "equal_power":
+            curves = AutomationCurves.equal_power(33)
+        elif req.template == "bass_swap":
+            curves = AutomationCurves.bass_swap_template(33)
+        else:
+            curves = old.curves or AutomationCurves.equal_power(33)
+
+        # Valida limites de duração
+        a, b = plan.tracks[idx], plan.tracks[idx + 1]
+        max_beats = min(a.cue_out - a.cue_in, b.cue_out - b.cue_in)
+        if beats > max_beats:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Duração ({beats} batidas) excede o espaço útil das faixas (máx {max_beats} batidas).",
+            )
+
+        metrics = _evaluate_transition_metrics(studio, plan, idx, curves, style, beats)
+        updated = TransitionSpec(
+            from_id=old.from_id,
+            to_id=old.to_id,
+            style=style,  # type: ignore[arg-type]
+            beats=beats,
+            tempo_ramp=tempo_ramp,  # type: ignore[arg-type]
+            use_stems=use_stems,
+            stem_mode=stem_mode,  # type: ignore[arg-type]
+            fx_out=fx_out,
+            fx_in=fx_in,
+            curves=curves,
+            metrics=metrics,
+        )
+
+        new_trs = list(plan.transitions)
+        new_trs[idx] = updated
+        candidate = MixPlan(tracks=list(plan.tracks), transitions=new_trs, master=plan.master, notes=list(plan.notes))
+        try:
+            candidate.validate()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        studio.plan = candidate
+        studio.transition_auditions.pop(idx, None)
+        if studio.plan_path:
+            save_mixplan(candidate, studio.plan_path)
+        return {"plan": _serialize_plan(studio)}
+
+    @app.post("/api/plan/transitions/{idx}/optimize")
+    def optimize_single_transition(idx: int, req: OptimizeTransitionRequest) -> dict[str, Any]:
+        plan = studio.plan
+        if plan is None or not (0 <= idx < len(plan.transitions)):
+            raise HTTPException(status_code=404, detail="Transição não encontrada")
+
+        old = plan.transitions[idx]
+        tr_a = plan.tracks[idx]
+        tr_b = plan.tracks[idx + 1]
+        rec_a = studio.find_track_by_path(tr_a.file, studio.plan_base_dir)
+        rec_b = studio.find_track_by_path(tr_b.file, studio.plan_base_dir)
+        if rec_a is None or rec_b is None:
+            raise HTTPException(status_code=400, detail="Análises espectrais das faixas A/B não carregadas.")
+
+        style = req.style or old.style
+        ka = rec_a.analysis.key.transpose(tr_a.pitch_shift_semitones)
+        kb = rec_b.analysis.key.transpose(tr_b.pitch_shift_semitones)
+        hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
+
+        curves, ddsp_metrics = optimize_transition_ddsp(
+            rec_a.analysis.profile,
+            rec_b.analysis.profile,
+            cue_out_a=tr_a.cue_out,
+            cue_in_b=tr_b.cue_in,
+            n_beats=old.beats,
+            style=style,  # type: ignore[arg-type]
+            bpm_a=tr_a.bpm,
+            bpm_b=tr_b.bpm,
+            camelot_score=hm.score,
+            steps=req.steps,
+        )
+
+        full_metrics = _evaluate_transition_metrics(studio, plan, idx, curves, style, old.beats)
+        full_metrics["ddsp_improvement_pct"] = round(float(ddsp_metrics["improvement_pct"]), 2)
+
+        updated = TransitionSpec(
+            from_id=old.from_id,
+            to_id=old.to_id,
+            style=style,  # type: ignore[arg-type]
+            beats=old.beats,
+            tempo_ramp=old.tempo_ramp,
+            use_stems=old.use_stems,
+            stem_mode=old.stem_mode,
+            fx_out=old.fx_out,
+            fx_in=old.fx_in,
+            curves=curves,
+            metrics=full_metrics,
+        )
+        plan.transitions[idx] = updated
+        studio.transition_auditions.pop(idx, None)
+        if studio.plan_path:
+            save_mixplan(plan, studio.plan_path)
+        return {"plan": _serialize_plan(studio), "ddsp_metrics": ddsp_metrics}
+
+    @app.post("/api/plan/transitions/{idx}/audition")
+    def audition_transition(idx: int) -> dict[str, Any]:
+        """Renderiza apenas 1 transição com margem de entrada/saída (~3s) + espectrograma Mel para audição imediata."""
+        plan = studio.plan
+        if plan is None or not (0 <= idx < len(plan.transitions)):
+            raise HTTPException(status_code=404, detail="Transição não encontrada")
+
+        sr = plan.master.sample_rate
+        target_lufs = plan.master.target_lufs
+        tr = plan.transitions[idx]
+        entry_a = plan.tracks[idx]
+        entry_b = plan.tracks[idx + 1]
+
+        path_a = _resolve_plan_file(entry_a.file, studio.plan_base_dir)
+        path_b = _resolve_plan_file(entry_b.file, studio.plan_base_dir)
+        audio_a, _ = load_audio(path_a, sr=sr)
+        audio_b, _ = load_audio(path_b, sr=sr)
+        audio_a, _ = normalize_loudness(audio_a, sr, target_lufs=target_lufs)
+        audio_b, _ = normalize_loudness(audio_b, sr, target_lufs=target_lufs)
+
+        rec_a = studio.find_track_by_path(entry_a.file, studio.plan_base_dir)
+        rec_b = studio.find_track_by_path(entry_b.file, studio.plan_base_dir)
+        grid_a = rec_a.analysis.grid if rec_a else BeatGrid.regular(entry_a.bpm, entry_a.cue_out + 16)
+        grid_b = rec_b.analysis.grid if rec_b else BeatGrid.regular(entry_b.bpm, entry_b.cue_out + 16)
+        # Mesmo preparo do render completo: tom transposto + grade regularizada e ancorada nos kicks.
+        # Só a região ouvida (lead-in/virada/lead-out + margens) é transposta, para a audição ser rápida.
+        margin_a = 4.0 + 10.0 * grid_a.period
+        margin_b = 4.0 + 10.0 * grid_b.period
+        region_a = (grid_a.time(entry_a.cue_out - tr.beats) - margin_a, grid_a.time(entry_a.cue_out) + margin_a)
+        region_b = (grid_b.time(entry_b.cue_in) - margin_b, grid_b.time(entry_b.cue_in + tr.beats) + margin_b)
+        audio_a, grid_a = prepare_deck(audio_a, sr, entry_a, grid_a, region=region_a)
+        audio_b, grid_b = prepare_deck(audio_b, sr, entry_b, grid_b, region=region_b)
+
+        rtr = render_transition(
+            audio_a=audio_a,
+            grid_a=grid_a,
+            entry_a=entry_a,
+            audio_b=audio_b,
+            grid_b=grid_b,
+            entry_b=entry_b,
+            spec=tr,
+            sr=sr,
+            low_hz=plan.master.crossover_low_hz,
+            high_hz=plan.master.crossover_high_hz,
+            stem_cache_dir=studio.workspace_dir / "stems",
+        )
+
+        # Adiciona 3s de lead-in (A) e 3s de lead-out (B) para ouvir a virada em contexto musical real,
+        # cortando os solos exatamente onde a transição assume (emendas sem salto nem repetição)
+        lead_sec = 3.0
+        xf = int(round(0.015 * sr))
+        crossover = design_lr4_3band(sr, plan.master.crossover_low_hz, plan.master.crossover_high_hz)
+        tr_start_a = grid_a.time(entry_a.cue_out - tr.beats)
+        if rtr.a_handoff_seconds is not None:
+            tr_start_a = rtr.a_handoff_seconds
+        tr_end_b = grid_b.time(entry_b.cue_in + tr.beats)
+        if rtr.b_resume_seconds is not None:
+            tr_end_b = rtr.b_resume_seconds
+        lead_in_t0 = max(grid_a.time(entry_a.cue_in), tr_start_a - lead_sec)
+        lead_out_t1 = min(grid_b.time(entry_b.cue_out), tr_end_b + lead_sec)
+
+        timeline: list[TimelinePart] = []
+        if tr_start_a > lead_in_t0 + 0.05:
+            timeline.append(render_solo_part(
+                audio_a, sr, grid_a, lead_in_t0, tr_start_a, crossover, tail=xf, tail_coherence=rtr.a_seam_coherence,
+            ))
+        tr_index = len(timeline)
+        timeline.append(TimelinePart(audio=rtr.audio))
+        if lead_out_t1 > tr_end_b + 0.05:
+            timeline.append(render_solo_part(
+                audio_b, sr, grid_b, tr_end_b, lead_out_t1, crossover, lead=xf, lead_coherence=rtr.b_seam_coherence,
+            ))
+
+        full, spans = assemble_timeline(timeline, sr)
+        # Micro fade-in/out nas pontas da prévia
+        f = min(int(0.08 * sr), full.shape[1] // 6)
+        if f > 1:
+            w = np.linspace(0.0, 1.0, f, dtype=np.float32)[None, :]
+            full[:, :f] *= w
+            full[:, -f:] *= w[:, ::-1]
+        full = true_peak_limiter(full, sr=sr, ceiling_db=plan.master.true_peak_db)
+
+        out_wav = studio.workspace_dir / "previews" / f"transition_{idx}_{int(time.time() * 1000)}.wav"
+        save_audio(full, sr, out_wav)
+
+        lead_in_dur = spans[tr_index][0] / float(sr)
+        tr_audio = rtr.audio[:, : rtr.audio.shape[1] - rtr.tail_samples]
+        tr_dur = tr_audio.shape[1] / float(sr)
+        total_dur = full.shape[1] / float(sr)
+
+        mel = _compute_mel_matrix(tr_audio, sr, n_mels=56, max_cols=160)
+        audition_data = {
+            "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir),
+            "total_duration_sec": round(total_dur, 3),
+            "transition_start_sec": round(lead_in_dur, 3),
+            "transition_end_sec": round(lead_in_dur + tr_dur, 3),
+            "transition_duration_sec": round(tr_dur, 3),
+            "kick_shift_samples": int(rtr.kick_shift_samples),
+            "kick_shift_ms": round(rtr.kick_shift_samples / float(sr) * 1000.0, 2),
+            "kick_confidence": round(float(rtr.kick_confidence), 3),
+            "mel_spectrogram": mel,
+        }
+        studio.transition_auditions[idx] = audition_data
+        return audition_data
+
+    # --- Endpoints de Renderização Master & Prévia ---
+
+    @app.post("/api/render")
+    def render_full_mix(req: RenderMixRequest) -> dict[str, Any]:
+        plan = studio.plan
+        if plan is None:
+            raise HTTPException(status_code=400, detail="Nenhum roteiro ativo para renderizar.")
+
+        if req.target_lufs is not None or req.true_peak_db is not None:
+            plan.master = MasterConfig(
+                sample_rate=plan.master.sample_rate,
+                target_lufs=req.target_lufs if req.target_lufs is not None else plan.master.target_lufs,
+                true_peak_db=req.true_peak_db if req.true_peak_db is not None else plan.master.true_peak_db,
+                energy_arc=plan.master.energy_arc,
+                crossover_low_hz=plan.master.crossover_low_hz,
+                crossover_high_hz=plan.master.crossover_high_hz,
+            )
+
+        def _run(job: Job) -> dict[str, Any]:
+            step_counter = [0]
+            est_steps = len(plan.tracks) + len(plan.transitions) + 2
+
+            def _progress(msg: str) -> None:
+                step_counter[0] += 1
+                frac = min(0.88, step_counter[0] / max(1, est_steps))
+                studio.jobs.update(job, progress=frac, message=msg, log=msg)
+
+            res = render_mix(
+                plan,
+                base_dir=studio.plan_base_dir,
+                stem_cache_dir=studio.workspace_dir / "stems",
+                progress=_progress,
+            )
+
+            ts = int(time.time())
+            ext = req.format.lower().lstrip(".")
+            if ext not in ("wav", "flac", "mp3", "m4a", "ogg"):
+                ext = "wav"
+
+            # Sempre salva uma cópia WAV/formato escolhido no workspace para player imediato
+            internal_out = studio.workspace_dir / "renders" / f"automix_set_{ts}.{ext}"
+            save_audio(res.audio, res.sr, internal_out)
+
+            exported_path = str(internal_out)
+            if req.output_path:
+                user_dest = Path(req.output_path).expanduser().resolve()
+                save_audio(res.audio, res.sr, user_dest)
+                exported_path = str(user_dest)
+
+            preview_url = None
+            diagnostic_url = None
+            if req.include_preview:
+                studio.jobs.update(job, progress=0.92, message="Gerando prévia das viradas e folha espectral...")
+                prev_audio = extract_transitions_preview_audio(res, margin_seconds=3.5)
+                prev_wav = studio.workspace_dir / "previews" / f"set_preview_{ts}.wav"
+                save_audio(prev_audio, res.sr, prev_wav)
+                preview_url = _audio_url_for_artifact(prev_wav, studio.workspace_dir)
+
+                diag_png = studio.workspace_dir / "previews" / f"set_diagnostic_{ts}.png"
+                render_diagnostic_sheet(plan, res, diag_png)
+                diagnostic_url = _audio_url_for_artifact(diag_png, studio.workspace_dir)
+
+            # Gera waveform resumida do mix final para o player
+            mix_waveform = compute_rgb_waveform(internal_out, n_bins=360)
+
+            render_info = {
+                "audio_url": _audio_url_for_artifact(internal_out, studio.workspace_dir),
+                "preview_url": preview_url,
+                "diagnostic_url": diagnostic_url,
+                "exported_path": exported_path,
+                "duration_seconds": round(res.duration_seconds, 2),
+                "lufs": round(res.lufs, 2),
+                "true_peak_db": round(res.true_peak_db, 2),
+                "sr": res.sr,
+                "transition_spans_sec": [
+                    [round(s0 / float(res.sr), 3), round(s1 / float(res.sr), 3)] for s0, s1 in res.transition_offsets
+                ],
+                "waveform": mix_waveform,
+            }
+            studio.last_render = render_info
+            studio.jobs.update(
+                job,
+                progress=1.0,
+                message=f"Mix masterizado pronto! {res.lufs:.1f} LUFS | {res.true_peak_db:.1f} dBTP",
+                log=f"✓ Exportado em {exported_path}",
+            )
+            return render_info
+
+        job = studio.jobs.submit("render", _run)
+        return {"job_id": job.id}
+
+    # --- Endpoints do FX Lab (Efeitos DJ sincronizados ao BPM) ---
+
+    @app.post("/api/fx/preview")
+    def fx_preview(req: FxPreviewRequest) -> dict[str, Any]:
+        rec = studio.get_track(req.track_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+        if req.kind not in EFFECT_KINDS:
+            raise HTTPException(status_code=400, detail=f"Efeito desconhecido: {req.kind}")
+
+        sr = 44100
+        audio, _ = load_audio(rec.path, sr=sr)
+        grid = rec.analysis.grid
+        spec = EffectSpec(
+            kind=req.kind,  # type: ignore[arg-type]
+            at_beat=float(req.at_beat),
+            duration_beats=float(req.duration_beats),
+            params=dict(req.params),
+        )
+
+        win_start_beat = max(0.0, req.at_beat - req.margin_beats)
+        win_end_beat = min(float(len(grid) - 1), req.at_beat + req.duration_beats + req.margin_beats)
+        t0 = grid.time(win_start_beat)
+        t1 = max(t0 + 1.0, grid.time(win_end_beat))
+
+        dry_seg = extract_segment(audio, sr, t0, t1)
+        dry_seg, _ = normalize_loudness(dry_seg, sr, target_lufs=-14.0)
+        wet_seg = apply_track_effects(dry_seg, sr, grid, (spec,), offset_seconds=t0)
+        wet_seg = true_peak_limiter(wet_seg, sr, ceiling_db=-1.0)
+        dry_seg = true_peak_limiter(dry_seg, sr, ceiling_db=-1.0)
+
+        ts = int(time.time() * 1000)
+        wet_path = studio.workspace_dir / "fx" / f"fx_wet_{req.track_id}_{ts}.wav"
+        dry_path = studio.workspace_dir / "fx" / f"fx_dry_{req.track_id}_{ts}.wav"
+        save_audio(wet_seg, sr, wet_path)
+        save_audio(dry_seg, sr, dry_path)
+
+        fx_start_sec = max(0.0, grid.time(req.at_beat) - t0)
+        fx_end_sec = max(fx_start_sec + 0.1, grid.time(req.at_beat + req.duration_beats) - t0)
+
+        data = {
+            "track_id": req.track_id,
+            "track_name": rec.name,
+            "kind": req.kind,
+            "at_beat": req.at_beat,
+            "duration_beats": req.duration_beats,
+            "params": req.params,
+            "wet_url": _audio_url_for_artifact(wet_path, studio.workspace_dir),
+            "dry_url": _audio_url_for_artifact(dry_path, studio.workspace_dir),
+            "window_start_beat": win_start_beat,
+            "window_end_beat": win_end_beat,
+            "fx_start_sec": round(fx_start_sec, 3),
+            "fx_end_sec": round(fx_end_sec, 3),
+            "duration_sec": round(wet_seg.shape[1] / float(sr), 3),
+            "mel_spectrogram": _compute_mel_matrix(wet_seg, sr, n_mels=48, max_cols=140),
+        }
+        studio.fx_preview = data
+        return data
+
+    @app.post("/api/fx/apply-to-plan")
+    def fx_apply_to_plan(req: FxApplyToPlanRequest) -> dict[str, Any]:
+        plan = studio.plan
+        if plan is None:
+            raise HTTPException(status_code=400, detail="Gere um AutoMix primeiro para anexar FX ao roteiro.")
+        rec = studio.get_track(req.track_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+
+        spec = EffectSpec(
+            kind=req.kind,  # type: ignore[arg-type]
+            at_beat=float(req.at_beat),
+            duration_beats=float(req.duration_beats),
+            params=dict(req.params),
+        )
+        matched_idx = None
+        for idx, entry in enumerate(plan.tracks):
+            resolved = _resolve_plan_file(entry.file, studio.plan_base_dir)
+            if resolved == rec.path.resolve():
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            raise HTTPException(status_code=400, detail="Esta faixa não está no roteiro AutoMix ativo.")
+
+        old = plan.tracks[matched_idx]
+        plan.tracks[matched_idx] = TrackEntry(
+            id=old.id, file=old.file, bpm=old.bpm, key=old.key, lufs=old.lufs,
+            cue_in=old.cue_in, cue_out=old.cue_out, analysis=old.analysis,
+            pitch_shift_semitones=old.pitch_shift_semitones, gain_db=old.gain_db,
+            fx=old.fx + (spec,),
+        )
+        if studio.plan_path:
+            save_mixplan(plan, studio.plan_path)
+        return {"plan": _serialize_plan(studio)}
+
+    @app.post("/api/fx/export")
+    def fx_export(req: FxExportRequest) -> dict[str, Any]:
+        rec = studio.get_track(req.track_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+
+        sr = 44100
+        audio, _ = load_audio(rec.path, sr=sr)
+        spec = EffectSpec(
+            kind=req.kind,  # type: ignore[arg-type]
+            at_beat=float(req.at_beat),
+            duration_beats=float(req.duration_beats),
+            params=dict(req.params),
+        )
+        processed = apply_track_effects(audio, sr, rec.analysis.grid, (spec,))
+        processed, _ = normalize_loudness(processed, sr, target_lufs=req.lufs)
+        processed = true_peak_limiter(processed, sr, ceiling_db=-1.0)
+
+        dest = (
+            Path(req.output_path).expanduser().resolve()
+            if req.output_path
+            else (studio.workspace_dir / "fx" / f"{rec.name}_{req.kind}.wav").resolve()
+        )
+        save_audio(processed, sr, dest)
+        studio.register_allowed_file(dest)
+        return {"exported_path": str(dest)}
+
+    # --- Endpoints de Roda de Camelot & Compatibilidade Harmônica ---
+
+    @app.get("/api/camelot/matrix")
+    def camelot_matrix() -> dict[str, Any]:
+        records = studio.list_tracks()
+        items = []
+        for r in records:
+            items.append({
+                "track_id": r.track_id,
+                "name": r.name,
+                "bpm": round(r.analysis.bpm, 1),
+                "key": r.analysis.key.camelot,
+                "key_short": r.analysis.key.short_name,
+                "camelot_num": r.analysis.key.camelot_number,
+                "camelot_letter": r.analysis.key.camelot_letter,
+                "energy": round(r.analysis.mean_energy, 3),
+            })
+
+        pairs: list[dict[str, Any]] = []
+        for i in range(len(records)):
+            for j in range(len(records)):
+                if i == j:
+                    continue
+                hm = harmonic_compatibility(records[i].analysis.key, records[j].analysis.key, allow_pitch_shift=True)
+                if hm.score >= 0.72:
+                    pairs.append({
+                        "from_id": records[i].track_id,
+                        "to_id": records[j].track_id,
+                        "score": round(hm.score, 3),
+                        "relation": hm.relation,
+                        "pitch_shift": hm.pitch_shift,
+                    })
+
+        return {"tracks": items, "compatible_pairs": pairs}
+
+    # --- Endpoints de Treinamento da Rede Neural (`TransitionPolicyNet`) ---
+
+    @app.post("/api/train")
+    def start_training(req: TrainRequest) -> dict[str, Any]:
+        records = studio.list_tracks()
+        if req.track_ids:
+            by_id = {r.track_id: r for r in records}
+            selected = [by_id[tid] for tid in req.track_ids if tid in by_id]
+        else:
+            selected = records
+
+        if not selected:
+            raise HTTPException(
+                status_code=400,
+                detail="Importe pelo menos 1 música analisada para treinar a rede neural.",
+            )
+
+        out_name = Path(req.output_name).name
+        if not out_name.endswith(".pt"):
+            out_name += ".pt"
+        out_path = (studio.workspace_dir / "models" / out_name).resolve()
+
+        def _run(job: Job) -> dict[str, Any]:
+            history: list[dict[str, Any]] = []
+            studio.train_history = history
+            studio.jobs.update(
+                job,
+                progress=0.05,
+                message=f"Preparando {req.n_pairs} pares DDSP de {len(selected)} faixas...",
+                log=(
+                    f"Treinando TransitionPolicyNet ({req.epochs} épocas, "
+                    f"{req.n_pairs} pares, lr={req.lr}, device={req.device})"
+                ),
+                extra={"history": []},
+            )
+
+            def _on_epoch(ep: int, total_ep: int, loss: float, acc: float) -> None:
+                point = {"epoch": ep, "loss": round(loss, 4), "accuracy": round(acc * 100.0, 1)}
+                history.append(point)
+                should_log = ep == 1 or ep % max(1, total_ep // 8) == 0 or ep == total_ep
+                ep_log = f"  Época {ep:02d}/{total_ep}: loss={loss:.4f} | style_acc={acc * 100:.1f}%"
+                studio.jobs.update(
+                    job,
+                    progress=0.08 + 0.90 * (ep / max(1, total_ep)),
+                    message=f"Época {ep}/{total_ep} — Loss: {loss:.4f} | Estilo: {acc * 100:.1f}%",
+                    log=ep_log if should_log else None,
+                    extra={"history": list(history)},
+                )
+
+            _, report = train_policy_net(
+                [r.analysis for r in selected],
+                output_path=out_path,
+                epochs=req.epochs,
+                n_pairs=req.n_pairs,
+                batch_size=req.batch_size,
+                lr=req.lr,
+                device=req.device,
+                on_epoch=_on_epoch,
+            )
+            acc_pct = report.style_accuracy * 100.0
+            studio.jobs.update(
+                job,
+                message=(
+                    f"Modelo treinado! Loss {report.initial_loss:.3f} → "
+                    f"{report.final_loss:.3f} ({acc_pct:.1f}%)"
+                ),
+                log=f"✓ Checkpoint salvo em: {out_path}",
+            )
+            return {
+                "epochs": report.epochs,
+                "initial_loss": round(report.initial_loss, 4),
+                "final_loss": round(report.final_loss, 4),
+                "style_accuracy": round(report.style_accuracy * 100.0, 1),
+                "checkpoint_path": str(out_path),
+                "history": list(history),
+                "models": studio.discover_models(),
+            }
+
+        job = studio.jobs.submit("train", _run)
+        return {"job_id": job.id}
+
+    # --- Arquivos Estáticos do Frontend (SPA) ---
+
+    if STATIC_DIR.exists() and (STATIC_DIR / "index.html").exists():
+        assets_dir = STATIC_DIR / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str) -> Any:
+            if full_path.startswith("api/"):
+                return JSONResponse({"detail": "Endpoint não encontrado"}, status_code=404)
+            candidate = (STATIC_DIR / full_path).resolve()
+            try:
+                candidate.relative_to(STATIC_DIR.resolve())
+                if candidate.is_file():
+                    return FileResponse(str(candidate))
+            except ValueError:
+                pass
+            return FileResponse(str(STATIC_DIR / "index.html"))
+
+    return app
+
+
+def _has_ffmpeg() -> bool:
+    return shutil.which("ffmpeg") is not None

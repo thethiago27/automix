@@ -1,0 +1,347 @@
+"""Interface de linha de comando (`automix`) no estilo direto e legível do `reelbeat`.
+
+Comandos:
+- `automix analyze <faixas_ou_pasta>`: analisa BPM, Camelot, LUFS, drop, seções e salva `.analysis.json`
+- `automix auto <faixas_ou_pasta>`: analisa, sequencia, otimiza transições com ML/DDSP e gera `mix.yaml`
+- `automix render <mix.yaml>`: renderiza o set completo masterizado (WAV/FLAC/MP3)
+- `automix preview <mix.yaml>`: gera áudio só das transições + painel espectral PNG
+- `automix fx <musica>`: aplica efeito DJ sincronizado ao BPM em uma música
+- `automix train <pasta>`: treina a rede neural `TransitionPolicyNet` via DDSP self-supervised
+- `automix gui [musicas]`: abre a interface gráfica AutoMix Studio (janela desktop nativa ou navegador)
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from . import __version__
+from .analysis import analyze_track, load_audio
+from .domain import EFFECT_KINDS, EffectSpec
+from .dsp import apply_track_effects, normalize_loudness, true_peak_limiter
+from .io import load_mixplan, save_analysis, save_mixplan
+from .ml import train_policy_net
+from .planner import AutoMixPlanner, PlanOptions
+from .render import analyze_or_load, render_mix, render_preview, save_audio
+
+AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aiff", ".aif"}
+
+
+def _collect_audio_files(inputs: list[str]) -> list[Path]:
+    files: list[Path] = []
+    for raw in inputs:
+        p = Path(raw)
+        if not p.exists():
+            raise FileNotFoundError(f"caminho não encontrado: {p}")
+        if p.is_dir():
+            found = sorted(f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in AUDIO_EXTS)
+            files.extend(found)
+        elif p.suffix.lower() in AUDIO_EXTS:
+            files.append(p)
+        else:
+            raise ValueError(f"formato de áudio não suportado: {p}")
+    # Remove duplicados preservando ordem
+    unique = list(dict.fromkeys(f.resolve() for f in files))
+    if not unique:
+        raise ValueError("nenhum arquivo de áudio encontrado nos caminhos informados")
+    return unique
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    files = _collect_audio_files(args.inputs)
+    for p in files:
+        ana = analyze_track(
+            p,
+            duration=args.duration,
+            prefer_neural_beats=not args.no_neural,
+            use_stems=args.stems,
+        )
+        out = Path(args.output) if (args.output and len(files) == 1) else p.with_suffix(".analysis.json")
+        save_analysis(ana, out)
+        secs = ", ".join(f"{s.label}[{s.start_beat}-{s.end_beat}]" for s in ana.sections)
+        print(
+            f"{p.name}: {ana.bpm:.1f} BPM | {ana.key} (conf {ana.key_confidence:.2f}) | "
+            f"{ana.lufs:.1f} LUFS | drop={ana.drop} | {len(ana.grid)} batidas"
+        )
+        print(f"  seções: {secs}")
+        print(f"  cue_in={list(ana.cue_in_candidates[:3])} | cue_out={list(ana.cue_out_candidates[:3])} -> {out}")
+    return 0
+
+
+def cmd_auto(args: argparse.Namespace) -> int:
+    files = _collect_audio_files(args.inputs)
+    if len(files) < 2:
+        raise ValueError("forneça pelo menos 2 músicas (ou uma pasta com 2+ músicas) para criar um automix")
+
+    out_yaml = Path(args.output)
+    analyses = []
+    ana_paths: dict[str, str] = {}
+
+    for idx, p in enumerate(files, 1):
+        print(f"[{idx}/{len(files)}] Analisando {p.name}...")
+        ana, jpath = analyze_or_load(
+            p,
+            cache_json=not args.reanalyze,
+            prefer_neural_beats=not args.no_neural,
+            use_stems=args.stems,
+        )
+        analyses.append(ana)
+        ana_paths[ana.file] = str(jpath)
+
+    print("Planejando setlist e otimizando transições (ML/DDSP)...")
+    opts = PlanOptions(
+        energy_arc=args.arc,
+        target_lufs=args.lufs,
+        transition_beats=args.beats,
+        allow_pitch_shift=not args.no_pitch_shift,
+        use_stems=args.stems,
+        add_track_fx=not args.no_fx,
+        ddsp_steps=args.ddsp_steps,
+        model_path=args.model,
+        base_dir=out_yaml.parent.resolve(),
+    )
+    plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths)
+    save_mixplan(plan, out_yaml)
+    print(f"Roteiro salvo em: {out_yaml}")
+    for note in plan.notes:
+        print(f"  • {note}")
+
+    if args.render:
+        out_audio = Path(args.render) if isinstance(args.render, str) else out_yaml.with_suffix(".wav")
+        res = render_mix(plan, base_dir=out_yaml.parent.resolve(), progress=print)
+        save_audio(res.audio, res.sr, out_audio)
+        print(
+            f"Mix renderizado: {out_audio} "
+            f"({res.duration_seconds:.1f}s | {res.lufs:.1f} LUFS | {res.true_peak_db:.1f} dBTP)"
+        )
+
+    if args.preview:
+        prev_wav = out_yaml.with_name(f"{out_yaml.stem}_preview.wav")
+        prev_png = out_yaml.with_name(f"{out_yaml.stem}_preview.png")
+        a_out, p_out, _ = render_preview(
+            plan, base_dir=out_yaml.parent.resolve(), output_audio=prev_wav, output_png=prev_png,
+        )
+        print(f"Prévia das transições: {a_out} | Diagnóstico visual: {p_out}")
+
+    return 0
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    plan_path = Path(args.plan)
+    plan = load_mixplan(plan_path)
+    out_audio = Path(args.output) if args.output else plan_path.with_suffix(".wav")
+    res = render_mix(plan, base_dir=plan_path.parent.resolve(), progress=print)
+    save_audio(res.audio, res.sr, out_audio)
+    print(
+        f"Mix salvo em {out_audio} ({res.duration_seconds:.1f}s | "
+        f"{res.lufs:.1f} LUFS | True Peak {res.true_peak_db:.1f} dBTP)"
+    )
+    return 0
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    plan_path = Path(args.plan)
+    plan = load_mixplan(plan_path)
+    out_audio = Path(args.audio) if args.audio else plan_path.with_name(f"{plan_path.stem}_preview.wav")
+    out_png = Path(args.image) if args.image else plan_path.with_name(f"{plan_path.stem}_preview.png")
+    a_out, p_out, res = render_preview(
+        plan,
+        base_dir=plan_path.parent.resolve(),
+        output_audio=out_audio,
+        output_png=out_png,
+        margin_seconds=args.margin,
+    )
+    print(f"Prévia salva em: {a_out} | Painel diagnóstico: {p_out} ({len(res.transitions)} transições)")
+    return 0
+
+
+def cmd_fx(args: argparse.Namespace) -> int:
+    src = Path(args.audio)
+    ana, _ = analyze_or_load(src, cache_json=True, prefer_neural_beats=not args.no_neural)
+    audio, sr = load_audio(src, sr=44100)
+
+    default_at = float(ana.drop - args.beats) if (ana.drop and ana.drop >= args.beats) else 16.0
+    at_beat = float(args.at) if args.at is not None else default_at
+    params: dict = {}
+    if args.effect == "filter_sweep":
+        params = {"mode": args.mode, "start_hz": args.start_hz, "end_hz": args.end_hz, "q": args.q}
+    elif args.effect == "echo_out":
+        params = {"subdivision": args.subdivision, "feedback": args.feedback, "tail_beats": 4.0}
+    elif args.effect == "beat_repeat":
+        params = {"divisions": [0.5, 0.25, 0.125], "hpf_start_hz": 160.0, "hpf_end_hz": 2600.0}
+    elif args.effect == "reverb_wash":
+        params = {"room_size": 0.85, "wet_start": 0.05, "wet_end": 0.80}
+    elif args.effect == "vinyl_brake":
+        params = {"curve_power": 2.2}
+    elif args.effect == "flanger":
+        params = {"period_beats": 4.0, "feedback": 0.45, "mix": 0.55}
+    elif args.effect == "eq_kill":
+        params = {"band": args.band, "gain": 0.0}
+
+    spec = EffectSpec(kind=args.effect, at_beat=at_beat, duration_beats=float(args.beats), params=params)
+    processed = apply_track_effects(audio, sr, ana.grid, (spec,))
+    processed, _ = normalize_loudness(processed, sr, target_lufs=args.lufs)
+    processed = true_peak_limiter(processed, sr, ceiling_db=-1.0)
+
+    out = Path(args.output) if args.output else src.with_name(f"{src.stem}_{args.effect}.wav")
+    save_audio(processed, sr, out)
+    print(
+        f"Efeito {args.effect!r} aplicado em [{at_beat:.1f}..{at_beat + args.beats:.1f}] "
+        f"batidas ({ana.bpm:.1f} BPM) -> {out}"
+    )
+    return 0
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    files = _collect_audio_files(args.inputs)
+    analyses = []
+    for idx, p in enumerate(files, 1):
+        print(f"[{idx}/{len(files)}] Carregando análise de {p.name}...")
+        ana, _ = analyze_or_load(p, cache_json=True, prefer_neural_beats=not args.no_neural)
+        analyses.append(ana)
+
+    print(f"Treinando TransitionPolicyNet via DDSP ({args.epochs} épocas, {args.pairs} pares)...")
+    _, report = train_policy_net(
+        analyses,
+        output_path=args.output,
+        epochs=args.epochs,
+        n_pairs=args.pairs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        device=args.device,
+    )
+    print(
+        f"Treino concluído! Loss: {report.initial_loss:.4f} -> {report.final_loss:.4f} | "
+        f"Acurácia de estilo: {report.style_accuracy * 100:.1f}% | Modelo salvo em: {report.checkpoint_path}"
+    )
+    return 0
+
+
+def cmd_gui(args: argparse.Namespace) -> int:
+    try:
+        from .gui import launch_gui
+    except ImportError as exc:
+        raise RuntimeError(
+            "Dependências da GUI não instaladas. Execute: uv pip install -e '.[gui]'"
+        ) from exc
+
+    return launch_gui(
+        host=args.host,
+        port=args.port,
+        browser=args.browser,
+        debug=args.debug,
+        workspace=args.workspace,
+        plan_path=args.plan,
+        inputs=args.inputs or None,
+        no_open=args.no_open,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="automix",
+        description="AutoMix DJ automático com DSP, matemática musical e Machine Learning (DDSP).",
+    )
+    p.add_argument("--version", action="version", version=f"automix {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    # analyze
+    a = sub.add_parser("analyze", help="analisa BPM, tonalidade Camelot, LUFS, drop, seções e cue points")
+    a.add_argument("inputs", nargs="+", help="arquivos ou pastas de música")
+    a.add_argument("-o", "--output", help="caminho do JSON (apenas quando há 1 arquivo)")
+    a.add_argument("--duration", type=float, help="analisa apenas os primeiros N segundos")
+    a.add_argument("--stems", action="store_true", help="usa separação de stems para atividade vocal exata")
+    a.add_argument("--no-neural", action="store_true", help="desativa beat_this e usa librosa")
+    a.set_defaults(func=cmd_analyze)
+
+    # auto
+    au = sub.add_parser("auto", help="cria automaticamente o roteiro mix.yaml com ML/DDSP (e opcionalmente renderiza)")
+    au.add_argument("inputs", nargs="+", help="arquivos ou pasta de músicas")
+    au.add_argument("-o", "--output", default="mix.yaml", help="arquivo YAML do roteiro (padrão: mix.yaml)")
+    au.add_argument("--arc", default="warmup_peak_cooldown",
+                    choices=["warmup_peak_cooldown", "ascending", "club_peak", "chill", "keep_order"],
+                    help="curva de energia do set")
+    au.add_argument("--beats", type=int, help="força duração fixa de transição em batidas (ex.: 16 ou 32)")
+    au.add_argument("--lufs", type=float, default=-14.0, help="loudness alvo EBU R128 em LUFS (padrão: -14.0)")
+    au.add_argument("--ddsp-steps", type=int, default=120, help="iterações do otimizador DDSP por transição")
+    au.add_argument("--model", help="checkpoint .pt treinado da TransitionPolicyNet (opcional)")
+    au.add_argument("--stems", action="store_true", help="habilita separação de stems nas transições")
+    au.add_argument("--no-pitch-shift", action="store_true", help="desativa pitch-shift harmônico ±1 semitom")
+    au.add_argument("--no-fx", action="store_true", help="não agenda efeitos DJ solo nos risers")
+    au.add_argument("--no-neural", action="store_true", help="usa detector de batidas librosa")
+    au.add_argument("--reanalyze", action="store_true", help="ignora .analysis.json em cache")
+    au.add_argument("--render", nargs="?", const=True, help="já renderiza o mix (opcional: caminho do arquivo)")
+    au.add_argument("--preview", action="store_true", help="gera também prévia das transições + gráfico PNG")
+    au.set_defaults(func=cmd_auto)
+
+    # render
+    r = sub.add_parser("render", help="renderiza o áudio final masterizado a partir de um mix.yaml")
+    r.add_argument("plan", help="arquivo mix.yaml")
+    r.add_argument("-o", "--output", help="arquivo de saída (.wav, .flac, .mp3)")
+    r.set_defaults(func=cmd_render)
+
+    # preview
+    pv = sub.add_parser("preview", help="gera áudio só das transições + painel espectral PNG")
+    pv.add_argument("plan", help="arquivo mix.yaml")
+    pv.add_argument("--audio", help="áudio de saída da prévia")
+    pv.add_argument("--image", help="PNG de saída do diagnóstico espectral")
+    pv.add_argument("--margin", type=float, default=4.0, help="segundos antes/depois de cada virada")
+    pv.set_defaults(func=cmd_preview)
+
+    # fx
+    fx = sub.add_parser("fx", help="aplica efeito DJ sincronizado ao BPM em uma música")
+    fx.add_argument("audio", help="arquivo de música")
+    fx.add_argument("--effect", required=True, choices=list(EFFECT_KINDS), help="tipo de efeito DJ")
+    fx.add_argument("--at", type=float, help="batida de início (padrão: imediatamente antes do drop)")
+    fx.add_argument("--beats", type=float, default=8.0, help="duração em batidas (padrão: 8)")
+    fx.add_argument("--mode", default="hp", choices=["hp", "lp", "color"], help="modo para filter_sweep")
+    fx.add_argument("--start-hz", type=float, default=80.0)
+    fx.add_argument("--end-hz", type=float, default=4200.0)
+    fx.add_argument("--q", type=float, default=1.4)
+    fx.add_argument("--subdivision", type=float, default=0.75, help="subdivisão de batida para echo_out")
+    fx.add_argument("--feedback", type=float, default=0.55, help="feedback para echo_out")
+    fx.add_argument("--band", default="low", choices=["low", "mid", "high"], help="banda para eq_kill")
+    fx.add_argument("--lufs", type=float, default=-14.0)
+    fx.add_argument("--no-neural", action="store_true")
+    fx.add_argument("-o", "--output", help="arquivo de saída")
+    fx.set_defaults(func=cmd_fx)
+
+    # train
+    tr = sub.add_parser("train", help="treina a rede neural TransitionPolicyNet via DDSP na sua biblioteca")
+    tr.add_argument("inputs", nargs="+", help="arquivos ou pasta de músicas")
+    tr.add_argument("-o", "--output", default="automix_policy.pt", help="arquivo .pt de saída")
+    tr.add_argument("--epochs", type=int, default=30)
+    tr.add_argument("--pairs", type=int, default=256, help="pares sintéticos de transição amostrados")
+    tr.add_argument("--batch-size", type=int, default=32)
+    tr.add_argument("--lr", type=float, default=2e-3)
+    tr.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    tr.add_argument("--no-neural", action="store_true")
+    tr.set_defaults(func=cmd_train)
+
+    # gui
+    g = sub.add_parser("gui", help="abre o AutoMix Studio GUI (janela desktop nativa ou navegador)")
+    g.add_argument("inputs", nargs="*", help="arquivos ou pastas de música para carregar ao iniciar")
+    g.add_argument("--plan", help="arquivo mix.yaml para abrir inicialmente")
+    g.add_argument("--browser", action="store_true", help="abre no navegador em vez da janela desktop nativa")
+    g.add_argument("--host", default="127.0.0.1")
+    g.add_argument("--port", type=int, default=0, help="porta HTTP local (0 = automática)")
+    g.add_argument("--workspace", help="diretório de trabalho para prévias e renders")
+    g.add_argument("--debug", action="store_true", help="ativa logs detalhados e DevTools")
+    g.add_argument("--no-open", action="store_true", help="não abre aba do navegador (com --browser)")
+    g.set_defaults(func=cmd_gui)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"erro: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
