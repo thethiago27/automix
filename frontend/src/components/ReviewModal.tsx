@@ -90,10 +90,10 @@ export function ReviewModal({ open, isBusy, llmHealth, lastReview, onClose, onRu
         onClick={(e) => e.stopPropagation()}
         className="animate-fade-in w-full max-w-[680px] max-h-[90vh] flex flex-col rounded-xl bg-panel border border-line-strong shadow-[0_24px_64px_-12px_rgba(0,0,0,0.8)]"
       >
-        <div className="px-5 py-4 border-b border-line flex items-start justify-between gap-3">
+        <div className="px-5 py-4 border-b border-line flex items-start justify-between gap-3 bg-panel/80">
           <div className="min-w-0">
             <h2 id="review-title" className="text-base font-semibold text-fg flex items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-accent" aria-hidden />
+              <ShieldCheck className="w-4 h-4 text-fx" aria-hidden />
               Revisar mix com IA
             </h2>
             <p className="mt-1 text-[13px] text-muted">
@@ -164,7 +164,7 @@ export function ReviewModal({ open, isBusy, llmHealth, lastReview, onClose, onRu
                 value={instructions}
                 onChange={(e) => setInstructions(e.target.value)}
                 placeholder="Ex.: transições mais longas e suaves, sem freio de vinil"
-                className="w-full px-2.5 py-2 rounded-lg text-[13px] bg-base border border-line text-fg placeholder:text-subtle focus:outline-none focus:border-accent/60 resize-none"
+                className="w-full px-2.5 py-2 rounded-lg text-[13px] bg-well border border-line text-fg placeholder:text-subtle focus:outline-none focus:border-accent/60 resize-none"
               />
             </div>
 

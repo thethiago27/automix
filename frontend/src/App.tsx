@@ -270,29 +270,50 @@ export default function App() {
       audioEngine.pause();
       return;
     }
+    const cachedWf = waveformCache[track.track_id];
     playSource(
       {
         id: `track-${track.track_id}`,
         title: track.name,
-        subtitle: `${track.bpm.toFixed(1)} BPM · tom ${track.key}`,
+        subtitle: `${track.bpm.toFixed(1)} BPM · ${track.key} (${track.key_name})`,
         url,
         badge: 'Música',
+        deckLabel: 'DECK',
         accent: 'cyan',
+        bpm: track.bpm,
+        musicalKey: track.key,
+        trackId: track.track_id,
+        waveform: cachedWf?.waveform,
       },
       sec ?? 0
     );
+    if (!cachedWf) {
+      void api
+        .trackWaveform(track.track_id)
+        .then((wf) => {
+          setWaveformCache((prev) => ({ ...prev, [track.track_id]: wf }));
+          audioEngine.updateMeta({ waveform: wf.waveform }, url);
+        })
+        .catch(() => {});
+    }
   };
 
-  const handlePlayFullMix = () => {
+  const handlePlayFullMix = (startSec = 0) => {
     if (!lastRender) return;
-    playSource({
-      id: `master-${lastRender.audio_url}`,
-      title: 'Mix exportado',
-      subtitle: `${lastRender.lufs.toFixed(1)} LUFS · pico ${lastRender.true_peak_db.toFixed(1)} dBTP`,
-      url: lastRender.audio_url,
-      badge: 'Mix',
-      accent: 'mint',
-    });
+    playSource(
+      {
+        id: `master-${lastRender.audio_url}`,
+        title: 'Master do Set',
+        subtitle: `${lastRender.lufs.toFixed(1)} LUFS · pico ${lastRender.true_peak_db.toFixed(1)} dBTP`,
+        url: lastRender.audio_url,
+        badge: 'Mix',
+        deckLabel: 'MASTER',
+        accent: 'mint',
+        waveform: lastRender.waveform,
+        transitionSpans: lastRender.transition_spans_sec,
+      },
+      startSec
+    );
   };
 
   const handlePlayTransitionsPreview = () => {
@@ -300,9 +321,10 @@ export default function App() {
     playSource({
       id: `preview-${lastRender.preview_url}`,
       title: 'Só as transições',
-      subtitle: 'Trechos das transições do mix exportado',
+      subtitle: 'Trechos costurados das transições do mix exportado',
       url: lastRender.preview_url,
       badge: 'Prévia',
+      deckLabel: 'PRÉVIA',
       accent: 'violet',
     });
   };
@@ -432,7 +454,12 @@ export default function App() {
         subtitle: tr ? `${TRANSITION_STYLE_META[tr.style].title} · ${tr.beats} batidas` : 'Prévia da transição',
         url: aud.audio_url,
         badge: 'Transição',
+        deckLabel: 'A → B',
         accent: 'violet',
+        bpm: tr?.bpm_a,
+        musicalKey: tr ? `${tr.key_a} → ${tr.key_b}` : undefined,
+        fromTitle: tr?.from_name,
+        toTitle: tr?.to_name,
         highlightStart: aud.transition_start_sec,
         highlightEnd: aud.transition_end_sec,
       });
@@ -578,8 +605,11 @@ export default function App() {
                 hasFfmpeg={health?.has_ffmpeg ?? false}
                 isBusy={isBusy}
                 isRendering={isRendering}
+                isPlayingMaster={Boolean(player.playing && lastRender && playingUrl === lastRender.audio_url)}
+                masterPlayheadSec={lastRender && playingUrl === lastRender.audio_url ? player.currentTime : null}
                 onRender={(opts) => void handleRenderMix(opts)}
-                onPlayMaster={handlePlayFullMix}
+                onPlayMaster={(sec) => handlePlayFullMix(sec)}
+                onPause={() => audioEngine.pause()}
                 onPlayTransitionsPreview={handlePlayTransitionsPreview}
                 onOpenDiagnostic={() => setDiagnosticUrl(lastRender?.diagnostic_url ?? null)}
                 onGoToMix={() => setTab(plan ? 'mix' : 'library')}

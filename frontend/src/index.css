@@ -1,32 +1,41 @@
 @import "tailwindcss";
 
 /*
- * AutoMix Studio — tokens.
- * Uma cor de destaque (ciano) para ação principal e seleção; verde/âmbar/rosa só
- * para estado (ok / atenção / problema). Todo o resto é neutro.
+ * AutoMix Studio — Pro DJ Console Design System.
+ * Chassi escuro anodizado, cavidades recuadas para waveforms/LCD/VU e paleta funcional:
+ * - Ciano: Deck A / ação principal / foco
+ * - Coral: Deck B / cue-out / alerta crítico
+ * - Âmbar: CUE / drop / atenção
+ * - Esmeralda: Play / OK / zona nominal do VU
+ * - Violeta: FX / IA / DDSP
  */
 @theme {
-  --color-base: #0a0c11;
-  --color-panel: #11141b;
-  --color-raised: #171b24;
-  --color-hover: #1e2330;
+  --color-well: #06080d;
+  --color-base: #0a0d14;
+  --color-panel: #101520;
+  --color-raised: #171d2b;
+  --color-hover: #20283a;
   --color-line: rgb(255 255 255 / 0.08);
   --color-line-strong: rgb(255 255 255 / 0.16);
 
-  --color-fg: #eceff5;
-  --color-muted: #a6aebd;
-  --color-subtle: #7f889a;
+  --color-fg: #f0f4fa;
+  --color-muted: #9aa5bb;
+  --color-subtle: #6f7b93;
 
   --color-accent: #22d3ee;
   --color-accent-hover: #5ee3f5;
-  --color-accent-fg: #04232a;
-  --color-accent-soft: rgb(34 211 238 / 0.12);
+  --color-accent-fg: #031e25;
+  --color-accent-soft: rgb(34 211 238 / 0.13);
+
+  --color-deck-b: #fb7185;
+  --color-cue: #f59e0b;
+  --color-fx: #a78bfa;
 
   --color-ok: #34d399;
   --color-warn: #fbbf24;
   --color-bad: #fb7185;
 
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "Segoe UI", Roboto, sans-serif;
   --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -97,15 +106,77 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Superfícies compartilhadas: planas, uma borda fina, sem brilho */
+/* Módulos anodizados: profundidade tátil sutil com chanfro superior */
 .studio-panel {
-  background: var(--color-panel);
+  background: linear-gradient(180deg, #121825 0%, #0f141e 100%);
   border: 1px solid var(--color-line);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.045),
+    0 8px 24px -16px rgb(0 0 0 / 0.7);
 }
 
 .studio-card {
-  background: var(--color-raised);
+  background: linear-gradient(180deg, #192030 0%, #151b28 100%);
   border: 1px solid var(--color-line);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.04);
+}
+
+/* Cavidade recuada para displays LCD, waveforms, curvas e VU meters */
+.studio-well {
+  background: var(--color-well);
+  border: 1px solid rgb(255 255 255 / 0.07);
+  box-shadow:
+    inset 0 2px 6px rgb(0 0 0 / 0.65),
+    0 1px 0 rgb(255 255 255 / 0.03);
+}
+
+/* Chassi principal da Dock DJ */
+.dj-dock-shell {
+  background: linear-gradient(180deg, #141a26 0%, #0c1018 55%, #090c12 100%);
+  border-top: 1px solid rgb(255 255 255 / 0.11);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.08),
+    0 -14px 36px -12px rgb(0 0 0 / 0.8);
+}
+
+/* Display LCD de telemetria dentro da Dock e painéis */
+.dj-lcd {
+  background: linear-gradient(180deg, #070a10 0%, #05070c 100%);
+  border: 1px solid rgb(255 255 255 / 0.08);
+  box-shadow:
+    inset 0 2px 8px rgb(0 0 0 / 0.75),
+    0 1px 0 rgb(255 255 255 / 0.04);
+}
+
+/* Botões físicos estilo CDJ / DJM */
+.dj-pad-play {
+  background: radial-gradient(circle at 35% 30%, #1d2638 0%, #111622 72%, #0b0e17 100%);
+  box-shadow:
+    inset 0 1px 1px rgb(255 255 255 / 0.1),
+    0 3px 8px rgb(0 0 0 / 0.65);
+}
+
+.dj-pad-play[data-active="true"] {
+  border-color: rgb(52 211 153 / 0.9);
+  box-shadow:
+    inset 0 0 12px rgb(52 211 153 / 0.25),
+    0 0 14px -2px rgb(52 211 153 / 0.55),
+    0 3px 8px rgb(0 0 0 / 0.6);
+}
+
+.dj-pad-cue {
+  background: radial-gradient(circle at 35% 30%, #1d2638 0%, #111622 72%, #0b0e17 100%);
+  box-shadow:
+    inset 0 1px 1px rgb(255 255 255 / 0.1),
+    0 3px 8px rgb(0 0 0 / 0.65);
+}
+
+.dj-pad-cue[data-lit="true"] {
+  border-color: rgb(245 158 11 / 0.85);
+  box-shadow:
+    inset 0 0 10px rgb(245 158 11 / 0.22),
+    0 0 12px -3px rgb(245 158 11 / 0.45),
+    0 3px 8px rgb(0 0 0 / 0.6);
 }
 
 /* Barras de rolagem discretas */
@@ -119,22 +190,22 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgb(166 174 189 / 0.18);
+  background: rgb(154 165 187 / 0.18);
   border-radius: 9999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgb(166 174 189 / 0.34);
+  background: rgb(154 165 187 / 0.34);
   background-clip: padding-box;
 }
 
-/* Sliders */
+/* Sliders padrão do estúdio */
 input[type="range"].studio-slider {
   -webkit-appearance: none;
   appearance: none;
-  background: rgb(255 255 255 / 0.1);
+  background: rgb(255 255 255 / 0.11);
   height: 4px;
   border-radius: 999px;
   outline: none;
@@ -148,6 +219,7 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
   border-radius: 999px;
   background: #f8fafc;
   border: 3px solid var(--color-accent);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.6);
   cursor: pointer;
   transition: transform 0.15s ease-out;
 }
@@ -158,6 +230,36 @@ input[type="range"].studio-slider::-webkit-slider-thumb:hover {
 
 input[type="range"].studio-slider:focus-visible::-webkit-slider-thumb {
   box-shadow: 0 0 0 3px rgb(34 211 238 / 0.35);
+}
+
+/* Fader estilo hardware DJ (pitch / master) */
+input[type="range"].dj-fader {
+  -webkit-appearance: none;
+  appearance: none;
+  background: linear-gradient(180deg, #05070b 0%, #0c1018 100%);
+  border: 1px solid rgb(255 255 255 / 0.09);
+  height: 6px;
+  border-radius: 999px;
+  outline: none;
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / 0.85);
+}
+
+input[type="range"].dj-fader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 20px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #d8e1ef 0%, #8a95aa 50%, #5c667a 100%);
+  border: 1px solid #090c12;
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.7),
+    0 2px 5px rgb(0 0 0 / 0.8);
+  cursor: ew-resize;
+}
+
+input[type="range"].dj-fader::-webkit-slider-thumb:hover {
+  background: linear-gradient(180deg, #f3f7fd 0%, #aab5c9 50%, #737e93 100%);
 }
 
 @keyframes fade-in-up {
@@ -173,6 +275,49 @@ input[type="range"].studio-slider:focus-visible::-webkit-slider-thumb {
 
 .animate-fade-in {
   animation: fade-in-up 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.28);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-eq-1 {
+  transform-origin: bottom;
+  animation: eq-bounce 0.62s ease-in-out infinite;
+}
+
+.animate-eq-2 {
+  transform-origin: bottom;
+  animation: eq-bounce 0.48s ease-in-out 0.16s infinite;
+}
+
+.animate-eq-3 {
+  transform-origin: bottom;
+  animation: eq-bounce 0.72s ease-in-out 0.08s infinite;
+}
+
+@keyframes cue-pulse {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 0 8px rgb(52 211 153 / 0.12),
+      0 0 8px -3px rgb(52 211 153 / 0.35);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 14px rgb(52 211 153 / 0.28),
+      0 0 14px -2px rgb(52 211 153 / 0.6);
+  }
+}
+
+.dj-cue-ready {
+  animation: cue-pulse 1.5s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

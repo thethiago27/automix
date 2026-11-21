@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Check, Download, Play, PlusCircle, Wand2 } from 'lucide-react';
+import { Check, Download, Flame, Play, PlusCircle, Wand2 } from 'lucide-react';
 import { api, getNativeBridge } from '../api/client';
+import type { AudioSourceMeta } from '../audio/player';
 import type { EffectKind, FxPreviewData, MixPlanData, TrackSummary, TrackWaveformData } from '../types/studio';
 import { EFFECT_META } from '../utils/music';
-import { Button, EmptyState, FieldLabel, Segmented, inputClass } from './ui';
+import { Button, CamelotBadge, EmptyState, FieldLabel, Segmented, inputClass } from './ui';
 import { WaveformCanvas } from './WaveformCanvas';
 
 interface FxLabViewProps {
@@ -12,16 +13,7 @@ interface FxLabViewProps {
   waveform: TrackWaveformData | null;
   plan: MixPlanData | null;
   onSelectTrack: (trackId: string) => void;
-  onPlayUrl: (opts: {
-    id: string;
-    title: string;
-    subtitle: string;
-    url: string;
-    badge: string;
-    accent: 'violet' | 'cyan';
-    highlightStart?: number;
-    highlightEnd?: number;
-  }) => void;
+  onPlayUrl: (opts: AudioSourceMeta) => void;
   onPlanUpdated: (plan: MixPlanData) => void;
   onToast: (msg: string, kind?: 'ok' | 'err') => void;
 }
@@ -108,7 +100,7 @@ export function FxLabView({
 
   if (!activeTrack) {
     return (
-      <EmptyState icon={<Wand2 className="w-6 h-6" />} title="Nenhuma música para aplicar efeitos">
+      <EmptyState icon={<Wand2 className="w-7 h-7" />} title="Nenhuma música para aplicar efeitos">
         Adicione músicas na etapa Músicas para testar repetição de batida, filtro, eco, reverb, freio de vinil, flanger
         ou corte de frequência no ritmo da música.
       </EmptyState>
@@ -136,7 +128,10 @@ export function FxLabView({
         subtitle: `Efeito da batida ${atBeat} à ${endBeat}`,
         url: res.wet_url,
         badge: 'Com efeito',
+        deckLabel: 'FX WET',
         accent: 'violet',
+        bpm: activeTrack.bpm,
+        musicalKey: activeTrack.key,
         highlightStart: res.fx_start_sec,
         highlightEnd: res.fx_end_sec,
       });
@@ -180,20 +175,27 @@ export function FxLabView({
 
   return (
     <div className="h-full overflow-y-auto">
-      <div className="max-w-[1200px] mx-auto p-6 space-y-6">
+      <div className="max-w-[1220px] mx-auto p-6 space-y-5">
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">Efeitos</h1>
+            <span className="text-[10px] font-mono-studio font-semibold uppercase tracking-widest text-fx">
+              Beat-Synced FX Rack
+            </span>
+            <h1 className="text-xl font-semibold text-fg tracking-[-0.02em] mt-0.5">Laboratório de Efeitos</h1>
             <p className="text-[13px] text-muted mt-0.5">
-              Aplique um efeito no ritmo de uma música. Clique na forma de onda para escolher onde ele começa.
+              Clique na forma de onda para escolher a batida inicial e compare Wet vs Dry direto no Deck DJ.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <CamelotBadge musicalKey={activeTrack.key} size="md" />
+            <span className="text-xs font-mono-studio text-muted px-2.5 py-1 rounded-lg studio-well whitespace-nowrap shrink-0">
+              {activeTrack.bpm.toFixed(1)} BPM
+            </span>
             <select
               value={activeTrack.track_id}
               onChange={(e) => onSelectTrack(e.target.value)}
               aria-label="Música"
-              className={`${inputClass} w-[280px]`}
+              className="h-8 w-[240px] px-2.5 rounded-lg text-[13px] bg-well border border-line text-fg focus:outline-none focus:border-accent/60 transition-colors"
             >
               {tracks.map((t) => (
                 <option key={t.track_id} value={t.track_id}>
@@ -205,6 +207,7 @@ export function FxLabView({
               <Button
                 variant="secondary"
                 onClick={() => setAtBeat(Math.max(0, activeTrack.drop! - durationBeats))}
+                icon={<Flame className="w-3.5 h-3.5 text-cue" />}
                 title="Posiciona o efeito para terminar exatamente no drop"
               >
                 Antes do drop
@@ -218,22 +221,22 @@ export function FxLabView({
             data={waveform}
             fxWindow={{ startBeat: atBeat, endBeat, color: meta.color }}
             playheadSec={null}
-            height={150}
+            height={156}
             onClickBeat={(beat) => setAtBeat(beat)}
           />
         ) : (
-          <div className="h-[150px] rounded-lg bg-base border border-line flex items-center justify-center text-[13px] text-subtle">
-            Carregando forma de onda…
+          <div className="h-[156px] rounded-xl studio-well flex items-center justify-center text-[13px] text-subtle">
+            Carregando forma de onda RGB…
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-6 items-start">
-          {/* Escolha do efeito */}
+        <div className="grid grid-cols-1 lg:grid-cols-[330px_minmax(0,1fr)] gap-6 items-start">
+          {/* Rack de seleção de efeitos */}
           <section aria-labelledby="fx-kind">
-            <h2 id="fx-kind" className="text-[13px] font-semibold text-fg mb-2">
-              Efeito
+            <h2 id="fx-kind" className="text-xs font-mono-studio font-semibold uppercase tracking-wider text-subtle mb-2.5">
+              Unidade de Efeito
             </h2>
-            <div role="radiogroup" aria-labelledby="fx-kind" className="space-y-1">
+            <div role="radiogroup" aria-labelledby="fx-kind" className="space-y-1.5">
               {(Object.keys(EFFECT_META) as EffectKind[]).map((k) => {
                 const em = EFFECT_META[k];
                 const active = kind === k;
@@ -244,12 +247,20 @@ export function FxLabView({
                     role="radio"
                     aria-checked={active}
                     onClick={() => selectKind(k)}
-                    className={`w-full px-3 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
-                      active ? 'bg-accent-soft border-accent/50' : 'border-transparent hover:bg-raised'
+                    style={active ? { borderColor: `${em.color}77`, backgroundColor: `${em.color}16` } : undefined}
+                    className={`relative w-full pl-4 pr-3 py-2.5 rounded-xl border text-left transition-all cursor-pointer overflow-hidden ${
+                      active
+                        ? 'shadow-[inset_0_1px_0_rgba(255,255,255,0.07)]'
+                        : 'bg-panel/70 border-line hover:bg-raised hover:border-line-strong'
                     }`}
                   >
-                    <span className="block text-[13px] font-medium text-fg">{em.title}</span>
-                    <span className="block text-xs text-subtle leading-snug mt-0.5">{em.desc}</span>
+                    <span
+                      aria-hidden
+                      className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full"
+                      style={{ backgroundColor: em.color, opacity: active ? 1 : 0.45 }}
+                    />
+                    <span className="block text-[13px] font-semibold text-fg">{em.title}</span>
+                    <span className="block text-xs text-muted leading-snug mt-0.5">{em.desc}</span>
                   </button>
                 );
               })}
@@ -258,17 +269,20 @@ export function FxLabView({
 
           {/* Parâmetros + ações */}
           <section aria-label="Ajustes do efeito" className="studio-panel rounded-xl p-5 space-y-6">
-            <div>
-              <h2 className="text-base font-semibold text-fg">{meta.title}</h2>
-              <p className="text-[13px] text-muted mt-0.5 tabular-nums">
-                Da batida {atBeat} à {endBeat} ({durationBeats} batidas a {activeTrack.bpm.toFixed(0)} BPM)
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-line">
+              <div className="flex items-center gap-2.5">
+                <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: meta.color }} aria-hidden />
+                <h2 className="text-base font-semibold text-fg">{meta.title}</h2>
+              </div>
+              <span className="text-xs font-mono-studio text-muted px-2.5 py-1 rounded-lg studio-well">
+                B{atBeat} → B{endBeat} ({durationBeats}b · {activeTrack.bpm.toFixed(0)} BPM)
+              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
               <ParamSlider
                 label="Começa na batida"
-                display={String(atBeat)}
+                display={`B${atBeat}`}
                 min={0}
                 max={Math.max(8, activeTrack.beats_count - 4)}
                 step={1}
@@ -282,7 +296,7 @@ export function FxLabView({
                   value={durationBeats}
                   onChange={setDurationBeats}
                   className="w-full"
-                  options={[2, 4, 8, 16].map((d) => ({ value: d, label: String(d) }))}
+                  options={[2, 4, 8, 16].map((d) => ({ value: d, label: `${d}b` }))}
                 />
               </div>
             </div>
@@ -359,7 +373,7 @@ export function FxLabView({
 
               {kind === 'eq_kill' && (
                 <div className="sm:col-span-3">
-                  <FieldLabel>Cortar</FieldLabel>
+                  <FieldLabel>Cortar faixa</FieldLabel>
                   <Segmented
                     label="Faixa de frequência a cortar"
                     value={String(params.band ?? 'low')}
@@ -376,7 +390,7 @@ export function FxLabView({
 
             <div className="border-t border-line pt-5 flex flex-wrap items-center gap-2">
               <Button variant="primary" size="lg" loading={rendering} onClick={() => void handlePreview()} icon={<Play className="w-4 h-4 fill-current" />}>
-                {rendering ? 'Preparando…' : 'Ouvir com efeito'}
+                {rendering ? 'Renderizando…' : 'Ouvir WET (com efeito)'}
               </Button>
               {preview && (
                 <Button
@@ -389,18 +403,21 @@ export function FxLabView({
                       subtitle: 'Mesmo trecho, sem efeito',
                       url: preview.dry_url,
                       badge: 'Original',
+                      deckLabel: 'FX DRY',
                       accent: 'cyan',
+                      bpm: activeTrack.bpm,
+                      musicalKey: activeTrack.key,
                       highlightStart: preview.fx_start_sec,
                       highlightEnd: preview.fx_end_sec,
                     })
                   }
                 >
-                  Ouvir original
+                  Ouvir DRY (original)
                 </Button>
               )}
               <span className="flex-1" />
               <Button
-                variant="ghost"
+                variant="secondary"
                 onClick={() => void handleApplyToPlan()}
                 disabled={!plan || !inPlan}
                 title={!plan ? 'Crie o mix primeiro' : !inPlan ? 'Esta música não está no mix' : undefined}
@@ -409,7 +426,7 @@ export function FxLabView({
                 {applied ? 'Adicionado ao mix' : 'Adicionar ao mix'}
               </Button>
               <Button variant="ghost" loading={exporting} onClick={() => void handleExport()} icon={<Download className="w-4 h-4" />}>
-                Exportar música com efeito
+                Exportar faixa
               </Button>
             </div>
           </section>

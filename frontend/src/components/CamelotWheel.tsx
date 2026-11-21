@@ -107,9 +107,12 @@ export function CamelotWheel({ tracks, plan, onSelectTrack, onPlayTrack }: Camel
     <div className="h-full overflow-y-auto">
       <div className="max-w-[1200px] mx-auto p-6">
         <div className="mb-6">
-          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">Harmonia</h1>
+          <span className="text-[10px] font-mono-studio font-semibold uppercase tracking-widest text-accent">
+            Harmonic Mixing
+          </span>
+          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em] mt-0.5">Roda de Camelot</h1>
           <p className="text-[13px] text-muted mt-0.5 max-w-[70ch]">
-            Músicas em tons vizinhos na roda de Camelot soam bem juntas. Clique num tom para ver o que combina com ele.
+            Músicas em tons vizinhos na roda de Camelot soam perfeitas juntas. Clique num setor para inspecionar faixas compatíveis e ouvir no Deck DJ.
           </p>
         </div>
       <div className="grid grid-cols-12 gap-6">

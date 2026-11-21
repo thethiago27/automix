@@ -226,7 +226,7 @@ def launch_gui(
             width=1460,
             height=920,
             min_size=(1120, 720),
-            background_color="#07090e",
+            background_color="#0a0d14",
             text_select=True,
         )
         bridge.attach(window)

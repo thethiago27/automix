@@ -95,7 +95,7 @@ export function WaveformCanvas({
     const secToX = (sec: number) => Math.max(0, Math.min(w, (sec / duration) * w));
 
     // Background subtle depth
-    ctx.fillStyle = '#0a0c11';
+    ctx.fillStyle = '#06080d';
     ctx.fillRect(0, 0, w, h);
 
     // 1. Structural Sections Ribbon + subtle column tint
@@ -379,7 +379,7 @@ export function WaveformCanvas({
   };
 
   return (
-    <div className="relative rounded-lg overflow-hidden border border-line bg-base">
+    <div className="relative rounded-xl overflow-hidden studio-well">
       <canvas
         ref={canvasRef}
         style={{ height }}
@@ -393,8 +393,8 @@ export function WaveformCanvas({
         className={`w-full block ${draggingHandle ? 'cursor-ew-resize' : 'cursor-crosshair'}`}
       />
       {hoverSec !== null && (
-        <div className="pointer-events-none absolute bottom-1.5 right-2.5 px-2 py-0.5 rounded bg-base/90 border border-line text-[11px] tabular-nums text-muted">
-          {formatTime(hoverSec)} · batida {secToNearestBeat(hoverSec)}
+        <div className="pointer-events-none absolute bottom-1.5 right-2.5 px-2 py-0.5 rounded bg-well/95 border border-line text-[11px] font-mono-studio text-fg">
+          {formatTime(hoverSec)} · B{secToNearestBeat(hoverSec)}
         </div>
       )}
     </div>

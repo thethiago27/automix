@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowRight, CheckCircle2, RotateCcw, Sparkles } from 'lucide-react';
 import type { EnergyArc, LlmReviewHealth, ModelInfo } from '../types/studio';
-import { ENERGY_ARCS } from '../utils/music';
+import { ENERGY_ARCS, formatTime } from '../utils/music';
 import { Button, Disclosure, FieldLabel, Segmented, Switch, inputClass } from './ui';
 
 export interface CreateMixOptions {
@@ -25,6 +25,7 @@ interface CreateMixPanelProps {
   /** Músicas da biblioteca que não estão no mix atual. */
   missingFromPlan: number;
   planTrackCount: number;
+  planDurationSec?: number | null;
   isBusy: boolean;
   models: ModelInfo[];
   activeModelPath: string | null;
@@ -38,6 +39,7 @@ export function CreateMixPanel({
   hasPlan,
   missingFromPlan,
   planTrackCount,
+  planDurationSec,
   isBusy,
   models,
   activeModelPath,
@@ -88,18 +90,35 @@ export function CreateMixPanel({
   if (hasPlan && !editing) {
     return (
       <section aria-labelledby="create-mix-title" className="studio-panel rounded-xl p-5">
-        <h2 id="create-mix-title" className="text-base font-semibold text-fg tracking-[-0.01em]">
-          Mix pronto
+        <div className="flex items-center gap-2 text-ok">
+          <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden />
+          <span className="text-[11px] font-mono-studio font-semibold uppercase tracking-wider">Set montado</span>
+        </div>
+        <h2 id="create-mix-title" className="mt-1.5 text-base font-semibold text-fg tracking-[-0.01em]">
+          Mix pronto para audição
         </h2>
-        <p className="mt-1 text-[13px] text-muted leading-relaxed">
-          {planTrackCount} músicas no mix.{' '}
+
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          <div className="studio-well rounded-lg px-3 py-2">
+            <span className="block text-[10px] font-mono-studio uppercase tracking-wider text-subtle">Faixas</span>
+            <span className="block mt-0.5 text-sm font-mono-studio font-semibold text-fg">{planTrackCount}</span>
+          </div>
+          <div className="studio-well rounded-lg px-3 py-2">
+            <span className="block text-[10px] font-mono-studio uppercase tracking-wider text-subtle">Duração</span>
+            <span className="block mt-0.5 text-sm font-mono-studio font-semibold text-fg">
+              {planDurationSec ? formatTime(planDurationSec) : '—'}
+            </span>
+          </div>
+        </div>
+
+        <p className="mt-3 text-[13px] text-muted leading-relaxed">
           {missingFromPlan > 0
             ? `${missingFromPlan} ${missingFromPlan === 1 ? 'música nova ainda não entrou' : 'músicas novas ainda não entraram'}. Refaça o mix para incluir.`
-            : 'Ouça e ajuste as transições na próxima etapa.'}
+            : 'Ouça as transições, ajuste pontos de entrada/saída e refine curvas na etapa Mix.'}
         </p>
         <div className="mt-4 space-y-2">
           <Button variant="primary" size="lg" className="w-full" onClick={onGoToMix} icon={<ArrowRight className="w-4 h-4" />}>
-            Ver o mix
+            Abrir estúdio do mix
           </Button>
           <Button
             variant={missingFromPlan > 0 ? 'secondary' : 'ghost'}
@@ -118,22 +137,28 @@ export function CreateMixPanel({
 
   return (
     <section aria-labelledby="create-mix-title" className="studio-panel rounded-xl p-5">
-      <h2 id="create-mix-title" className="text-base font-semibold text-fg tracking-[-0.01em]">
+      <span className="text-[10px] font-mono-studio font-semibold uppercase tracking-widest text-accent">
+        Auto-Planner
+      </span>
+      <h2 id="create-mix-title" className="mt-0.5 text-base font-semibold text-fg tracking-[-0.01em]">
         {hasPlan ? 'Refazer o mix' : 'Criar o mix'}
       </h2>
       <p className="mt-1 text-[13px] text-muted leading-relaxed">
-        O AutoMix escolhe a ordem, onde cada música entra e sai, e como fazer cada transição.
+        Escolhe a sequência harmônica, pontos de entrada/saída e otimiza cada transição via DDSP.
       </p>
 
       {/* Energia */}
       <fieldset className="mt-5">
-        <legend className="text-xs font-medium text-muted mb-2">Energia do set</legend>
-        <div role="radiogroup" aria-label="Energia do set" className="space-y-1">
+        <legend className="text-xs font-medium text-muted mb-2">Curva de energia do set</legend>
+        <div role="radiogroup" aria-label="Energia do set" className="space-y-1.5">
           {ENERGY_ARCS.map((item) => {
             const active = arc === item.value;
-            const pts = item.curve
-              .map((v, i) => `${(i / (item.curve.length - 1)) * 44 + 2},${20 - v * 16}`)
-              .join(' ');
+            const coords = item.curve.map((v, i) => ({
+              x: (i / (item.curve.length - 1)) * 46 + 2,
+              y: 22 - v * 17,
+            }));
+            const linePts = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+            const areaPath = `M 2,24 ${coords.map((p) => `L ${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')} L 48,24 Z`;
             return (
               <button
                 key={item.value}
@@ -141,23 +166,29 @@ export function CreateMixPanel({
                 role="radio"
                 aria-checked={active}
                 onClick={() => setArc(item.value)}
-                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg border text-left transition-colors duration-150 cursor-pointer ${
-                  active ? 'bg-accent-soft border-accent/50' : 'border-transparent hover:bg-raised'
+                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg border text-left transition-all duration-150 cursor-pointer ${
+                  active
+                    ? 'bg-accent-soft border-accent/55 shadow-[inset_0_1px_0_rgba(34,211,238,0.18)]'
+                    : 'bg-well/45 border-line hover:bg-raised/70 hover:border-line-strong'
                 }`}
               >
-                <svg viewBox="0 0 48 24" className="w-10 h-5 shrink-0" aria-hidden>
+                <svg viewBox="0 0 50 26" className="w-11 h-6 shrink-0" aria-hidden>
+                  <path
+                    d={areaPath}
+                    fill={active ? 'rgba(34, 211, 238, 0.22)' : 'rgba(148, 163, 184, 0.08)'}
+                  />
                   <polyline
                     fill="none"
                     stroke={active ? 'var(--color-accent)' : 'var(--color-subtle)'}
                     strokeWidth="2"
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    points={pts}
+                    points={linePts}
                   />
                 </svg>
                 <span className="min-w-0">
                   <span className={`block text-[13px] font-medium ${active ? 'text-fg' : 'text-fg/90'}`}>{item.title}</span>
-                  <span className="block text-xs text-subtle leading-snug">{item.desc}</span>
+                  <span className="block text-[11.5px] text-subtle leading-snug">{item.desc}</span>
                 </span>
               </button>
             );
@@ -181,7 +212,7 @@ export function CreateMixPanel({
             { value: 32, label: '32', title: '32 batidas (8 compassos)' },
           ]}
         />
-        <p className="mt-1.5 text-xs text-subtle">Em batidas. Auto escolhe o melhor para cada par.</p>
+        <p className="mt-1.5 text-xs text-subtle">Em batidas. Auto escolhe o ideal para cada par.</p>
       </div>
 
       <Disclosure title="Opções avançadas" className="mt-4 border-t border-line pt-2">

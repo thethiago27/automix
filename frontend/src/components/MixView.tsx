@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -10,6 +10,7 @@ import {
   Pause,
   Play,
   ShieldCheck,
+  Wand2,
 } from 'lucide-react';
 import type {
   LlmReviewHealth,
@@ -23,10 +24,10 @@ import type {
   TransitionStyle,
 } from '../types/studio';
 import { issuesFor, LEVEL_TEXT_CLASS, worstLevel } from '../utils/audit';
-import { energyArcTitle, formatTime, TRANSITION_STYLE_META } from '../utils/music';
+import { camelotStyle, energyArcTitle, formatTime, TRANSITION_STYLE_META } from '../utils/music';
 import { TrackDetail } from './TrackDetail';
 import { TransitionDetail } from './TransitionDetail';
-import { Button, EmptyState, IconButton } from './ui';
+import { Button, CamelotBadge, EmptyState, IconButton, PlayingBars } from './ui';
 
 interface MixViewProps {
   plan: MixPlanData | null;
@@ -86,8 +87,8 @@ export function MixView({
   if (!plan || plan.tracks.length === 0) {
     return (
       <EmptyState
-        icon={<Disc3 className="w-6 h-6" />}
-        title="Ainda não há mix"
+        icon={<Disc3 className="w-7 h-7" />}
+        title="Ainda não há mix montado"
         actions={
           <Button variant="primary" size="lg" onClick={onGoToLibrary} icon={<ArrowRight className="w-4 h-4" />}>
             {tracks.length >= 2 ? 'Criar o mix' : 'Adicionar músicas'}
@@ -95,7 +96,7 @@ export function MixView({
         }
       >
         {tracks.length >= 2
-          ? `Você tem ${tracks.length} músicas prontas. Crie o mix na etapa Músicas.`
+          ? `Você tem ${tracks.length} músicas prontas no crate. Crie o mix na etapa Músicas.`
           : 'Adicione pelo menos 2 músicas para o AutoMix montar o set.'}
       </EmptyState>
     );
@@ -131,7 +132,6 @@ export function MixView({
     if (selection.kind === 'track' && selection.index === index) onSelect({ kind: 'track', index: target });
   };
 
-  // Seleção válida (o plano pode ter mudado de tamanho)
   const sel: MixSelection =
     selection.kind === 'transition' && selection.index < plan.transitions.length
       ? selection
@@ -141,7 +141,10 @@ export function MixView({
           ? { kind: 'transition', index: 0 }
           : { kind: 'track', index: 0 };
 
-  // Detalhe
+  const score = audit ? Math.round(audit.overall_score) : null;
+  const scoreColor =
+    score === null ? 'text-muted' : score >= 85 ? 'text-ok' : score >= 70 ? 'text-warn' : 'text-bad';
+
   let detail: React.ReactNode = null;
   if (sel.kind === 'transition') {
     const tr = plan.transitions[sel.index];
@@ -194,22 +197,66 @@ export function MixView({
 
   return (
     <div className="h-full flex flex-col min-h-0">
-      {/* Cabeçalho da etapa */}
-      <div className="shrink-0 px-6 pt-5 pb-4 border-b border-line">
-        <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">Mix</h1>
-            <p className="text-[13px] text-muted mt-0.5 tabular-nums">
-              {plan.tracks.length} músicas · {formatTime(plan.estimated_duration_sec)} · {energyArcTitle(plan.master.energy_arc)}
-            </p>
+      {/* Cabeçalho + Timeline visual interativa do set */}
+      <div className="shrink-0 px-5 pt-3.5 pb-3 border-b border-line bg-panel/60 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            <div>
+              <h1 className="text-lg font-semibold text-fg tracking-[-0.02em] leading-tight">Estúdio do Mix</h1>
+              <p className="text-xs font-mono-studio text-muted mt-0.5">
+                {plan.tracks.length} faixas · {formatTime(plan.estimated_duration_sec)} ·{' '}
+                <span className="font-sans text-subtle">{energyArcTitle(plan.master.energy_arc)}</span>
+              </p>
+            </div>
+
+            {audit && score !== null && (
+              <div className="flex items-center gap-2.5 pl-3 border-l border-line">
+                <div
+                  className="flex items-center gap-2 px-2.5 py-1 rounded-lg studio-well"
+                  title="Nota da auditoria automática do mix (0 a 100)"
+                >
+                  <span className={`text-sm font-mono-studio font-bold ${scoreColor}`}>{score}</span>
+                  <span className="text-[10px] font-mono-studio text-subtle">/100</span>
+                </div>
+                <div className="text-xs">
+                  {needAttention === 0 ? (
+                    <span className="inline-flex items-center gap-1.5 text-ok font-medium">
+                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden />
+                      Todas as transições limpas
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-warn font-medium">
+                      <AlertTriangle className="w-3.5 h-3.5" aria-hidden />
+                      {needAttention} {needAttention === 1 ? 'transição pede atenção' : 'transições pedem atenção'}
+                    </span>
+                  )}
+                  {setlistIssues.length > 0 && (
+                    <span className="block text-[11px] text-subtle" title={setlistIssues[0].technical}>
+                      {setlistIssues[0].title}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {lastReview && (
+              <button
+                type="button"
+                onClick={onOpenReview}
+                className="text-xs px-2.5 py-1 rounded-lg bg-fx/12 border border-fx/35 text-fx hover:bg-fx/20 transition-colors cursor-pointer font-mono-studio"
+              >
+                IA {Math.round(lastReview.score_before)}→{Math.round(lastReview.score_after)} · relatório
+              </button>
+            )}
           </div>
+
           <div className="flex items-center gap-2">
             {llmHealth?.available && (
               <Button
                 variant="secondary"
                 onClick={onOpenReview}
                 disabled={isBusy}
-                icon={<ShieldCheck className="w-4 h-4" />}
+                icon={<ShieldCheck className="w-4 h-4 text-fx" />}
                 title="Um modelo de linguagem confere e corrige o mix"
               >
                 Revisar com IA
@@ -221,50 +268,98 @@ export function MixView({
           </div>
         </div>
 
-        {(audit || lastReview) && (
-          <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[13px]">
-            {audit && (
-              <span className="flex items-center gap-1.5">
-                {needAttention === 0 ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4 text-ok" aria-hidden />
-                    <span className="text-fg">Nenhuma transição com problema</span>
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle className="w-4 h-4 text-warn" aria-hidden />
-                    <span className="text-fg">
-                      {needAttention} {needAttention === 1 ? 'transição precisa' : 'transições precisam'} de atenção
+        {/* Visual Setlist Timeline Ribbon (visão panorâmica clicável de músicas e transições) */}
+        <div
+          aria-label="Linha do tempo do set"
+          className="studio-well rounded-xl p-1.5 flex items-stretch gap-1 overflow-x-auto"
+        >
+          {plan.tracks.map((entry, i) => {
+            const cs = camelotStyle(entry.key);
+            const selected = sel.kind === 'track' && sel.index === i;
+            const url = trackUrl(entry.track_id);
+            const playingThis = isPlaying && url !== null && playingUrl === url;
+            const tr = plan.transitions[i];
+            const trSelected = sel.kind === 'transition' && sel.index === i;
+            const trPlaying = tr ? isPlayingTransition(i) : false;
+            const trLevel = tr ? worstLevel(transitionIssues[i]) : null;
+            const trMeta = tr ? TRANSITION_STYLE_META[tr.style] : null;
+            const flexWeight = Math.max(1, Math.min(4, entry.playable_sec / 45));
+
+            return (
+              <Fragment key={entry.id}>
+                <button
+                  type="button"
+                  onClick={() => onSelect({ kind: 'track', index: i })}
+                  style={{
+                    flexGrow: flexWeight,
+                    borderColor: selected ? cs.hex : undefined,
+                  }}
+                  className={`relative min-w-[100px] flex-1 basis-0 h-10 px-2.5 rounded-lg border text-left transition-all cursor-pointer overflow-hidden ${
+                    selected
+                      ? 'bg-raised shadow-[0_0_12px_-4px_rgba(34,211,238,0.45)]'
+                      : 'bg-panel/80 border-line hover:bg-raised/80 hover:border-line-strong'
+                  }`}
+                >
+                  {/* Barra superior colorida pelo tom Camelot */}
+                  <span
+                    aria-hidden
+                    className="absolute top-0 inset-x-0 h-[2.5px]"
+                    style={{ backgroundColor: cs.hex, opacity: selected ? 1 : 0.6 }}
+                  />
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1 min-w-0">
+                      <span className="text-[10px] font-mono-studio font-bold text-subtle">{i + 1}</span>
+                      {playingThis && <PlayingBars className="h-2.5 w-2.5" />}
+                      <span className={`text-[11.5px] font-medium truncate ${selected || playingThis ? 'text-fg' : 'text-fg/85'}`}>
+                        {entry.name}
+                      </span>
                     </span>
-                  </>
+                    <span className="text-[10px] font-mono-studio font-semibold shrink-0" style={{ color: cs.text }}>
+                      {entry.key}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono-studio text-subtle mt-0.5">
+                    <span>{entry.bpm.toFixed(0)} BPM</span>
+                    <span>{formatTime(entry.playable_sec)}</span>
+                  </div>
+                </button>
+
+                {tr && trMeta && (
+                  <button
+                    type="button"
+                    onClick={() => onSelect({ kind: 'transition', index: i })}
+                    title={`Transição ${i + 1}: ${trMeta.title} (${tr.beats} batidas)`}
+                    className={`relative shrink-0 w-10 h-10 rounded-lg border flex flex-col items-center justify-center gap-0.5 transition-all cursor-pointer ${
+                      trSelected
+                        ? 'bg-accent-soft border-accent text-fg shadow-[0_0_12px_-3px_rgba(34,211,238,0.5)]'
+                        : 'bg-well border-line hover:bg-raised hover:border-line-strong'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{
+                        backgroundColor:
+                          trLevel === 'critical'
+                            ? '#fb7185'
+                            : trLevel === 'warning'
+                              ? '#fbbf24'
+                              : trPlaying
+                                ? '#22d3ee'
+                                : trMeta.color,
+                      }}
+                    />
+                    <span className="text-[9.5px] font-mono-studio font-bold text-muted">{tr.beats}b</span>
+                  </button>
                 )}
-                <span className="text-subtle tabular-nums" title="Nota da auditoria automática (0 a 100)">
-                  · nota {Math.round(audit.overall_score)}
-                </span>
-              </span>
-            )}
-            {setlistIssues.map((iss) => (
-              <span key={iss.code} className="text-muted" title={iss.technical}>
-                {iss.level === 'info' ? 'Dica' : 'Atenção'}: {iss.title.toLowerCase()}
-              </span>
-            ))}
-            {lastReview && (
-              <button
-                type="button"
-                onClick={onOpenReview}
-                className="text-muted hover:text-fg underline underline-offset-4 decoration-line-strong cursor-pointer tabular-nums"
-              >
-                Revisado por IA: nota {Math.round(lastReview.score_before)} → {Math.round(lastReview.score_after)} · ver
-                relatório
-              </button>
-            )}
-          </div>
-        )}
+              </Fragment>
+            );
+          })}
+        </div>
       </div>
 
-      {/* Setlist + detalhe */}
-      <div className="flex-1 min-h-0 grid grid-cols-[minmax(320px,400px)_minmax(0,1fr)]">
-        <nav aria-label="Setlist" className="min-h-0 overflow-y-auto border-r border-line p-3">
+      {/* Setlist lateral + Inspetor de detalhes */}
+      <div className="flex-1 min-h-0 grid grid-cols-[minmax(320px,390px)_minmax(0,1fr)]">
+        <nav aria-label="Setlist" className="min-h-0 overflow-y-auto border-r border-line bg-panel/35 p-3">
           <ol className="space-y-0.5">
             {plan.tracks.map((entry, i) => {
               const summary = entry.track_id ? trackById.get(entry.track_id) : undefined;
@@ -275,39 +370,60 @@ export function MixView({
               const trSelected = sel.kind === 'transition' && sel.index === i;
               const level = tr ? worstLevel(transitionIssues[i]) : null;
               const trPlaying = tr ? isPlayingTransition(i) : false;
+              const trMeta = tr ? TRANSITION_STYLE_META[tr.style] : null;
               return (
                 <li key={entry.id}>
-                  {/* Música */}
+                  {/* Cartão da Música */}
                   <div
-                    className={`group flex items-center gap-1 rounded-lg border transition-colors ${
-                      selected ? 'bg-raised border-line-strong' : 'border-transparent hover:bg-raised/60'
+                    className={`group flex items-center gap-1 rounded-xl border transition-all ${
+                      selected
+                        ? 'bg-raised border-accent/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                        : 'border-transparent hover:bg-raised/60 hover:border-line'
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => onSelect({ kind: 'track', index: i })}
                       aria-current={selected ? 'true' : undefined}
-                      className="flex-1 min-w-0 flex items-center gap-3 pl-2 py-2 text-left cursor-pointer"
+                      className="flex-1 min-w-0 flex items-center gap-2.5 pl-2.5 py-2.5 text-left cursor-pointer"
                     >
                       <span
-                        className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold tabular-nums ${
-                          selected ? 'bg-accent text-accent-fg' : 'bg-hover text-muted'
+                        className={`w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-[11px] font-mono-studio font-bold ${
+                          selected
+                            ? 'bg-accent text-accent-fg shadow-[0_0_8px_rgba(34,211,238,0.45)]'
+                            : 'bg-well border border-line text-muted'
                         }`}
                       >
                         {i + 1}
                       </span>
-                      <span className="min-w-0">
-                        <span className={`block truncate text-[13px] font-medium ${playingThis ? 'text-accent' : 'text-fg'}`}>
-                          {entry.name}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {playingThis && <PlayingBars />}
+                          <span className={`truncate text-[13px] font-medium ${playingThis ? 'text-accent' : 'text-fg'}`}>
+                            {entry.name}
+                          </span>
                         </span>
-                        <span className="block text-xs text-subtle tabular-nums">
-                          {entry.key}
-                          {entry.pitch_shift_semitones !== 0 &&
-                            ` (${entry.pitch_shift_semitones > 0 ? '+' : '−'}${Math.abs(entry.pitch_shift_semitones)})`}{' '}
-                          · {entry.bpm.toFixed(0)} BPM · {formatTime(entry.playable_sec)}
+                        <span className="flex items-center gap-1.5 mt-1 text-[11px] font-mono-studio text-subtle">
+                          <CamelotBadge musicalKey={entry.key} size="xs" />
+                          {entry.pitch_shift_semitones !== 0 && (
+                            <span className="text-cue">
+                              {entry.pitch_shift_semitones > 0 ? '+' : '−'}
+                              {Math.abs(entry.pitch_shift_semitones)}st
+                            </span>
+                          )}
+                          <span>{entry.bpm.toFixed(0)} BPM</span>
+                          <span>·</span>
+                          <span>{formatTime(entry.playable_sec)}</span>
+                          {entry.fx.length > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-fx" title={`${entry.fx.length} efeito(s)`}>
+                              <Wand2 className="w-2.5 h-2.5" aria-hidden />
+                              {entry.fx.length}
+                            </span>
+                          )}
                         </span>
                       </span>
                     </button>
+
                     <div
                       className={`flex items-center transition-opacity ${
                         selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
@@ -325,59 +441,75 @@ export function MixView({
                         <ArrowDown className="w-3.5 h-3.5" />
                       </IconButton>
                     </div>
+
                     <IconButton
                       label={playingThis ? `Pausar ${entry.name}` : `Ouvir ${entry.name}`}
                       disabled={!summary}
                       onClick={() => (playingThis ? onPause() : summary && onPlayTrackAt(summary, entry.cue_in_sec))}
-                      className={`mr-1 ${playingThis ? 'text-accent' : ''}`}
+                      className={`mr-1.5 w-8 h-8 rounded-full ${
+                        playingThis ? 'bg-accent/15 text-accent' : ''
+                      }`}
                     >
-                      {playingThis ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+                      {playingThis ? <Pause className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current ml-0.5" />}
                     </IconButton>
                   </div>
 
-                  {/* Transição para a próxima */}
-                  {tr && (
+                  {/* Conector de Transição A → B */}
+                  {tr && trMeta && (
                     <div className="flex items-stretch">
-                      <span aria-hidden className="w-[34px] shrink-0 flex justify-center">
-                        <span className="w-px bg-line-strong" />
+                      <span aria-hidden className="w-[36px] shrink-0 flex justify-center">
+                        <span
+                          className="w-[2px] rounded-full my-0.5"
+                          style={{ backgroundColor: trSelected ? trMeta.color : 'rgba(255,255,255,0.12)' }}
+                        />
                       </span>
                       <div
-                        className={`flex-1 min-w-0 flex items-center gap-1 my-0.5 rounded-lg border transition-colors ${
-                          trSelected ? 'bg-raised border-line-strong' : 'border-transparent hover:bg-raised/60'
+                        className={`flex-1 min-w-0 flex items-center gap-1 my-1 rounded-lg border transition-all ${
+                          trSelected
+                            ? 'bg-raised border-accent/45 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]'
+                            : 'bg-well/50 border-line/70 hover:bg-raised/60 hover:border-line-strong'
                         }`}
                       >
                         <button
                           type="button"
                           onClick={() => onSelect({ kind: 'transition', index: i })}
                           aria-current={trSelected ? 'true' : undefined}
-                          className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 text-left cursor-pointer"
+                          className="flex-1 min-w-0 flex items-center gap-2 px-2.5 py-1.5 text-left cursor-pointer"
                         >
                           {level ? (
                             <AlertTriangle className={`w-3.5 h-3.5 shrink-0 ${LEVEL_TEXT_CLASS[level]}`} aria-label="Precisa de atenção" />
                           ) : audit ? (
                             <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-ok" aria-label="Sem problemas" />
                           ) : (
-                            <span aria-hidden className="w-3.5 h-3.5 shrink-0 flex items-center justify-center">
-                              <span className="w-1.5 h-1.5 rounded-full bg-subtle" />
-                            </span>
+                            <span
+                              aria-hidden
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: trMeta.color }}
+                            />
                           )}
-                          <span className="truncate text-xs text-muted">
-                            <span className={trSelected ? 'text-fg' : 'text-muted'}>{TRANSITION_STYLE_META[tr.style].title}</span>
-                            <span className="text-subtle tabular-nums"> · {tr.beats} batidas</span>
+                          <span className="min-w-0 flex-1 truncate text-xs">
+                            <span className={trSelected ? 'text-fg font-medium' : 'text-muted'}>{trMeta.title}</span>
+                            <span className="text-subtle font-mono-studio"> · {tr.beats}b</span>
+                          </span>
+                          <span
+                            className="text-[10px] font-mono-studio text-subtle shrink-0"
+                            title={`Harmonia Camelot: ${Math.round(tr.camelot_score * 100)}%`}
+                          >
+                            {Math.round(tr.camelot_score * 100)}%
                           </span>
                         </button>
                         <IconButton
                           label={trPlaying ? 'Pausar transição' : `Ouvir transição ${i + 1}`}
                           onClick={() => (trPlaying ? onPause() : void audition(i))}
                           disabled={auditioningIdx !== null && auditioningIdx !== i}
-                          className={`w-7 h-7 mr-1 ${trPlaying ? 'text-accent' : ''}`}
+                          className={`w-7 h-7 mr-1 rounded-full ${trPlaying ? 'bg-fx/20 text-fx' : ''}`}
                         >
                           {auditioningIdx === i ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-accent" />
                           ) : trPlaying ? (
-                            <Pause className="w-3.5 h-3.5 fill-current" />
+                            <Pause className="w-3 h-3 fill-current" />
                           ) : (
-                            <Play className="w-3.5 h-3.5 fill-current" />
+                            <Play className="w-3 h-3 fill-current ml-0.5" />
                           )}
                         </IconButton>
                       </div>
@@ -390,7 +522,7 @@ export function MixView({
         </nav>
 
         <section aria-label="Detalhes" className="min-h-0 overflow-y-auto">
-          <div className="max-w-[920px] p-6">{detail}</div>
+          <div className="max-w-[960px] p-6">{detail}</div>
         </section>
       </div>
     </div>

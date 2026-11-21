@@ -64,7 +64,10 @@ export function TrainerView({
     <div className="h-full overflow-y-auto">
       <div className="max-w-[1100px] mx-auto p-6 space-y-6">
         <div>
-          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">Modelo de IA</h1>
+          <span className="text-[10px] font-mono-studio font-semibold uppercase tracking-widest text-fx">
+            Policy Network
+          </span>
+          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em] mt-0.5">Modelo de IA</h1>
           <p className="text-[13px] text-muted mt-0.5 max-w-[68ch]">
             Opcional. O AutoMix já funciona sem treino. Treinar ensina o modelo a escolher transições a partir das suas
             músicas, e o modelo treinado pode ser usado ao criar o mix.

@@ -103,7 +103,7 @@ export function CurveEditor({ tr, index, playheadU, onUpdateTransition }: CurveE
     const valToY = (v: number) => PAD.t + ((Y_MAX - v) / (Y_MAX - Y_MIN)) * plotH;
     const uToX = (u: number) => PAD.l + u * plotW;
 
-    ctx.fillStyle = '#0a0c11';
+    ctx.fillStyle = '#06080d';
     ctx.fillRect(0, 0, w, h);
 
     ctx.font = '500 10px "SF Mono", ui-monospace, monospace';

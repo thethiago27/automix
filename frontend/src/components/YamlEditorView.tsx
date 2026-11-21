@@ -58,7 +58,10 @@ export function YamlEditorView({ plan, onApplyYaml, onSaveYaml, onLoadYaml }: Ya
     <div className="h-full flex flex-col p-6 gap-4 max-w-[1200px] mx-auto">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">mix.yaml</h1>
+          <span className="text-[10px] font-mono-studio font-semibold uppercase tracking-widest text-accent">
+            Set Blueprint
+          </span>
+          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em] mt-0.5">mix.yaml</h1>
           <p className="text-[13px] text-muted mt-0.5 truncate">
             {plan?.plan_path ? (
               <span className="selectable font-mono-studio text-xs">{plan.plan_path}</span>
@@ -92,7 +95,7 @@ export function YamlEditorView({ plan, onApplyYaml, onSaveYaml, onLoadYaml }: Ya
           }}
           spellCheck={false}
           aria-label="Conteúdo do mix.yaml"
-          className="flex-1 w-full h-full p-4 bg-base text-fg/90 font-mono-studio text-xs leading-relaxed resize-none focus:outline-none"
+          className="flex-1 w-full h-full p-4 bg-well text-fg/90 font-mono-studio text-xs leading-relaxed resize-none focus:outline-none"
         />
         {dirty && (
           <p className="shrink-0 px-4 py-2 border-t border-line text-xs text-warn">
