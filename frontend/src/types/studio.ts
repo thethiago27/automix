@@ -252,6 +252,30 @@ export interface TrainEpochPoint {
   accuracy: number;
 }
 
+/** Transições aprovadas nas revisões por IA, guardadas como exemplos de treino. */
+export interface TrainingDataSummary {
+  reviewed_transitions: number;
+  style_changed: number;
+}
+
+/** Resultado do último treino. Porcentagens de 0 a 100; `null` quando não há exemplos para medir. */
+export interface TrainReportData {
+  epochs: number;
+  initial_loss: number;
+  final_loss: number;
+  style_accuracy: number;
+  val_loss: number | null;
+  val_style_accuracy: number | null;
+  reviewed_examples: number;
+  reviewed_style_changed: number;
+  reviewed_skipped: number;
+  reviewed_val_examples: number;
+  reviewed_val_pairs: number;
+  reviewed_val_net_agreement: number | null;
+  reviewed_val_rule_agreement: number | null;
+  checkpoint_path: string;
+}
+
 export interface JobStatus {
   id: string;
   kind: string;
@@ -332,6 +356,8 @@ export interface ReviewReportData {
   issues_before: AuditIssueData[];
   issues_after: AuditIssueData[];
   changes: ReviewChangeData[];
+  /** Transições desta revisão guardadas para treinar o modelo (só no AutoMix Studio). */
+  training_examples_saved?: number;
   turns_used: number;
   usage: {
     input_tokens?: number;
@@ -365,6 +391,8 @@ export interface StudioSnapshot {
   models: ModelInfo[];
   jobs: JobStatus[];
   train_history: TrainEpochPoint[];
+  last_train: TrainReportData | null;
+  training_data: TrainingDataSummary;
 }
 
 export interface CamelotMatrixData {

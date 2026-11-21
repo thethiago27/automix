@@ -256,6 +256,9 @@ class AutoMixPlanner:
                     "ddsp_loss": ddsp_metrics["total"],
                     "ddsp_bass_clash": ddsp_metrics["bass_clash"],
                     "ddsp_improvement_pct": ddsp_metrics["improvement_pct"],
+                    # 1.0 = estilo escolhido pela TransitionPolicyNet; 0.0 = regra fixa. A revisão por IA usa
+                    # isso para não devolver à rede, como exemplo de treino, uma escolha da própria rede.
+                    "style_from_model": 1.0 if self._policy_net is not None else 0.0,
                 },
             ))
 

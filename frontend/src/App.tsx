@@ -28,6 +28,8 @@ import type {
   TrackSummary,
   TrackWaveformData,
   TrainEpochPoint,
+  TrainingDataSummary,
+  TrainReportData,
   TransitionAudition,
   TransitionStyle,
 } from './types/studio';
@@ -67,6 +69,8 @@ export default function App() {
 
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [trainHistory, setTrainHistory] = useState<TrainEpochPoint[]>([]);
+  const [lastTrain, setLastTrain] = useState<TrainReportData | null>(null);
+  const [trainingData, setTrainingData] = useState<TrainingDataSummary>({ reviewed_transitions: 0, style_changed: 0 });
 
   const [reviewOpen, setReviewOpen] = useState(false);
   const [diagnosticUrl, setDiagnosticUrl] = useState<string | null>(null);
@@ -102,6 +106,8 @@ export default function App() {
       setLastReview(snap.last_review ?? null);
       setModels(snap.models);
       if (snap.train_history.length > 0) setTrainHistory(snap.train_history);
+      setLastTrain(snap.last_train ?? null);
+      if (snap.training_data) setTrainingData(snap.training_data);
       setSelectedTrackId((prev) => {
         if (prev && snap.tracks.some((t) => t.track_id === prev)) return prev;
         return snap.tracks[0]?.track_id ?? null;
@@ -486,6 +492,7 @@ export default function App() {
     batch_size: number;
     lr: number;
     device: string;
+    use_reviewed: boolean;
   }) => {
     try {
       setTrainHistory([]);
@@ -653,6 +660,8 @@ export default function App() {
                 models={models}
                 activeModelPath={activeModelPath}
                 history={trainHistory}
+                lastTrain={lastTrain}
+                trainingData={trainingData}
                 isTraining={isTraining}
                 trainProgress={activeJob?.progress ?? 0}
                 trainMessage={activeJob?.message ?? ''}

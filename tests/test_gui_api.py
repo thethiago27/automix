@@ -167,3 +167,10 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert tr_job["status"] == "done", tr_job.get("error")
     assert len(tr_job["result"]["history"]) == 4
     assert Path(tr_job["result"]["checkpoint_path"]).exists()
+    # Sem revisões por IA ainda: nenhuma transição revisada e sem comparação com a regra
+    assert tr_job["result"]["reviewed_examples"] == 0
+    assert tr_job["result"]["reviewed_val_net_agreement"] is None
+    assert tr_job["result"]["val_style_accuracy"] is not None
+    st_after = client.get("/api/state").json()
+    assert st_after["training_data"] == {"reviewed_transitions": 0, "style_changed": 0}
+    assert st_after["last_train"]["checkpoint_path"] == tr_job["result"]["checkpoint_path"]

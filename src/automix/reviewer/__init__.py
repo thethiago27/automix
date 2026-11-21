@@ -8,6 +8,7 @@ from .agent import (
     review_mix_plan_async,
 )
 from .audit import audit_mix_plan, audit_rendered_transition, load_plan_analyses
+from .dataset import DEFAULT_MIN_TRANSITION_SCORE, record_review_for_training, reviewed_transitions_from_result
 from .models import (
     DEFAULT_REVIEW_MODEL,
     SUGGESTED_GATEWAY_MODELS,
@@ -26,6 +27,7 @@ from .session import ReviewSession
 __all__ = [
     "AudioTransitionAudit",
     "AuditIssue",
+    "DEFAULT_MIN_TRANSITION_SCORE",
     "DEFAULT_REVIEW_MODEL",
     "LLMReviewVerdict",
     "MixAudit",
@@ -40,8 +42,10 @@ __all__ = [
     "audit_rendered_transition",
     "get_gateway_status",
     "load_plan_analyses",
+    "record_review_for_training",
     "resolve_gateway_model",
     "resolve_model_id",
     "review_mix_plan",
     "review_mix_plan_async",
+    "reviewed_transitions_from_result",
 ]

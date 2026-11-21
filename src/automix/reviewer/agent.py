@@ -572,6 +572,7 @@ async def review_mix_plan_async(
         turns_used=agent.turns_used,
         usage=usage_dict,
         notes_added=notes_added,
+        initial_plan=session.initial_plan,
     )
 
 

@@ -94,6 +94,31 @@ def review_done(
     return f"{lead} ({verdict_label(verdict)}): {detail}"
 
 
+def train_done(
+    style_accuracy_pct: float,
+    *,
+    reviewed_examples: int = 0,
+    net_agreement_pct: float | None = None,
+    rule_agreement_pct: float | None = None,
+) -> str:
+    """Resumo de um treino concluído.
+
+    Com transições de teste revisadas pela IA, mostra se o modelo já escolhe como a revisão melhor
+    que a regra fixa; senão, só o acerto nos exemplos.
+    """
+    if net_agreement_pct is not None and rule_agreement_pct is not None:
+        return (
+            f"Modelo treinado: escolhe o mesmo estilo que a revisão da IA em {net_agreement_pct:.0f}% "
+            f"das transições de teste (a regra fixa escolhe em {rule_agreement_pct:.0f}%)"
+        )
+    if reviewed_examples:
+        return (
+            f"Modelo treinado com {plural(reviewed_examples, 'transição revisada', 'transições revisadas')} "
+            f"pela IA: acerta o estilo em {style_accuracy_pct:.0f}% dos exemplos"
+        )
+    return f"Modelo treinado: acerta o estilo em {style_accuracy_pct:.0f}% dos exemplos"
+
+
 def render_step(raw: str, track_ids: Sequence[str] = ()) -> str:
     """Traduz uma mensagem de progresso de `render_mix` para a interface."""
     if m := _RE_RENDER_TRACK.match(raw):

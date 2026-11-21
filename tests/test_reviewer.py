@@ -38,6 +38,7 @@ from automix.domain import (
 from automix.gui import StudioState, create_app
 from automix.gui.state import generate_demo_tracks
 from automix.io import load_mixplan, save_mixplan
+from automix.ml import load_reviewed_transitions
 from automix.reviewer import (
     LLMReviewVerdict,
     ReviewOptions,
@@ -534,13 +535,25 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
 
     monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _fake_resolve)
     out_reviewed = tmp_path / "mix_reviewed.yaml"
+    cli_dataset = tmp_path / "training" / "reviewed.jsonl"
+    cli_report = tmp_path / "review.json"
     rc_rev = cli_main([
         "review", str(mix_yaml), "-o", str(out_reviewed),
         "--ddsp-steps", "30", "--no-audio-audit", "--no-neural",
+        "--training-data", str(cli_dataset), "--json-report", str(cli_report),
     ])
     assert rc_rev == 0
     reloaded = load_mixplan(out_reviewed)
     assert any("[LLM Review" in n for n in reloaded.notes)
+    # Só uma revisão que não piorou a nota vira exemplo de treino
+    cli_rev = json.loads(cli_report.read_text(encoding="utf-8"))
+    cli_examples = load_reviewed_transitions(cli_dataset)
+    if cli_rev["score_after"] < cli_rev["score_before"]:
+        assert cli_examples == []
+    else:
+        assert [(ex.file_a, ex.file_b, ex.style) for ex in cli_examples] == [
+            (str(paths[0].resolve()), str(paths[1].resolve()), "bass_swap"),
+        ]
 
     # 5. FastAPI GUI endpoints: /api/health, /api/plan/audit, /api/plan/review
     state = StudioState(workspace_dir=tmp_path / "gui_ws")
@@ -575,13 +588,36 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     st = client.get("/api/state").json()
     assert st["last_review"] is not None
     assert st["last_review"]["verdict"] == "impeccable"
+    gui_rev = rev_job["result"]["review"]
+    saved = gui_rev["training_examples_saved"]
+    assert saved in (0, 1)
+    if gui_rev["score_after"] < gui_rev["score_before"]:
+        assert saved == 0
+    assert st["training_data"]["reviewed_transitions"] == saved
 
-    # 6. Auto-plan com `auto_review=True` em uma única chamada (CLI + GUI)
+    # 6. Auto-plan com `auto_review=True` em uma única chamada (CLI + GUI).
+    # A IA aprova sem ajustes: a nota não cai, então a transição vira exemplo de treino.
+    def _approve_only(model_id: str | None = None, *, api_key: str | None = None) -> ai.Model:
+        m, _ = _make_scripted_model([
+            _assistant_tool_msg([
+                ("finalize_review", {"verdict": "impeccable", "summary": "Set aprovado sem ajustes."}),
+            ]),
+        ])
+        return m
+
+    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _approve_only)
     auto_rev_r = client.post("/api/plan/auto", json={"ddsp_steps": 30, "auto_review": True})
     assert auto_rev_r.status_code == 200
     auto_rev_job = _wait_job(client, auto_rev_r.json()["job_id"])
     assert auto_rev_job["status"] == "done", auto_rev_job.get("error")
-    assert auto_rev_job["result"]["review"]["verdict"] == "impeccable"
+    auto_review = auto_rev_job["result"]["review"]
+    assert auto_review["verdict"] == "impeccable"
+    assert auto_review["score_after"] == auto_review["score_before"]
+    assert auto_review["training_examples_saved"] == 1
+    gui_examples = load_reviewed_transitions(state.reviewed_dataset_path)
+    assert 1 <= len(gui_examples) <= saved + 1  # a mesma janela revisada de novo conta uma vez só
+    assert {gui_examples[-1].file_a, gui_examples[-1].file_b} == {str(p.resolve()) for p in paths}
+    assert client.get("/api/state").json()["training_data"]["reviewed_transitions"] == len(gui_examples)
 
     auto_cli_yaml = tmp_path / "auto_reviewed.yaml"
     rc_auto_rev = cli_main([

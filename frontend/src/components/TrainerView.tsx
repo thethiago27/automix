@@ -1,13 +1,32 @@
 import { useState } from 'react';
 import { Brain, CheckCircle2, Play } from 'lucide-react';
-import type { ModelInfo, TrackSummary, TrainEpochPoint } from '../types/studio';
-import { Button, Disclosure, FieldLabel, inputClass } from './ui';
+import type { ModelInfo, TrackSummary, TrainEpochPoint, TrainingDataSummary, TrainReportData } from '../types/studio';
+import { Button, Disclosure, FieldLabel, Switch, inputClass } from './ui';
+
+// Mesmos valores de MIN_REVIEWED_FOR_VALIDATION / MIN_REVIEWED_PAIRS_FOR_VALIDATION em src/automix/ml/trainer.py.
+const MIN_REVIEWED_FOR_COMPARISON = 25;
+const MIN_REVIEWED_PAIRS_FOR_COMPARISON = 5;
+// Com poucas transições de teste, uma só já mexe vários pontos: abaixo disso, conta como empate.
+const COMPARISON_MARGIN = 10;
+
+function plural(n: number, one: string, many: string) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function comparisonVerdict(net: number, rule: number) {
+  if (net - rule >= COMPARISON_MARGIN)
+    return 'O modelo já escolhe mais parecido com a revisão da IA do que a regra fixa. Use-o no próximo mix.';
+  if (rule - net >= COMPARISON_MARGIN) return 'A regra fixa ainda acerta mais. Revise mais mixes com a IA e treine de novo.';
+  return 'Praticamente empatado com a regra fixa. Mais revisões ajudam o modelo a passar dela.';
+}
 
 interface TrainerViewProps {
   tracks: TrackSummary[];
   models: ModelInfo[];
   activeModelPath: string | null;
   history: TrainEpochPoint[];
+  lastTrain: TrainReportData | null;
+  trainingData: TrainingDataSummary;
   isTraining: boolean;
   trainProgress: number;
   trainMessage: string;
@@ -19,6 +38,7 @@ interface TrainerViewProps {
     batch_size: number;
     lr: number;
     device: string;
+    use_reviewed: boolean;
   }) => Promise<void>;
   onSelectActiveModel: (path: string | null) => void;
 }
@@ -28,6 +48,8 @@ export function TrainerView({
   models,
   activeModelPath,
   history,
+  lastTrain,
+  trainingData,
   isTraining,
   trainProgress,
   trainMessage,
@@ -41,6 +63,8 @@ export function TrainerView({
   const [batchSize, setBatchSize] = useState(32);
   const [lr, setLr] = useState(0.002);
   const [device, setDevice] = useState('auto');
+  const [useReviewed, setUseReviewed] = useState(true);
+  const reviewedCount = trainingData.reviewed_transitions;
 
   const maxLoss = Math.max(0.5, ...history.map((h) => h.loss));
   const minLoss = Math.min(maxLoss * 0.6, ...history.map((h) => h.loss));
@@ -91,8 +115,32 @@ export function TrainerView({
               <p className="mt-1.5 text-xs text-subtle">Mais exemplos e rodadas = melhor resultado, treino mais demorado.</p>
             </div>
 
+            <div className="rounded-lg border border-line px-3 py-2.5">
+              <p className="text-[13px] text-fg">Revisões da IA</p>
+              {reviewedCount === 0 ? (
+                <p className="text-xs text-subtle mt-0.5 leading-snug">
+                  Quando a IA revisa um mix, as transições aprovadas viram exemplos para o modelo. Nenhuma ainda.
+                </p>
+              ) : useReviewed ? (
+                <p className="text-xs text-muted mt-0.5 leading-snug">
+                  {reviewedCount === 1 ? '1 transição aprovada entra' : `${reviewedCount} transições aprovadas entram`} no treino
+                  {trainingData.style_changed > 0 && `, ${trainingData.style_changed} com o estilo corrigido pela IA`}.
+                </p>
+              ) : (
+                <p className="text-xs text-subtle mt-0.5 leading-snug">
+                  {plural(reviewedCount, 'transição guardada', 'transições guardadas')}, fora deste treino (veja Avançado).
+                </p>
+              )}
+            </div>
+
             <Disclosure title="Avançado" className="border-t border-line pt-2">
               <div className="space-y-4">
+                <Switch
+                  checked={useReviewed}
+                  onChange={setUseReviewed}
+                  label="Aprender com as revisões da IA"
+                  hint="As transições aprovadas nas revisões contam mais que os exemplos sorteados."
+                />
                 <div>
                   <FieldLabel htmlFor="ckpt-name">Nome do arquivo</FieldLabel>
                   <input id="ckpt-name" type="text" value={outputName} onChange={(e) => setOutputName(e.target.value)} className={`${inputClass} font-mono-studio`} />
@@ -133,7 +181,9 @@ export function TrainerView({
                 className="w-full"
                 loading={isTraining}
                 disabled={tracks.length === 0}
-                onClick={() => void onStartTrain({ output_name: outputName, epochs, n_pairs: nPairs, batch_size: batchSize, lr, device })}
+                onClick={() =>
+                  void onStartTrain({ output_name: outputName, epochs, n_pairs: nPairs, batch_size: batchSize, lr, device, use_reviewed: useReviewed })
+                }
                 icon={<Play className="w-4 h-4 fill-current" />}
               >
                 {isTraining ? `Treinando… ${Math.round(trainProgress * 100)}%` : `Treinar com ${tracks.length} músicas`}
@@ -180,6 +230,60 @@ export function TrainerView({
                 </div>
               )}
             </section>
+
+            {/* Resultado do último treino */}
+            {lastTrain && !isTraining && (
+              <section aria-labelledby="result-title" className="studio-panel rounded-xl p-5 space-y-3">
+                <h2 id="result-title" className="text-base font-semibold text-fg">
+                  Último treino
+                </h2>
+                {lastTrain.reviewed_val_net_agreement !== null && lastTrain.reviewed_val_rule_agreement !== null ? (
+                  <>
+                    <p className="text-[13px] text-muted max-w-[60ch]">
+                      Em {plural(lastTrain.reviewed_val_examples, 'transição revisada', 'transições revisadas')} de{' '}
+                      {plural(lastTrain.reviewed_val_pairs, 'par de músicas', 'pares de músicas')} que o modelo não viu no
+                      treino, quantas vezes cada um escolheu o mesmo estilo que a IA:
+                    </p>
+                    <dl className="grid grid-cols-2 gap-3">
+                      <div className="rounded-lg border border-line px-3 py-2.5">
+                        <dt className="text-xs text-muted">Modelo treinado</dt>
+                        <dd className="text-2xl font-semibold text-fg tabular-nums mt-0.5">
+                          {Math.round(lastTrain.reviewed_val_net_agreement)}%
+                        </dd>
+                      </div>
+                      <div className="rounded-lg border border-line px-3 py-2.5">
+                        <dt className="text-xs text-muted">Regra fixa (sem modelo)</dt>
+                        <dd className="text-2xl font-semibold text-muted tabular-nums mt-0.5">
+                          {Math.round(lastTrain.reviewed_val_rule_agreement)}%
+                        </dd>
+                      </div>
+                    </dl>
+                    <p className="text-[13px] text-fg">
+                      {comparisonVerdict(
+                        Math.round(lastTrain.reviewed_val_net_agreement),
+                        Math.round(lastTrain.reviewed_val_rule_agreement)
+                      )}
+                    </p>
+                  </>
+                ) : lastTrain.reviewed_examples > 0 ? (
+                  <p className="text-[13px] text-muted max-w-[60ch]">
+                    Aprendeu com {plural(lastTrain.reviewed_examples, 'transição revisada', 'transições revisadas')} pela IA. Com{' '}
+                    {MIN_REVIEWED_FOR_COMPARISON} ou mais, de pelo menos {MIN_REVIEWED_PAIRS_FOR_COMPARISON} pares de músicas
+                    diferentes, aparece aqui se o modelo já escolhe melhor que a regra fixa.
+                  </p>
+                ) : (
+                  <p className="text-[13px] text-muted max-w-[60ch]">
+                    Treinado só com exemplos sorteados das suas músicas, então o modelo aprende a imitar a regra fixa. Revise
+                    mixes com a IA para ele aprender além dela.
+                  </p>
+                )}
+                {lastTrain.val_style_accuracy !== null && (
+                  <p className="text-xs text-subtle tabular-nums">
+                    Acerto de estilo nos exemplos de teste: {Math.round(lastTrain.val_style_accuracy)}%
+                  </p>
+                )}
+              </section>
+            )}
 
             {/* Modelos salvos */}
             <section aria-labelledby="models-title" className="studio-panel rounded-xl p-5">

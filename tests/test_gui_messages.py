@@ -146,3 +146,16 @@ def test_job_failure_explains_known_errors() -> None:
     )
     assert messages.job_failure("auto_plan", ValueError("boom")) == "Não foi possível criar o mix. Detalhe: boom"
     assert messages.job_failure("outra", ValueError("")) == "A tarefa não terminou. Detalhe: ValueError"
+
+
+def test_train_done_explains_comparison_with_review_in_plain_words() -> None:
+    compared = messages.train_done(55.0, reviewed_examples=24, net_agreement_pct=80.0, rule_agreement_pct=60.0)
+    assert compared == (
+        "Modelo treinado: escolhe o mesmo estilo que a revisão da IA em 80% "
+        "das transições de teste (a regra fixa escolhe em 60%)"
+    )
+    few = messages.train_done(71.4, reviewed_examples=1)
+    assert few == "Modelo treinado com 1 transição revisada pela IA: acerta o estilo em 71% dos exemplos"
+    assert messages.train_done(90.0) == "Modelo treinado: acerta o estilo em 90% dos exemplos"
+    for text in (compared, few):
+        _assert_plain(text)

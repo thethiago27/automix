@@ -27,6 +27,7 @@ automix auto musicas/ --render set_final.wav --preview
   - Agente revisor construído com o **AI SDK for Python (`ai`)** roteando nativamente via **Vercel AI Gateway** (`anthropic/claude-sonnet-4.5`, `openai/gpt-5`, `google/gemini-2.5-pro`, etc.);
   - Audita o roteiro gerado (choque de graves, choque vocal, compatibilidade Camelot/Tonnetz, alinhamento de compassos/frases, duração solo, coerência estilo ↔ FX e arco de energia);
   - Usa ferramentas reais de estúdio DJ (`@ai.tool`) para ajustar estilos, ativar stems, alinhar cues/pitch, reordenar o setlist, **re-otimizar as curvas DDSP** automaticamente e até **auditar fisicamente o áudio DSP renderizado** (dips/surges de volume, pico `<250 Hz`, sync de kick e coerência de emendas), revertendo qualquer tentativa que não melhore o resultado.
+  - **Ensina a rede neural**: as transições de revisões que não pioraram a nota (e terminaram com nota ≥ 70) viram exemplos de treino da `TransitionPolicyNet`, com o estilo final escolhido pela revisão como rótulo. Sem elas, a rede só aprende a imitar a regra fixa do planner; com elas, o treino mede se a rede já concorda com a revisão mais do que a regra fixa. No AutoMix Studio isso é automático (`.automix-gui/training/reviewed_transitions.jsonl`); na CLI, use `--training-data`.
 - **Engenharia de Som (DSP) de estúdio**:
   - **Beatmatching com rampa contínua de BPM (`TempoRamp`)**: integração analítica exata de fase (curva linear e S-curve via substituição de Weierstrass com duração exata $T = 60N/\sqrt{B_0 B_1}$) + Rubber Band R3 (`pedalboard.time_stretch`) + **alinhamento sub-milissegundo do kick** via correlação cruzada `< 150 Hz`;
   - **Isolador EQ de 3 bandas Linkwitz-Riley LR4 (24 dB/oitava) + compensação All-Pass**: reconstrução plana de $0.00\text{ dB}$ de 20 Hz a 20 kHz sem *comb filtering*;
@@ -84,6 +85,11 @@ automix fx faixa.wav --effect echo_out --at 60 --beats 8 --subdivision 0.75 -o f
 # 4. Treinar a rede neural na sua coleção e usar no planejamento
 automix train musicas/ --epochs 40 --pairs 512 -o meu_dj.pt
 automix auto musicas/ --model meu_dj.pt --render set_neural.wav
+
+# 5. Guardar as transições aprovadas pela revisão com LLM e treinar com elas
+automix auto musicas/ --review --training-data revisadas.jsonl
+automix review outro_mix.yaml --training-data revisadas.jsonl
+automix train musicas/ --training-data revisadas.jsonl -o meu_dj.pt
 ```
 
 ---

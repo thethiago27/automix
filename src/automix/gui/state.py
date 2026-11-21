@@ -18,6 +18,7 @@ from ..analysis import load_audio
 from ..domain import MixPlan, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
+from ..ml import load_reviewed_transitions
 from ..render import save_audio
 from .messages import job_failure
 
@@ -452,8 +453,10 @@ class StudioState:
         self._lock = threading.RLock()
         self.workspace_dir = (workspace_dir or (Path.cwd() / ".automix-gui")).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("uploads", "renders", "previews", "fx", "models", "demo_tracks"):
+        for sub in ("uploads", "renders", "previews", "fx", "models", "demo_tracks", "training"):
             (self.workspace_dir / sub).mkdir(parents=True, exist_ok=True)
+        # Transições aprovadas nas revisões por IA, usadas como exemplos no treino do modelo
+        self.reviewed_dataset_path = self.workspace_dir / "training" / "reviewed_transitions.jsonl"
 
         self.jobs = JobManager()
         self._tracks: dict[str, TrackRecord] = {}
@@ -469,6 +472,15 @@ class StudioState:
         self.transition_auditions: dict[int, dict[str, Any]] = {}
         self.fx_preview: dict[str, Any] | None = None
         self.train_history: list[dict[str, Any]] = []
+        self.last_train: dict[str, Any] | None = None
+
+    def training_data_summary(self) -> dict[str, int]:
+        """Quantas transições revisadas pela IA estão guardadas para o treino (e quantas mudaram de estilo)."""
+        examples = load_reviewed_transitions(self.reviewed_dataset_path)
+        return {
+            "reviewed_transitions": len(examples),
+            "style_changed": sum(1 for ex in examples if ex.style_changed),
+        }
 
     def _make_track_id(self, path: Path) -> str:
         h = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:8]

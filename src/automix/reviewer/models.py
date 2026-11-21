@@ -261,6 +261,7 @@ class ReviewResult:
     turns_used: int
     usage: dict[str, int]
     notes_added: list[str]
+    initial_plan: MixPlan | None = None  # plano recebido pela revisão, antes de qualquer ajuste
 
     @property
     def score_delta(self) -> float:

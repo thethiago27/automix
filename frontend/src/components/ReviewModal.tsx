@@ -245,6 +245,15 @@ export function ReviewModal({ open, isBusy, llmHealth, lastReview, onClose, onRu
                 </div>
               )}
 
+              {(lastReview.training_examples_saved ?? 0) > 0 && (
+                <p className="text-xs text-muted">
+                  {lastReview.training_examples_saved === 1
+                    ? '1 transição aprovada foi guardada'
+                    : `${lastReview.training_examples_saved} transições aprovadas foram guardadas`}{' '}
+                  para treinar o modelo (aba Modelo de IA).
+                </p>
+              )}
+
               <p className="text-xs text-subtle tabular-nums">
                 {lastReview.model_id} · {lastReview.turns_used} {lastReview.turns_used === 1 ? 'rodada' : 'rodadas'}
                 {lastReview.usage?.total_tokens ? ` · ${lastReview.usage.total_tokens} tokens` : ''}

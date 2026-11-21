@@ -23,7 +23,7 @@ from .analysis import analyze_track, load_audio
 from .domain import EFFECT_KINDS, EffectSpec
 from .dsp import apply_track_effects, normalize_loudness, true_peak_limiter
 from .io import load_mixplan, save_analysis, save_mixplan
-from .ml import train_policy_net
+from .ml import load_reviewed_transitions, train_policy_net
 from .planner import AutoMixPlanner, PlanOptions
 from .render import analyze_or_load, render_mix, render_preview, save_audio
 from .reviewer import (
@@ -31,6 +31,7 @@ from .reviewer import (
     ReviewOptions,
     audit_mix_plan,
     load_plan_analyses,
+    record_review_for_training,
     review_mix_plan,
 )
 
@@ -135,6 +136,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         save_mixplan(plan, out_yaml)
         _print_review_summary(rev)
         print(f"Roteiro revisado salvo em: {out_yaml}")
+        _save_training_examples(rev, args.training_data, out_yaml.parent.resolve())
 
     if args.render:
         out_audio = Path(args.render) if isinstance(args.render, str) else out_yaml.with_suffix(".wav")
@@ -178,6 +180,13 @@ def _print_review_summary(rev) -> None:
         )
 
 
+def _save_training_examples(rev, dataset: str | None, base_dir: Path) -> None:
+    if not dataset:
+        return
+    saved = record_review_for_training(rev, dataset, base_dir=base_dir)
+    print(f"{len(saved)} transição(ões) aprovada(s) guardada(s) para treinar o modelo em: {dataset}")
+
+
 def cmd_review(args: argparse.Namespace) -> int:
     plan_path = Path(args.plan)
     plan = load_mixplan(plan_path)
@@ -218,6 +227,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     out_yaml = Path(args.output) if args.output else plan_path
     save_mixplan(rev.plan, out_yaml)
     print(f"Roteiro revisado salvo em: {out_yaml}")
+    _save_training_examples(rev, args.training_data, base_dir)
 
     if args.json_report:
         Path(args.json_report).write_text(
@@ -319,7 +329,11 @@ def cmd_train(args: argparse.Namespace) -> int:
         ana, _ = analyze_or_load(p, cache_json=True, prefer_neural_beats=not args.no_neural)
         analyses.append(ana)
 
-    print(f"Treinando TransitionPolicyNet via DDSP ({args.epochs} épocas, {args.pairs} pares)...")
+    reviewed = load_reviewed_transitions(args.training_data) if args.training_data else []
+    print(
+        f"Treinando TransitionPolicyNet via DDSP ({args.epochs} épocas, {args.pairs} pares"
+        f" + {len(reviewed)} transições revisadas pela IA)..."
+    )
     _, report = train_policy_net(
         analyses,
         output_path=args.output,
@@ -328,11 +342,27 @@ def cmd_train(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         lr=args.lr,
         device=args.device,
+        reviewed_examples=reviewed,
     )
+    val_txt = "" if report.val_style_accuracy is None else f" (validação: {report.val_style_accuracy * 100:.1f}%)"
     print(
         f"Treino concluído! Loss: {report.initial_loss:.4f} -> {report.final_loss:.4f} | "
-        f"Acurácia de estilo: {report.style_accuracy * 100:.1f}% | Modelo salvo em: {report.checkpoint_path}"
+        f"Acurácia de estilo: {report.style_accuracy * 100:.1f}%{val_txt} | Modelo salvo em: {report.checkpoint_path}"
     )
+    if report.reviewed_examples or report.reviewed_skipped:
+        print(
+            f"Transições revisadas: {report.reviewed_examples} usadas "
+            f"({report.reviewed_style_changed} com estilo mudado pela IA), {report.reviewed_skipped} descartadas."
+        )
+    if report.reviewed_val_net_agreement is not None and report.reviewed_val_rule_agreement is not None:
+        print(
+            f"Concordância com a revisão em {report.reviewed_val_examples} transições de teste "
+            f"({report.reviewed_val_pairs} pares de músicas fora do treino): "
+            f"rede {report.reviewed_val_net_agreement * 100:.1f}% | "
+            f"regra fixa {report.reviewed_val_rule_agreement * 100:.1f}%"
+        )
+    for note in report.notes:
+        print(f"  • {note}")
     return 0
 
 
@@ -403,6 +433,8 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--review-diagnostic-image", action="store_true",
                     help="anexa folha diagnóstica espectral PNG para revisão multimodal")
     au.add_argument("--no-review-reorder", action="store_true", help="impede o LLM de reordenar o setlist")
+    au.add_argument("--training-data", metavar="ARQUIVO",
+                    help="guarda as transições aprovadas pela revisão neste .jsonl para treinar o modelo")
     au.add_argument("--render", nargs="?", const=True, help="já renderiza o mix (opcional: caminho do arquivo)")
     au.add_argument("--preview", action="store_true", help="gera também prévia das transições + gráfico PNG")
     au.set_defaults(func=cmd_auto)
@@ -430,6 +462,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--audit-only", action="store_true", help="executa apenas a auditoria objetiva local sem chamar LLM",
     )
     rv.add_argument("--json-report", help="salva relatório detalhado da auditoria/revisão em JSON")
+    rv.add_argument("--training-data", metavar="ARQUIVO",
+                    help="guarda as transições aprovadas pela revisão neste .jsonl para treinar o modelo")
     rv.add_argument("--no-neural", action="store_true", help="usa librosa se precisar analisar faixas sem cache")
     rv.add_argument("--render", nargs="?", const=True, help="renderiza o set após revisar (opcional: caminho de saída)")
     rv.add_argument("--preview", action="store_true", help="gera prévia das viradas + PNG após revisar")
@@ -476,6 +510,8 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--batch-size", type=int, default=32)
     tr.add_argument("--lr", type=float, default=2e-3)
     tr.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
+    tr.add_argument("--training-data", metavar="ARQUIVO",
+                    help="usa as transições revisadas pela IA guardadas neste .jsonl como exemplos extras")
     tr.add_argument("--no-neural", action="store_true")
     tr.set_defaults(func=cmd_train)
 

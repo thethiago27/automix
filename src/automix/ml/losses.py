@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
-from ..domain import TransitionStyle
+from ..domain import TRANSITION_STYLES, TransitionStyle
 from .ddsp_mixer import DecodedCurves, TransitionContext
 
 
@@ -54,6 +54,34 @@ def weights_for_style(style: TransitionStyle) -> LossWeights:
     )
 
 
+
+
+# Ordem dos termos ponderáveis da perda (colunas de `style_weight_table`).
+WEIGHT_FIELDS: tuple[str, ...] = (
+    "loudness",
+    "bass_clash",
+    "vocal_clash",
+    "spectral_masking",
+    "band_balance",
+    "smoothness",
+    "filter_reg",
+)
+
+
+def style_weight_table(styles: tuple[TransitionStyle, ...] = TRANSITION_STYLES) -> torch.Tensor:
+    """Pesos de `weights_for_style` de cada estilo: tensor `(n_estilos, len(WEIGHT_FIELDS))`.
+
+    Indexado pelo rótulo de estilo, dá os pesos por exemplo de um lote com estilos diferentes.
+    """
+    rows = [[float(getattr(weights_for_style(s), f)) for f in WEIGHT_FIELDS] for s in styles]
+    return torch.tensor(rows, dtype=torch.float32)
+
+
+def _per_sample_mean(x: torch.Tensor) -> torch.Tensor:
+    """Média de tudo exceto a dimensão do lote: `(B, ...)` -> `(B,)`."""
+    return x.reshape(x.shape[0], -1).mean(dim=1)
+
+
 class PsychoacousticMixLoss(nn.Module):
     """Avalia a qualidade de engenharia de som de uma transição de forma 100% diferenciável."""
 
@@ -61,12 +89,13 @@ class PsychoacousticMixLoss(nn.Module):
         super().__init__()
         self.w = weights or LossWeights()
 
-    def forward(
+    def per_sample_terms(
         self,
         ctx: TransitionContext,
         curves: DecodedCurves,
         mix: dict[str, torch.Tensor],
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    ) -> dict[str, torch.Tensor]:
+        """Cada termo da perda separado por exemplo do lote: `{nome: (B,)}`, chaves de `WEIGHT_FIELDS`."""
         t = ctx.low_a.shape[1]
         u = torch.linspace(0.0, 1.0, t, device=ctx.low_a.device, dtype=ctx.low_a.dtype).unsqueeze(0)
 
@@ -75,14 +104,14 @@ class PsychoacousticMixLoss(nn.Module):
         eps = 1e-4
         log_mix = torch.log(mix["mix_loud"] + eps)
         log_ref = torch.log(target_loud + eps)
-        l_loud = torch.mean((log_mix - log_ref) ** 2)
+        l_loud = _per_sample_mean((log_mix - log_ref) ** 2)
 
         # 2. Penalidade de Choque de Grave (Bass Clash): nunca somar dois kicks/sub-basses!
         bass_norm = torch.mean(ctx.low_a + ctx.low_b, dim=1, keepdim=True) + eps
-        l_bass = torch.mean(torch.sqrt(mix["p_low_a"] * mix["p_low_b"] + 1e-9) / bass_norm)
+        l_bass = _per_sample_mean(torch.sqrt(mix["p_low_a"] * mix["p_low_b"] + 1e-9) / bass_norm)
 
         # 3. Penalidade de Choque Vocal (Vocal Clash): evita duas vozes cantando juntas!
-        l_vocal = torch.mean(torch.sqrt(mix["p_voc_a"] * mix["p_voc_b"] + 1e-9))
+        l_vocal = _per_sample_mean(torch.sqrt(mix["p_voc_a"] * mix["p_voc_b"] + 1e-9))
 
         # 4. Mascaramento Espectral & Tensão Harmônica (Tonnetz):
         # Quanto maior a distância harmônica Tonnetz entre A e B, maior o custo de sobrepor médios/agudos
@@ -91,16 +120,16 @@ class PsychoacousticMixLoss(nn.Module):
         high_norm = torch.mean(ctx.high_a + ctx.high_b, dim=1, keepdim=True) + eps
         mid_overlap = torch.sqrt(mix["p_mid_a"] * mix["p_mid_b"] + 1e-9) / mid_norm
         high_overlap = torch.sqrt(mix["p_high_a"] * mix["p_high_b"] + 1e-9) / high_norm
-        l_mask = torch.mean(harm_weight * (0.7 * mid_overlap + 0.3 * high_overlap))
+        l_mask = _per_sample_mean(harm_weight * (0.7 * mid_overlap + 0.3 * high_overlap))
 
         # 5. Equilíbrio Espectral por Banda (evita buraco total de grave ou excesso de agudo no meio)
         target_low = (1.0 - u) * ctx.low_a + u * ctx.low_b
         target_mid = (1.0 - u) * ctx.mid_a + u * ctx.mid_b
         target_high = (1.0 - u) * ctx.high_a + u * ctx.high_b
         l_bal = (
-            torch.mean((torch.log(mix["mix_low"] + eps) - torch.log(target_low + eps)) ** 2)
-            + 0.7 * torch.mean((torch.log(mix["mix_mid"] + eps) - torch.log(target_mid + eps)) ** 2)
-            + 0.5 * torch.mean((torch.log(mix["mix_high"] + eps) - torch.log(target_high + eps)) ** 2)
+            _per_sample_mean((torch.log(mix["mix_low"] + eps) - torch.log(target_low + eps)) ** 2)
+            + 0.7 * _per_sample_mean((torch.log(mix["mix_mid"] + eps) - torch.log(target_mid + eps)) ** 2)
+            + 0.5 * _per_sample_mean((torch.log(mix["mix_high"] + eps) - torch.log(target_high + eps)) ** 2)
         ) / 2.2
 
         # 6. Suavidade dos movimentos de fader/EQ/filtro (1ª e 2ª derivadas finitas)
@@ -112,28 +141,37 @@ class PsychoacousticMixLoss(nn.Module):
         ], dim=-1)  # (B, T, 10)
         d1 = all_curves[:, 1:, :] - all_curves[:, :-1, :]
         d2 = d1[:, 1:, :] - d1[:, :-1, :]
-        l_smooth = torch.mean(d1 ** 2) * 3.0 + torch.mean(d2 ** 2) * 18.0
+        l_smooth = _per_sample_mean(d1 ** 2) * 3.0 + _per_sample_mean(d2 ** 2) * 18.0
 
         # 7. Regularização de filtro (só ativa Color FX quando realmente ajuda a limpar o espectro)
-        l_flt = torch.mean(curves.filter_a_knob ** 2 + curves.filter_b_knob ** 2)
+        l_flt = _per_sample_mean(curves.filter_a_knob ** 2 + curves.filter_b_knob ** 2)
 
-        total = (
-            self.w.loudness * l_loud
-            + self.w.bass_clash * l_bass
-            + self.w.vocal_clash * l_vocal
-            + self.w.spectral_masking * l_mask
-            + self.w.band_balance * l_bal
-            + self.w.smoothness * l_smooth
-            + self.w.filter_reg * l_flt
-        )
-
-        terms = {
-            "total": total,
+        return {
             "loudness": l_loud,
             "bass_clash": l_bass,
             "vocal_clash": l_vocal,
             "spectral_masking": l_mask,
             "band_balance": l_bal,
             "smoothness": l_smooth,
+            "filter_reg": l_flt,
         }
+
+    @staticmethod
+    def weighted_per_sample(terms: dict[str, torch.Tensor], weights: torch.Tensor) -> torch.Tensor:
+        """Perda total por exemplo com pesos próprios de cada um: `weights` `(B, len(WEIGHT_FIELDS))` -> `(B,)`."""
+        stacked = torch.stack([terms[f] for f in WEIGHT_FIELDS], dim=-1)
+        return (stacked * weights).sum(dim=-1)
+
+    def forward(
+        self,
+        ctx: TransitionContext,
+        curves: DecodedCurves,
+        mix: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        per = self.per_sample_terms(ctx, curves, mix)
+        total_b = sum(float(getattr(self.w, f)) * per[f] for f in WEIGHT_FIELDS)
+        total = total_b.mean()
+
+        terms = {"total": total}
+        terms.update({k: per[k].mean() for k in WEIGHT_FIELDS if k != "filter_reg"})
         return total, terms

@@ -277,6 +277,7 @@ export const api = {
     batch_size: number;
     lr: number;
     device: string;
+    use_reviewed?: boolean;
   }) =>
     request<{ job_id: string }>('/api/train', {
       method: 'POST',

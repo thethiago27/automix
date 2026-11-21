@@ -37,7 +37,13 @@ from ..domain import (
 )
 from ..dsp import apply_track_effects, design_lr4_3band, extract_segment, normalize_loudness, true_peak_limiter
 from ..io import dump_mixplan, load_mixplan, save_mixplan
-from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp, train_policy_net
+from ..ml import (
+    build_transition_context,
+    evaluate_curves,
+    load_reviewed_transitions,
+    optimize_transition_ddsp,
+    train_policy_net,
+)
 from ..planner import AutoMixPlanner, PlanOptions
 from ..render import (
     TimelinePart,
@@ -51,8 +57,15 @@ from ..render import (
     render_transition,
     save_audio,
 )
-from ..reviewer import ReviewOptions, audit_mix_plan, get_gateway_status, review_mix_plan
-from .messages import format_duration, plural, render_step, review_done, review_step
+from ..reviewer import (
+    ReviewOptions,
+    ReviewResult,
+    audit_mix_plan,
+    get_gateway_status,
+    record_review_for_training,
+    review_mix_plan,
+)
+from .messages import format_duration, plural, render_step, review_done, review_step, train_done
 from .state import AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -185,6 +198,7 @@ class TrainRequest(BaseModel):
     batch_size: int = Field(default=32, ge=4, le=256)
     lr: float = Field(default=2e-3, gt=1e-5, le=1e-1)
     device: str = "auto"
+    use_reviewed: bool = True  # usa as transições aprovadas nas revisões por IA como exemplos
 
 
 # --- Helpers de serialização ---
@@ -509,6 +523,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "models": studio.discover_models(),
             "jobs": studio.jobs.list_recent(8),
             "train_history": list(studio.train_history),
+            "last_train": studio.last_train,
+            "training_data": studio.training_data_summary(),
         }
 
     @app.get("/api/jobs/{job_id}")
@@ -650,6 +666,23 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
     # --- Endpoints de Planejamento AutoMix & MixPlan ---
 
+    def _record_for_training(job: Job, rev: ReviewResult, base_dir: Path) -> int:
+        """Guarda as transições aprovadas da revisão para o treino. Uma falha aqui nunca derruba a revisão."""
+        try:
+            saved = record_review_for_training(rev, studio.reviewed_dataset_path, base_dir=base_dir)
+        except Exception as exc:
+            studio.jobs.update(job, log=f"! Não foi possível guardar as transições revisadas para o treino: {exc}")
+            return 0
+        if saved:
+            studio.jobs.update(
+                job,
+                log=(
+                    f"✓ {len(saved)} transição(ões) aprovada(s) guardada(s) para o treino "
+                    f"em {studio.reviewed_dataset_path}"
+                ),
+            )
+        return len(saved)
+
     @app.post("/api/plan/auto")
     def create_auto_plan(req: AutoPlanRequest) -> dict[str, Any]:
         records = studio.list_tracks()
@@ -739,6 +772,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 save_mixplan(plan, default_yaml)
                 studio.plan = plan
                 review_dict = rev_res.to_dict()
+                review_dict["training_examples_saved"] = _record_for_training(job, rev_res, studio.workspace_dir)
                 studio.last_review = review_dict
                 studio.jobs.update(
                     job,
@@ -834,6 +868,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.plan_path = dest
 
             review_data = rev.to_dict()
+            review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir)
             studio.last_review = review_data
             studio.jobs.update(
                 job,
@@ -1528,13 +1563,15 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         def _run(job: Job) -> dict[str, Any]:
             history: list[dict[str, Any]] = []
             studio.train_history = history
+            reviewed = load_reviewed_transitions(studio.reviewed_dataset_path) if req.use_reviewed else []
             studio.jobs.update(
                 job,
                 progress=0.05,
                 message=f"Preparando exemplos de treino com {plural(len(selected), 'música', 'músicas')}…",
                 log=(
                     f"Treinando TransitionPolicyNet ({req.epochs} épocas, "
-                    f"{req.n_pairs} pares, lr={req.lr}, device={req.device})"
+                    f"{req.n_pairs} pares, lr={req.lr}, device={req.device}) + "
+                    f"{len(reviewed)} transições revisadas pela IA"
                 ),
                 extra={"history": []},
             )
@@ -1561,25 +1598,48 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 lr=req.lr,
                 device=req.device,
                 on_epoch=_on_epoch,
+                reviewed_examples=reviewed,
             )
-            acc_pct = report.style_accuracy * 100.0
-            studio.jobs.update(
-                job,
-                message=f"Modelo treinado: acerta o estilo em {acc_pct:.0f}% dos exemplos",
-                log=(
-                    f"✓ Checkpoint salvo em: {out_path} | loss {report.initial_loss:.3f} → "
-                    f"{report.final_loss:.3f} | style_acc {acc_pct:.1f}%"
-                ),
-            )
-            return {
+
+            def _pct(x: float | None) -> float | None:
+                return None if x is None else round(x * 100.0, 1)
+
+            summary: dict[str, Any] = {
                 "epochs": report.epochs,
                 "initial_loss": round(report.initial_loss, 4),
                 "final_loss": round(report.final_loss, 4),
-                "style_accuracy": round(report.style_accuracy * 100.0, 1),
+                "style_accuracy": _pct(report.style_accuracy),
+                "val_loss": None if report.val_loss is None else round(report.val_loss, 4),
+                "val_style_accuracy": _pct(report.val_style_accuracy),
+                "reviewed_examples": report.reviewed_examples,
+                "reviewed_style_changed": report.reviewed_style_changed,
+                "reviewed_skipped": report.reviewed_skipped,
+                "reviewed_val_examples": report.reviewed_val_examples,
+                "reviewed_val_pairs": report.reviewed_val_pairs,
+                "reviewed_val_net_agreement": _pct(report.reviewed_val_net_agreement),
+                "reviewed_val_rule_agreement": _pct(report.reviewed_val_rule_agreement),
                 "checkpoint_path": str(out_path),
-                "history": list(history),
-                "models": studio.discover_models(),
             }
+            studio.last_train = summary
+            shown_acc = summary["val_style_accuracy"]
+            studio.jobs.update(
+                job,
+                message=train_done(
+                    shown_acc if shown_acc is not None else summary["style_accuracy"],
+                    reviewed_examples=report.reviewed_examples,
+                    net_agreement_pct=summary["reviewed_val_net_agreement"],
+                    rule_agreement_pct=summary["reviewed_val_rule_agreement"],
+                ),
+                log=(
+                    f"✓ Checkpoint salvo em: {out_path} | loss {report.initial_loss:.3f} → "
+                    f"{report.final_loss:.3f} | style_acc treino {summary['style_accuracy']}% · "
+                    f"validação {summary['val_style_accuracy']}% | revisadas: {report.reviewed_examples} "
+                    f"({report.reviewed_style_changed} com estilo mudado, {report.reviewed_skipped} descartadas) | "
+                    f"concordância com a revisão: rede {summary['reviewed_val_net_agreement']}% · "
+                    f"regra {summary['reviewed_val_rule_agreement']}%"
+                ),
+            )
+            return {**summary, "history": list(history), "models": studio.discover_models()}
 
         job = studio.jobs.submit("train", _run)
         return {"job_id": job.id}
