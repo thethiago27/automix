@@ -1,0 +1,300 @@
+"""Modelos de dados, opções e relatório estruturado do revisor automático via LLM (Vercel AI Gateway)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+import pydantic
+
+from ..domain import MixPlan
+
+# Modelo padrão roteado automaticamente pelo Vercel AI Gateway (ai.get_model)
+DEFAULT_REVIEW_MODEL = "anthropic/claude-sonnet-4.5"
+
+# Modelos curados disponíveis no Vercel AI Gateway (exibidos na GUI e ajuda da CLI)
+SUGGESTED_GATEWAY_MODELS: tuple[dict[str, str], ...] = (
+    {
+        "id": "anthropic/claude-sonnet-4.5",
+        "label": "Claude Sonnet 4.5 (Anthropic)",
+        "note": "Equilíbrio ideal de raciocínio musical, precisão de ferramentas e velocidade",
+    },
+    {
+        "id": "anthropic/claude-opus-4.1",
+        "label": "Claude Opus 4.1 (Anthropic)",
+        "note": "Máxima profundidade analítica para sets complexos",
+    },
+    {
+        "id": "openai/gpt-5",
+        "label": "GPT-5 (OpenAI)",
+        "note": "Alta precisão em engenharia de áudio e otimização estruturada",
+    },
+    {
+        "id": "openai/gpt-4o",
+        "label": "GPT-4o (OpenAI)",
+        "note": "Rápido e multimodal (ótimo com folha diagnóstica PNG)",
+    },
+    {
+        "id": "google/gemini-2.5-pro",
+        "label": "Gemini 2.5 Pro (Google)",
+        "note": "Excelente contexto longo e inspeção visual espectral",
+    },
+    {
+        "id": "google/gemini-2.5-flash",
+        "label": "Gemini 2.5 Flash (Google)",
+        "note": "Revisão ultrarrápida com baixo custo via AI Gateway",
+    },
+)
+
+IssueSeverity = Literal["critical", "warning", "info"]
+ReviewVerdictKind = Literal["impeccable", "improved", "approved", "needs_attention"]
+
+
+class AuditIssue(pydantic.BaseModel):
+    """Problema ou oportunidade de melhoria detectada na auditoria objetiva do MixPlan."""
+
+    severity: IssueSeverity
+    target: str  # ex.: "transition:0", "track:t2", "setlist"
+    code: str
+    message: str
+    suggestion: str = ""
+    resolved: bool = False
+
+
+class TrackAudit(pydantic.BaseModel):
+    """Diagnóstico estrutural, tonal e temporal de uma faixa dentro do MixPlan."""
+
+    index: int
+    id: str
+    name: str
+    bpm: float
+    key: str
+    effective_key: str
+    pitch_shift_semitones: int
+    gain_db: float
+    lufs: float
+    mean_energy: float
+    vocal_density: float
+    cue_in: int
+    cue_out: int
+    total_beats: int
+    beats_per_bar: int
+    downbeat_phase: int
+    cue_in_bar_aligned: bool
+    cue_out_bar_aligned: bool
+    cue_in_section: str
+    cue_out_section: str
+    solo_start_beat: int
+    solo_end_beat: int
+    solo_beats: int
+    playable_beats: int
+    playable_seconds: float
+    drop: int | None = None
+    risers: list[list[int]] = pydantic.Field(default_factory=list)
+    sections: list[dict[str, Any]] = pydantic.Field(default_factory=list)
+    cue_in_candidates: list[int] = pydantic.Field(default_factory=list)
+    cue_out_candidates: list[int] = pydantic.Field(default_factory=list)
+    solo_fx: list[dict[str, Any]] = pydantic.Field(default_factory=list)
+    fx_in_solo_bounds: bool = True
+
+
+class TransitionAudit(pydantic.BaseModel):
+    """Diagnóstico psicoacústico, harmônico, rítmico e de automação de uma transição."""
+
+    index: int
+    from_id: str
+    to_id: str
+    from_name: str
+    to_name: str
+    style: str
+    beats: int
+    duration_seconds: float
+    tempo_ramp: str
+    use_stems: bool
+    stem_mode: str
+    bpm_a: float
+    bpm_b: float
+    bpm_diff_pct: float
+    key_a: str
+    key_b: str
+    effective_key_a: str
+    effective_key_b: str
+    camelot_score: float
+    camelot_relation: str
+    recommended_pitch_shift_b: int = 0
+    vocal_overlap: float
+    vocal_a_mean: float
+    vocal_b_mean: float
+    harmonic_clash: float
+    energy_jump: float
+    section_a_out: str
+    section_b_in: str
+    has_curves: bool
+    ddsp_loss: float
+    baseline_loss: float
+    ddsp_improvement_pct: float
+    ddsp_loudness: float
+    ddsp_bass_clash: float
+    ddsp_vocal_clash: float
+    ddsp_spectral_masking: float
+    ddsp_band_balance: float
+    ddsp_smoothness: float
+    max_simultaneous_bass: float
+    fx_out: dict[str, Any] | None = None
+    fx_in: dict[str, Any] | None = None
+    fx_bounds_ok: bool = True
+    score: float
+
+
+class MixAudit(pydantic.BaseModel):
+    """Auditoria objetiva completa de um MixPlan (0..100 + issues acionáveis)."""
+
+    overall_score: float
+    energy_arc: str
+    arc_adherence_score: float
+    average_harmonic_compat: float
+    average_bpm_compat: float
+    average_transition_score: float
+    estimated_duration_seconds: float
+    critical_count: int
+    warning_count: int
+    info_count: int
+    tracks: list[TrackAudit]
+    transitions: list[TransitionAudit]
+    issues: list[AuditIssue]
+
+
+class AudioTransitionAudit(pydantic.BaseModel):
+    """Auditoria física sobre o áudio REAL renderizado pelo motor DSP de uma transição."""
+
+    transition_index: int
+    from_id: str
+    to_id: str
+    style: str
+    duration_seconds: float
+    lufs_before: float
+    lufs_during: float
+    lufs_after: float
+    loudness_dip_db: float
+    loudness_surge_db: float
+    low_band_surge_db: float
+    true_peak_db: float
+    kick_shift_ms: float
+    kick_confidence: float
+    a_seam_coherence: float
+    b_seam_coherence: float
+    warnings: list[str] = pydantic.Field(default_factory=list)
+
+
+class ReviewChange(pydantic.BaseModel):
+    """Registro auditável de cada correção aplicada pelo agente LLM no MixPlan."""
+
+    step: int
+    tool: str
+    target: str
+    summary: str
+    reason: str
+    score_before: float
+    score_after: float
+    metrics_before: dict[str, Any] = pydantic.Field(default_factory=dict)
+    metrics_after: dict[str, Any] = pydantic.Field(default_factory=dict)
+
+
+class LLMReviewVerdict(pydantic.BaseModel):
+    """Veredito estruturado produzido pelo LLM ao concluir a revisão do set."""
+
+    verdict: ReviewVerdictKind = pydantic.Field(
+        description=(
+            "Classificação final da qualidade do set: 'impeccable' (90+ sem problemas críticos/graves), "
+            "'improved' (melhorias relevantes aplicadas), 'approved' (já estava excelente sem precisar de ajustes), "
+            "ou 'needs_attention' (restam limitações inerentes às faixas)."
+        )
+    )
+    summary: str = pydantic.Field(
+        description=(
+            "Resumo executivo conciso (2-4 frases) como engenheiro de áudio/DJ "
+            "sobre o que foi revisado e corrigido."
+        )
+    )
+    highlights: list[str] = pydantic.Field(
+        default_factory=list,
+        description="Lista curta dos principais acertos ou correções feitas no set.",
+    )
+    remaining_recommendations: list[str] = pydantic.Field(
+        default_factory=list,
+        description="Sugestões artísticas opcionais para o DJ humano (vazio se o set estiver impecável).",
+    )
+
+
+@dataclass
+class ReviewOptions:
+    """Configurações da revisão automática por LLM via Vercel AI Gateway."""
+
+    model_id: str | None = None
+    api_key: str | None = None
+    max_turns: int = 10
+    ddsp_steps: int = 120
+    allow_reorder: bool = True
+    allow_audio_audit: bool = True
+    include_diagnostic_image: bool = False
+    user_instructions: str | None = None
+    language: str = "pt-BR"
+    base_dir: Path | None = None
+
+
+@dataclass
+class ReviewResult:
+    """Resultado completo da revisão automática: MixPlan corrigido + métricas + relatório."""
+
+    plan: MixPlan
+    model_id: str
+    verdict: ReviewVerdictKind
+    summary: str
+    highlights: list[str]
+    remaining_recommendations: list[str]
+    score_before: float
+    score_after: float
+    audit_before: MixAudit
+    audit_after: MixAudit
+    changes: list[ReviewChange]
+    turns_used: int
+    usage: dict[str, int]
+    notes_added: list[str]
+
+    @property
+    def score_delta(self) -> float:
+        return round(self.score_after - self.score_before, 2)
+
+    def to_dict(self) -> dict[str, Any]:
+        resolved_codes = {
+            (i.target, i.code) for i in self.audit_before.issues
+        } - {
+            (i.target, i.code) for i in self.audit_after.issues
+        }
+        issues_before = [
+            i.model_copy(update={"resolved": (i.target, i.code) in resolved_codes}).model_dump()
+            for i in self.audit_before.issues
+        ]
+        return {
+            "model_id": self.model_id,
+            "verdict": self.verdict,
+            "summary": self.summary,
+            "highlights": list(self.highlights),
+            "remaining_recommendations": list(self.remaining_recommendations),
+            "score_before": round(self.score_before, 2),
+            "score_after": round(self.score_after, 2),
+            "score_delta": self.score_delta,
+            "critical_before": self.audit_before.critical_count,
+            "critical_after": self.audit_after.critical_count,
+            "warning_before": self.audit_before.warning_count,
+            "warning_after": self.audit_after.warning_count,
+            "audit_before": self.audit_before.model_dump(),
+            "audit_after": self.audit_after.model_dump(),
+            "issues_before": issues_before,
+            "issues_after": [i.model_dump() for i in self.audit_after.issues],
+            "changes": [c.model_dump() for c in self.changes],
+            "turns_used": self.turns_used,
+            "usage": dict(self.usage),
+            "notes_added": list(self.notes_added),
+        }

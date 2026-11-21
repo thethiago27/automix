@@ -1,24 +1,29 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
-import { api, getNativeBridge, pollJob } from './api/client';
+import { api, ApiError, getNativeBridge, pollJob } from './api/client';
 import { audioEngine, type AudioSourceMeta, type PlayerState } from './audio/player';
 import { CamelotWheel } from './components/CamelotWheel';
+import type { CreateMixOptions } from './components/CreateMixPanel';
+import { ExportView } from './components/ExportView';
 import { FxLabView } from './components/FxLabView';
-import { LibrarySidebar } from './components/LibrarySidebar';
-import { AutoMixModal, DiagnosticLightbox, RenderModal } from './components/Modals';
-import { StudioWorkspace } from './components/StudioWorkspace';
+import { LibraryView } from './components/LibraryView';
+import { MixView } from './components/MixView';
+import { DiagnosticLightbox } from './components/Modals';
+import { ReviewModal } from './components/ReviewModal';
 import { TopBar } from './components/TopBar';
 import { TrainerView } from './components/TrainerView';
-import { TransitionEditor } from './components/TransitionEditor';
 import { TransportDock } from './components/TransportDock';
+import { IconButton } from './components/ui';
 import { YamlEditorView } from './components/YamlEditorView';
 import type {
-  EnergyArc,
   HealthInfo,
   JobStatus,
+  MixAuditData,
   MixPlanData,
+  MixSelection,
   ModelInfo,
   RenderResultData,
+  ReviewReportData,
   StudioTab,
   TrackSummary,
   TrackWaveformData,
@@ -26,6 +31,7 @@ import type {
   TransitionAudition,
   TransitionStyle,
 } from './types/studio';
+import { TRANSITION_STYLE_META } from './utils/music';
 
 interface ToastItem {
   id: number;
@@ -33,80 +39,94 @@ interface ToastItem {
   kind: 'ok' | 'err';
 }
 
-const VALID_TABS: StudioTab[] = ['studio', 'transitions', 'camelot', 'fxlab', 'trainer', 'yaml'];
+const VALID_TABS: StudioTab[] = ['library', 'mix', 'export', 'camelot', 'fxlab', 'trainer', 'yaml'];
+/** Links antigos (?tab=studio, ?tab=transitions) continuam funcionando. */
+const LEGACY_TABS: Record<string, StudioTab> = { studio: 'mix', transitions: 'mix' };
+
+function tabFromUrl(): StudioTab | null {
+  const q = new URLSearchParams(window.location.search).get('tab');
+  if (!q) return null;
+  if (VALID_TABS.includes(q as StudioTab)) return q as StudioTab;
+  return LEGACY_TABS[q] ?? null;
+}
 
 export default function App() {
-  const [tab, setTab] = useState<StudioTab>(() => {
-    const q = new URLSearchParams(window.location.search).get('tab') as StudioTab | null;
-    return q && VALID_TABS.includes(q) ? q : 'studio';
-  });
+  const [tab, setTabState] = useState<StudioTab | null>(tabFromUrl);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [tracks, setTracks] = useState<TrackSummary[]>([]);
   const [plan, setPlan] = useState<MixPlanData | null>(null);
   const [lastRender, setLastRender] = useState<RenderResultData | null>(null);
+  const [lastReview, setLastReview] = useState<ReviewReportData | null>(null);
+  const [audit, setAudit] = useState<MixAuditData | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [activeModelPath, setActiveModelPath] = useState<string | null>(null);
 
   const [selectedTrackId, setSelectedTrackId] = useState<string | null>(null);
-  const [selectedTransitionIdx, setSelectedTransitionIdx] = useState<number>(0);
+  const [mixSelection, setMixSelection] = useState<MixSelection>({ kind: 'transition', index: 0 });
   const [waveformCache, setWaveformCache] = useState<Record<string, TrackWaveformData>>({});
 
   const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
   const [trainHistory, setTrainHistory] = useState<TrainEpochPoint[]>([]);
 
-  const [autoMixOpen, setAutoMixOpen] = useState(false);
-  const [renderOpen, setRenderOpen] = useState(false);
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [diagnosticUrl, setDiagnosticUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [player, setPlayer] = useState<PlayerState>(() => audioEngine.getState());
   const filePickerRef = useRef<HTMLInputElement>(null);
+  const auditSupported = useRef(true);
+
+  const setTab = useCallback((next: StudioTab) => {
+    setTabState(next);
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', next);
+    window.history.replaceState(null, '', url);
+  }, []);
 
   const pushToast = useCallback((message: string, kind: 'ok' | 'err' = 'ok') => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, kind === 'err' ? 7000 : 4500);
   }, []);
 
-  // Subscribe to Web Audio Player
   useEffect(() => audioEngine.subscribe(setPlayer), []);
 
-  // Refresh studio snapshot
   const refreshState = useCallback(async () => {
     try {
       const snap = await api.state();
       setTracks(snap.tracks);
       setPlan(snap.plan);
       setLastRender(snap.last_render);
+      setLastReview(snap.last_review ?? null);
       setModels(snap.models);
       if (snap.train_history.length > 0) setTrainHistory(snap.train_history);
       setSelectedTrackId((prev) => {
         if (prev && snap.tracks.some((t) => t.track_id === prev)) return prev;
         return snap.tracks[0]?.track_id ?? null;
       });
+      // Primeira carga sem ?tab: abre onde o trabalho está
+      setTabState((cur) => cur ?? (snap.plan ? 'mix' : 'library'));
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Falha ao sincronizar estado', 'err');
+      setTabState((cur) => cur ?? 'library');
     }
   }, [pushToast]);
 
-  // Initial load
   useEffect(() => {
     void api.health().then(setHealth).catch(() => {});
     void refreshState();
   }, [refreshState]);
 
-  // Fetch RGB waveform on demand for selected track
+  // Forma de onda da música selecionada (sob demanda)
   useEffect(() => {
     if (!selectedTrackId || waveformCache[selectedTrackId]) return;
     let cancelled = false;
     void api
       .trackWaveform(selectedTrackId)
       .then((wf) => {
-        if (!cancelled) {
-          setWaveformCache((prev) => ({ ...prev, [selectedTrackId]: wf }));
-        }
+        if (!cancelled) setWaveformCache((prev) => ({ ...prev, [selectedTrackId]: wf }));
       })
       .catch(() => {});
     return () => {
@@ -114,7 +134,40 @@ export default function App() {
     };
   }, [selectedTrackId, waveformCache]);
 
-  // Helper to track async job with live progress
+  // Auditoria automática do mix (some sozinha se o servidor não tiver o endpoint)
+  const planYaml = plan?.yaml ?? null;
+  useEffect(() => {
+    if (!planYaml || !auditSupported.current) {
+      setAudit(null);
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(() => {
+      api
+        .auditPlan()
+        .then((a) => {
+          if (!cancelled) setAudit(a);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setAudit(null);
+          if (err instanceof ApiError && (err.status === 404 || err.status === 405)) auditSupported.current = false;
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [planYaml]);
+
+  // Na etapa Mix, a música selecionada segue a posição escolhida quando o plano muda
+  // (reordenar, aplicar mix.yaml). Só no Mix, para não mexer no seletor da tela Efeitos.
+  useEffect(() => {
+    if (tab !== 'mix' || mixSelection.kind !== 'track') return;
+    const tid = plan?.tracks[mixSelection.index]?.track_id;
+    if (tid) setSelectedTrackId(tid);
+  }, [tab, plan, mixSelection]);
+
   const trackJob = useCallback(
     async (jobId: string, onDone?: (job: JobStatus) => void) => {
       try {
@@ -127,7 +180,7 @@ export default function App() {
         if (finalJob.status === 'error') {
           pushToast(finalJob.error ?? 'Erro no processamento', 'err');
         } else {
-          pushToast(finalJob.message || 'Concluído!', 'ok');
+          pushToast(finalJob.message || 'Concluído', 'ok');
           onDone?.(finalJob);
         }
         await refreshState();
@@ -140,7 +193,7 @@ export default function App() {
     [pushToast, refreshState]
   );
 
-  // --- Track Import Handlers (Native pywebview + Browser Fallback) ---
+  /* ---------------- Importação (janela nativa + navegador) ---------------- */
 
   const handlePickFiles = async () => {
     const bridge = getNativeBridge();
@@ -165,7 +218,7 @@ export default function App() {
       }
       return;
     }
-    const raw = window.prompt('Informe o caminho absoluto da pasta de músicas:');
+    const raw = window.prompt('Caminho completo da pasta de músicas:');
     if (raw && raw.trim()) {
       try {
         const { job_id } = await api.importPaths([raw.trim()]);
@@ -181,7 +234,7 @@ export default function App() {
       const { job_id } = await api.uploadFiles(files);
       void trackJob(job_id);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro no upload', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao enviar arquivos', 'err');
     }
   };
 
@@ -190,7 +243,7 @@ export default function App() {
       const { job_id } = await api.loadDemoPack();
       void trackJob(job_id);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao gerar demo', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao gerar músicas demo', 'err');
     }
   };
 
@@ -199,13 +252,13 @@ export default function App() {
       await api.deleteTrack(trackId);
       setTracks((prev) => prev.filter((t) => t.track_id !== trackId));
       if (selectedTrackId === trackId) setSelectedTrackId(null);
-      pushToast('Faixa removida da biblioteca');
+      pushToast('Música removida');
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao remover faixa', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao remover música', 'err');
     }
   };
 
-  // --- Playback Helpers ---
+  /* ---------------- Reprodução ---------------- */
 
   const playSource = (meta: AudioSourceMeta, startSec = 0) => {
     void audioEngine.loadAndPlay(meta, startSec);
@@ -221,9 +274,9 @@ export default function App() {
       {
         id: `track-${track.track_id}`,
         title: track.name,
-        subtitle: `${track.bpm.toFixed(1)} BPM · ${track.key} (${track.key_short}) · ${track.lufs.toFixed(1)} LUFS`,
+        subtitle: `${track.bpm.toFixed(1)} BPM · tom ${track.key}`,
         url,
-        badge: 'TRACK',
+        badge: 'Música',
         accent: 'cyan',
       },
       sec ?? 0
@@ -234,10 +287,10 @@ export default function App() {
     if (!lastRender) return;
     playSource({
       id: `master-${lastRender.audio_url}`,
-      title: 'AutoMix Set Masterizado',
-      subtitle: `${lastRender.lufs.toFixed(1)} LUFS · True Peak ${lastRender.true_peak_db.toFixed(1)} dBTP`,
+      title: 'Mix exportado',
+      subtitle: `${lastRender.lufs.toFixed(1)} LUFS · pico ${lastRender.true_peak_db.toFixed(1)} dBTP`,
       url: lastRender.audio_url,
-      badge: 'MASTER',
+      badge: 'Mix',
       accent: 'mint',
     });
   };
@@ -246,54 +299,61 @@ export default function App() {
     if (!lastRender?.preview_url) return;
     playSource({
       id: `preview-${lastRender.preview_url}`,
-      title: 'Prévia Rápida das Viradas',
-      subtitle: 'Recorte sequencial das transições masterizadas',
+      title: 'Só as transições',
+      subtitle: 'Trechos das transições do mix exportado',
       url: lastRender.preview_url,
-      badge: 'VIRADAS',
+      badge: 'Prévia',
       accent: 'violet',
     });
   };
 
-  // --- MixPlan, Transitions & Render Handlers ---
+  /* ---------------- Mix, transições e exportação ---------------- */
 
-  const handleCreateAutoPlan = async (opts: {
-    energy_arc: EnergyArc;
-    target_lufs: number;
-    transition_beats: number | null;
-    allow_pitch_shift: boolean;
-    use_stems: boolean;
-    add_track_fx: boolean;
-    ddsp_steps: number;
-    model_path: string | null;
-  }) => {
+  const handleCreateMix = async (opts: CreateMixOptions) => {
     try {
       const { job_id } = await api.createAutoPlan(opts);
       void trackJob(job_id, () => {
-        setSelectedTransitionIdx(0);
+        setMixSelection({ kind: 'transition', index: 0 });
+        setTab('mix');
       });
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao planejar AutoMix', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao criar o mix', 'err');
+    }
+  };
+
+  const handleReviewPlan = async (opts: {
+    model_id: string | null;
+    api_key: string | null;
+    max_turns: number;
+    ddsp_steps: number;
+    allow_reorder: boolean;
+    allow_audio_audit: boolean;
+    include_diagnostic_image: boolean;
+    user_instructions: string | null;
+  }) => {
+    try {
+      const { job_id } = await api.reviewPlan(opts);
+      void trackJob(job_id, () => {
+        setReviewOpen(true);
+      });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Erro ao iniciar a revisão com IA', 'err');
     }
   };
 
   const handleLoadYaml = async () => {
     const bridge = getNativeBridge();
-    let path: string | null = null;
-    if (bridge) {
-      path = await bridge.pick_mixplan();
-    } else {
-      path = window.prompt('Caminho do arquivo mix.yaml:');
-    }
+    const path = bridge ? await bridge.pick_mixplan() : window.prompt('Caminho do arquivo mix.yaml:');
     if (!path) return;
     try {
       const res = await api.loadPlan(path);
       setPlan(res.plan);
-      setSelectedTransitionIdx(0);
-      pushToast(`Roteiro carregado: ${path}`);
+      setMixSelection({ kind: 'transition', index: 0 });
+      pushToast(`Mix aberto: ${path}`);
       if (res.job_id) void trackJob(res.job_id);
       else await refreshState();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Falha ao carregar YAML', 'err');
+      pushToast(err instanceof Error ? err.message : 'Não foi possível abrir o mix.yaml', 'err');
     }
   };
 
@@ -306,10 +366,10 @@ export default function App() {
     }
     try {
       const res = await api.savePlan(dest);
-      pushToast(`Roteiro salvo em: ${res.saved_path}`);
+      pushToast(`mix.yaml salvo em ${res.saved_path}`);
       await refreshState();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao salvar YAML', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao salvar o mix.yaml', 'err');
     }
   };
 
@@ -317,9 +377,9 @@ export default function App() {
     try {
       const res = await api.updateYaml(yamlText);
       setPlan(res.plan);
-      pushToast('mix.yaml validado e aplicado ao estúdio!');
+      pushToast('Alterações do mix.yaml aplicadas');
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'YAML inválido', 'err');
+      pushToast(err instanceof Error ? err.message : 'mix.yaml inválido', 'err');
     }
   };
 
@@ -328,7 +388,7 @@ export default function App() {
       const res = await api.updatePlanTrack(trackIndex, patch);
       setPlan(res.plan);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao atualizar faixa', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao atualizar a música', 'err');
     }
   };
 
@@ -336,7 +396,6 @@ export default function App() {
     try {
       const res = await api.reorderPlanTracks(order);
       setPlan(res.plan);
-      pushToast('Ordem do setlist atualizada!');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Erro ao reordenar', 'err');
     }
@@ -347,7 +406,7 @@ export default function App() {
       const res = await api.updateTransition(idx, patch);
       setPlan(res.plan);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao atualizar transição', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao atualizar a transição', 'err');
     }
   };
 
@@ -356,9 +415,9 @@ export default function App() {
       const res = await api.optimizeTransition(idx, steps, style);
       setPlan(res.plan);
       const imp = res.ddsp_metrics.improvement_pct ?? 0;
-      pushToast(`DDSP otimizado! Ganho psicoacústico: ${imp >= 0 ? '+' : ''}${imp.toFixed(1)}%`);
+      pushToast(`Transição otimizada: ${imp >= 0 ? '+' : ''}${imp.toFixed(0)}% melhor que um crossfade simples`);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro na otimização DDSP', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao otimizar a transição', 'err');
     }
   };
 
@@ -369,33 +428,27 @@ export default function App() {
       await refreshState();
       playSource({
         id: `tr-${idx}-${aud.audio_url}`,
-        title: tr ? `${tr.from_name} → ${tr.to_name}` : `Transição #${idx + 1}`,
-        subtitle: tr
-          ? `${tr.style} · ${tr.beats}B · Kick sync ${aud.kick_shift_ms >= 0 ? '+' : ''}${aud.kick_shift_ms}ms`
-          : 'Prévia de transição',
+        title: tr ? `${tr.from_name} → ${tr.to_name}` : `Transição ${idx + 1}`,
+        subtitle: tr ? `${TRANSITION_STYLE_META[tr.style].title} · ${tr.beats} batidas` : 'Prévia da transição',
         url: aud.audio_url,
-        badge: 'VIRADA',
+        badge: 'Transição',
         accent: 'violet',
         highlightStart: aud.transition_start_sec,
         highlightEnd: aud.transition_end_sec,
       });
       return aud;
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao renderizar prévia da virada', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao preparar a prévia da transição', 'err');
       return null;
     }
   };
 
-  const handleRenderMix = async (opts: {
-    format: string;
-    output_path: string | null;
-    include_preview: boolean;
-  }) => {
+  const handleRenderMix = async (opts: { format: string; output_path: string | null; include_preview: boolean }) => {
     try {
       const { job_id } = await api.renderMix(opts);
       void trackJob(job_id);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao renderizar set', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao exportar o mix', 'err');
     }
   };
 
@@ -415,18 +468,33 @@ export default function App() {
         if (res?.checkpoint_path) setActiveModelPath(res.checkpoint_path);
       });
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao iniciar treino', 'err');
+      pushToast(err instanceof Error ? err.message : 'Erro ao iniciar o treino', 'err');
     }
+  };
+
+  const selectInMix = (sel: MixSelection) => {
+    setMixSelection(sel);
+    if (sel.kind === 'track') {
+      const tid = plan?.tracks[sel.index]?.track_id;
+      if (tid) setSelectedTrackId(tid);
+    }
+  };
+
+  const openFxForTrack = (trackId: string) => {
+    setSelectedTrackId(trackId);
+    setTab('fxlab');
   };
 
   const selectedTrack = tracks.find((t) => t.track_id === selectedTrackId) ?? tracks[0] ?? null;
   const selectedWaveform = selectedTrack ? waveformCache[selectedTrack.track_id] ?? null : null;
   const isBusy = activeJob !== null && (activeJob.status === 'queued' || activeJob.status === 'running');
   const isTraining = isBusy && activeJob?.kind === 'train';
+  const isRendering = isBusy && activeJob?.kind === 'render';
+  const playingUrl = player.meta?.url ?? null;
+  const currentTab: StudioTab = tab ?? 'library';
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#07090e] text-[#eef2ff] studio-ambient overflow-hidden">
-      {/* Hidden browser file input */}
+    <div className="h-screen w-screen flex flex-col bg-base text-fg overflow-hidden">
       <input
         ref={filePickerRef}
         type="file"
@@ -440,217 +508,207 @@ export default function App() {
         }}
       />
 
-      {/* Top Studio Bar */}
       <TopBar
-        activeTab={tab}
+        activeTab={currentTab}
         onSelectTab={setTab}
-        health={health}
         trackCount={tracks.length}
-        plan={plan}
-        isBusy={isBusy}
-        onOpenAutoMix={() => setAutoMixOpen(true)}
-        onOpenRender={() => setRenderOpen(true)}
+        transitionCount={plan?.transitions.length ?? 0}
+        hasPlan={plan !== null}
+        hasRender={lastRender !== null}
         onLoadYaml={() => void handleLoadYaml()}
+        onSaveYaml={() => void handleSaveYaml()}
       />
 
-      {/* Main Middle Area: Library Sidebar + Active Workbench */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        <LibrarySidebar
-          tracks={tracks}
-          plan={plan}
-          selectedTrackId={selectedTrack?.track_id ?? null}
-          playingUrl={player.meta?.url ?? null}
-          isPlaying={player.playing}
-          isBusy={isBusy}
-          onSelectTrack={(tid) => setSelectedTrackId(tid)}
-          onPlayTrack={(t) => handlePlayTrack(t)}
-          onDeleteTrack={(tid) => void handleDeleteTrack(tid)}
-          onPickFiles={() => void handlePickFiles()}
-          onPickFolder={() => void handlePickFolder()}
-          onUploadFiles={(files) => void handleUploadFiles(files)}
-          onLoadDemo={() => void handleLoadDemo()}
-        />
+      <main className="flex-1 min-h-0 relative overflow-hidden">
+        {tab === null ? null : (
+          <>
+            {tab === 'library' && (
+              <LibraryView
+                tracks={tracks}
+                plan={plan}
+                playingUrl={playingUrl}
+                isPlaying={player.playing}
+                isBusy={isBusy}
+                models={models}
+                activeModelPath={activeModelPath}
+                llmHealth={health?.llm_review}
+                onPlayTrack={(t) => handlePlayTrack(t)}
+                onDeleteTrack={(tid) => void handleDeleteTrack(tid)}
+                onPickFiles={() => void handlePickFiles()}
+                onPickFolder={() => void handlePickFolder()}
+                onUploadFiles={(files) => void handleUploadFiles(files)}
+                onLoadDemo={() => void handleLoadDemo()}
+                onCreateMix={(opts) => void handleCreateMix(opts)}
+                onGoToMix={() => setTab('mix')}
+              />
+            )}
 
-        <main className="flex-1 min-w-0 h-full overflow-hidden relative">
-          {tab === 'studio' && (
-            <StudioWorkspace
-              tracks={tracks}
-              selectedTrack={selectedTrack}
-              waveform={selectedWaveform}
-              plan={plan}
-              lastRender={lastRender}
-              playingUrl={player.meta?.url ?? null}
-              isPlaying={player.playing}
-              playheadSec={player.currentTime}
-              isBusy={isBusy}
-              onSelectTrack={(tid) => setSelectedTrackId(tid)}
-              onPlayTrackAt={(t, sec) => handlePlayTrack(t, sec)}
-              onUpdatePlanTrack={handleUpdatePlanTrack}
-              onEditTransition={(idx) => {
-                setSelectedTransitionIdx(idx);
-                setTab('transitions');
-              }}
-              onReorderPlan={(order) => void handleReorderPlan(order)}
-              onOpenFxForTrack={(tid) => {
-                setSelectedTrackId(tid);
-                setTab('fxlab');
-              }}
-              onPickFiles={() => void handlePickFiles()}
-              onPickFolder={() => void handlePickFolder()}
-              onLoadDemo={() => void handleLoadDemo()}
-              onOpenAutoMix={() => setAutoMixOpen(true)}
-              onPlayFullMix={handlePlayFullMix}
-              onPlayTransitionsPreview={handlePlayTransitionsPreview}
-              onOpenDiagnostic={() => setDiagnosticUrl(lastRender?.diagnostic_url ?? null)}
-            />
-          )}
+            {tab === 'mix' && (
+              <MixView
+                plan={plan}
+                tracks={tracks}
+                audit={audit}
+                lastReview={lastReview}
+                llmHealth={health?.llm_review}
+                selection={mixSelection}
+                onSelect={selectInMix}
+                waveform={selectedWaveform}
+                playingUrl={playingUrl}
+                isPlaying={player.playing}
+                playheadSec={player.currentTime}
+                isBusy={isBusy}
+                onPlayTrackAt={(t, sec) => handlePlayTrack(t, sec)}
+                onPause={() => audioEngine.pause()}
+                onUpdatePlanTrack={handleUpdatePlanTrack}
+                onReorder={(order) => void handleReorderPlan(order)}
+                onUpdateTransition={handleUpdateTransition}
+                onOptimize={handleOptimizeTransition}
+                onAudition={handleAuditionTransition}
+                onOpenFxForTrack={openFxForTrack}
+                onOpenReview={() => setReviewOpen(true)}
+                onGoToExport={() => setTab('export')}
+                onGoToLibrary={() => setTab('library')}
+              />
+            )}
 
-          {tab === 'transitions' && (
-            <TransitionEditor
-              plan={plan}
-              selectedIndex={selectedTransitionIdx}
-              onSelectIndex={setSelectedTransitionIdx}
-              onUpdateTransition={handleUpdateTransition}
-              onOptimize={handleOptimizeTransition}
-              onAudition={handleAuditionTransition}
-              playingUrl={player.meta?.url ?? null}
-              playheadSec={player.currentTime}
-            />
-          )}
+            {tab === 'export' && (
+              <ExportView
+                plan={plan}
+                lastRender={lastRender}
+                hasFfmpeg={health?.has_ffmpeg ?? false}
+                isBusy={isBusy}
+                isRendering={isRendering}
+                onRender={(opts) => void handleRenderMix(opts)}
+                onPlayMaster={handlePlayFullMix}
+                onPlayTransitionsPreview={handlePlayTransitionsPreview}
+                onOpenDiagnostic={() => setDiagnosticUrl(lastRender?.diagnostic_url ?? null)}
+                onGoToMix={() => setTab(plan ? 'mix' : 'library')}
+              />
+            )}
 
-          {tab === 'camelot' && (
-            <CamelotWheel
-              tracks={tracks}
-              plan={plan}
-              onSelectTrack={(tid) => {
-                setSelectedTrackId(tid);
-                setTab('studio');
-              }}
-              onPlayTrack={(t) => handlePlayTrack(t)}
-            />
-          )}
+            {tab === 'camelot' && (
+              <CamelotWheel
+                tracks={tracks}
+                plan={plan}
+                onSelectTrack={(tid) => {
+                  setSelectedTrackId(tid);
+                  const idx = plan?.tracks.findIndex((t) => t.track_id === tid) ?? -1;
+                  if (idx >= 0) {
+                    setMixSelection({ kind: 'track', index: idx });
+                    setTab('mix');
+                  } else {
+                    setTab('library');
+                  }
+                }}
+                onPlayTrack={(t) => handlePlayTrack(t)}
+              />
+            )}
 
-          {tab === 'fxlab' && (
-            <FxLabView
-              tracks={tracks}
-              selectedTrackId={selectedTrack?.track_id ?? null}
-              waveform={selectedWaveform}
-              plan={plan}
-              onSelectTrack={(tid) => setSelectedTrackId(tid)}
-              onPlayUrl={(meta) => playSource(meta, 0)}
-              onPlanUpdated={setPlan}
-              onToast={pushToast}
-            />
-          )}
+            {tab === 'fxlab' && (
+              <FxLabView
+                tracks={tracks}
+                selectedTrackId={selectedTrack?.track_id ?? null}
+                waveform={selectedWaveform}
+                plan={plan}
+                onSelectTrack={(tid) => setSelectedTrackId(tid)}
+                onPlayUrl={(meta) => playSource(meta, 0)}
+                onPlanUpdated={setPlan}
+                onToast={pushToast}
+              />
+            )}
 
-          {tab === 'trainer' && (
-            <TrainerView
-              tracks={tracks}
-              models={models}
-              activeModelPath={activeModelPath}
-              history={trainHistory}
-              isTraining={isTraining}
-              trainProgress={activeJob?.progress ?? 0}
-              trainMessage={activeJob?.message ?? ''}
-              deviceDefault={health?.device ?? 'cpu'}
-              onStartTrain={handleStartTrain}
-              onSelectActiveModel={(p) => {
-                setActiveModelPath(p);
-                pushToast(p ? `Modelo neural ativado para AutoMix AI` : 'Modo Zero-Shot DDSP restaurado');
-              }}
-            />
-          )}
+            {tab === 'trainer' && (
+              <TrainerView
+                tracks={tracks}
+                models={models}
+                activeModelPath={activeModelPath}
+                history={trainHistory}
+                isTraining={isTraining}
+                trainProgress={activeJob?.progress ?? 0}
+                trainMessage={activeJob?.message ?? ''}
+                deviceDefault={health?.device ?? 'cpu'}
+                onStartTrain={handleStartTrain}
+                onSelectActiveModel={(p) => {
+                  setActiveModelPath(p);
+                  pushToast(p ? 'Modelo treinado ativado para os próximos mixes' : 'Voltando ao modelo padrão');
+                }}
+              />
+            )}
 
-          {tab === 'yaml' && (
-            <YamlEditorView
-              plan={plan}
-              onApplyYaml={handleApplyYaml}
-              onSaveYaml={handleSaveYaml}
-              onLoadYaml={() => void handleLoadYaml()}
-            />
-          )}
+            {tab === 'yaml' && (
+              <YamlEditorView
+                plan={plan}
+                onApplyYaml={handleApplyYaml}
+                onSaveYaml={handleSaveYaml}
+                onLoadYaml={() => void handleLoadYaml()}
+              />
+            )}
+          </>
+        )}
 
-          {/* Floating Active Job Progress HUD */}
-          {activeJob && (
-            <div className="absolute bottom-4 right-4 w-[360px] studio-panel rounded-2xl p-3.5 border border-cyan-400/35 shadow-[0_14px_40px_rgba(0,0,0,0.75)] z-30">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Loader2 className="w-4 h-4 text-cyan-300 animate-spin shrink-0" />
-                  <span className="text-xs font-semibold text-white truncate">{activeJob.message}</span>
-                </div>
-                <span className="text-[11px] font-mono-studio text-cyan-300 shrink-0">
-                  {Math.round(activeJob.progress * 100)}%
-                </span>
+        {/* Tarefa em andamento. O log técnico da última etapa fica só na dica (title). */}
+        {activeJob && (
+          <div
+            role="status"
+            aria-live="polite"
+            title={activeJob.logs.length > 0 ? activeJob.logs[activeJob.logs.length - 1] : undefined}
+            className="animate-fade-in absolute bottom-4 right-4 w-[340px] rounded-xl bg-raised border border-line-strong p-3.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.7)] z-30"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                {activeJob.status === 'error' ? (
+                  <AlertCircle className="w-4 h-4 text-bad shrink-0" aria-hidden />
+                ) : activeJob.status === 'done' ? (
+                  <CheckCircle2 className="w-4 h-4 text-ok shrink-0" aria-hidden />
+                ) : (
+                  <Loader2 className="w-4 h-4 text-accent animate-spin shrink-0" aria-hidden />
+                )}
+                <span className="text-[13px] font-medium text-fg truncate">{activeJob.message}</span>
               </div>
-              <div className="mt-2 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-cyan-400 via-violet-400 to-rose-400 transition-all duration-300"
-                  style={{ width: `${Math.max(4, Math.round(activeJob.progress * 100))}%` }}
-                />
+              <span className="text-xs text-muted tabular-nums shrink-0">{Math.round(activeJob.progress * 100)}%</span>
+            </div>
+            <div className="mt-2.5 h-1 rounded-full bg-hover overflow-hidden">
+              <div
+                className="h-full rounded-full bg-accent transition-[width] duration-300"
+                style={{ width: `${Math.max(3, Math.round(activeJob.progress * 100))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Avisos */}
+        {toasts.length > 0 && (
+          <div className="absolute top-4 right-4 z-40 space-y-2 w-[360px]" aria-live="polite">
+            {toasts.map((t) => (
+              <div
+                key={t.id}
+                role={t.kind === 'err' ? 'alert' : 'status'}
+                className="animate-fade-in flex items-start gap-2.5 pl-3.5 pr-1.5 py-2 rounded-xl bg-raised border border-line-strong shadow-[0_12px_32px_-8px_rgba(0,0,0,0.7)]"
+              >
+                {t.kind === 'err' ? (
+                  <AlertCircle className="w-4 h-4 mt-1.5 text-bad shrink-0" aria-hidden />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 mt-1.5 text-ok shrink-0" aria-hidden />
+                )}
+                <span className="flex-1 py-1 text-[13px] text-fg leading-snug break-words">{t.message}</span>
+                <IconButton label="Fechar aviso" onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))} className="w-7 h-7">
+                  <X className="w-3.5 h-3.5" />
+                </IconButton>
               </div>
-              {activeJob.logs.length > 0 && (
-                <p className="mt-1.5 text-[10px] font-mono-studio text-slate-400 truncate">
-                  {activeJob.logs[activeJob.logs.length - 1]}
-                </p>
-              )}
-            </div>
-          )}
+            ))}
+          </div>
+        )}
+      </main>
 
-          {/* Toast Stack */}
-          {toasts.length > 0 && (
-            <div className="absolute top-4 right-4 z-40 space-y-2 max-w-[380px]">
-              {toasts.map((t) => (
-                <div
-                  key={t.id}
-                  className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border text-xs shadow-xl backdrop-blur-xl ${
-                    t.kind === 'err'
-                      ? 'bg-rose-950/90 border-rose-400/40 text-rose-100'
-                      : 'bg-[#0e1526]/95 border-emerald-400/35 text-slate-100'
-                  }`}
-                >
-                  {t.kind === 'err' ? (
-                    <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
-                  ) : (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                  )}
-                  <span className="flex-1 leading-snug">{t.message}</span>
-                  <button
-                    onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-                    className="text-slate-400 hover:text-white cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-        </main>
-      </div>
+      <TransportDock player={player} />
 
-      {/* Bottom Persistent Transport & Real-Time FFT Dock */}
-      <TransportDock
-        player={player}
-        masterLufs={lastRender?.lufs ?? plan?.master.target_lufs ?? null}
-        masterPeak={lastRender?.true_peak_db ?? null}
-      />
-
-      {/* Modals */}
-      <AutoMixModal
-        open={autoMixOpen}
-        trackCount={tracks.length}
-        models={models}
-        activeModelPath={activeModelPath}
-        onClose={() => setAutoMixOpen(false)}
-        onSubmit={(opts) => void handleCreateAutoPlan(opts)}
-      />
-
-      <RenderModal
-        open={renderOpen}
-        hasFfmpeg={health?.has_ffmpeg ?? false}
-        lastRender={lastRender}
-        onClose={() => setRenderOpen(false)}
-        onRender={(opts) => void handleRenderMix(opts)}
-        onPlayMaster={handlePlayFullMix}
+      <ReviewModal
+        open={reviewOpen}
+        isBusy={isBusy}
+        llmHealth={health?.llm_review}
+        lastReview={lastReview}
+        onClose={() => setReviewOpen(false)}
+        onRunReview={(opts) => void handleReviewPlan(opts)}
       />
 
       <DiagnosticLightbox url={diagnosticUrl} onClose={() => setDiagnosticUrl(null)} />

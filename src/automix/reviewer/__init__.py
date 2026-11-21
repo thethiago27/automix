@@ -1,0 +1,47 @@
+"""Revisor e corretor automático de sets DJ com LLM via Vercel AI Gateway (`ai-sdk-python`)."""
+
+from .agent import (
+    get_gateway_status,
+    resolve_gateway_model,
+    resolve_model_id,
+    review_mix_plan,
+    review_mix_plan_async,
+)
+from .audit import audit_mix_plan, audit_rendered_transition, load_plan_analyses
+from .models import (
+    DEFAULT_REVIEW_MODEL,
+    SUGGESTED_GATEWAY_MODELS,
+    AudioTransitionAudit,
+    AuditIssue,
+    LLMReviewVerdict,
+    MixAudit,
+    ReviewChange,
+    ReviewOptions,
+    ReviewResult,
+    TrackAudit,
+    TransitionAudit,
+)
+from .session import ReviewSession
+
+__all__ = [
+    "AudioTransitionAudit",
+    "AuditIssue",
+    "DEFAULT_REVIEW_MODEL",
+    "LLMReviewVerdict",
+    "MixAudit",
+    "ReviewChange",
+    "ReviewOptions",
+    "ReviewResult",
+    "ReviewSession",
+    "SUGGESTED_GATEWAY_MODELS",
+    "TrackAudit",
+    "TransitionAudit",
+    "audit_mix_plan",
+    "audit_rendered_transition",
+    "get_gateway_status",
+    "load_plan_analyses",
+    "resolve_gateway_model",
+    "resolve_model_id",
+    "review_mix_plan",
+    "review_mix_plan_async",
+]

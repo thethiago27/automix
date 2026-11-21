@@ -19,6 +19,7 @@ from ..domain import MixPlan, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
 from ..render import save_audio
+from .messages import job_failure
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aiff", ".aif"}
 
@@ -78,10 +79,10 @@ class JobManager:
                     job.finished_at = time.time()
             except Exception as exc:
                 with self._lock:
-                    job.error = str(exc)
+                    job.error = job_failure(kind, exc)
                     job.status = "error"
-                    job.message = f"Erro: {exc}"
-                    job.logs.append(f"ERRO: {exc}")
+                    job.message = job.error
+                    job.logs.append(f"ERRO: {type(exc).__name__}: {exc}")
                     job.finished_at = time.time()
 
         t = threading.Thread(target=_runner, name=f"automix-job-{kind}-{job.id}", daemon=True)
@@ -464,6 +465,7 @@ class StudioState:
         self.plan_base_dir: Path = self.workspace_dir
 
         self.last_render: dict[str, Any] | None = None
+        self.last_review: dict[str, Any] | None = None
         self.transition_auditions: dict[int, dict[str, Any]] = {}
         self.fx_preview: dict[str, Any] | None = None
         self.train_history: list[dict[str, Any]] = []

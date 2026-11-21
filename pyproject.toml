@@ -7,9 +7,9 @@ name = "automix"
 version = "0.1.0"
 description = "AutoMix DJ automático em Python com DSP de estúdio, matemática musical e Machine Learning (DDSP)."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "MIT" }
-keywords = ["dj", "automix", "audio", "dsp", "machine-learning", "ddsp", "music", "beatmatching"]
+keywords = ["dj", "automix", "audio", "dsp", "machine-learning", "ddsp", "music", "beatmatching", "llm"]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
@@ -21,6 +21,8 @@ dependencies = [
     "torch>=2.2",
     "pyyaml>=6.0",
     "matplotlib>=3.8",
+    "pydantic>=2.0",
+    "ai>=0.10.0",
 ]
 
 [project.optional-dependencies]
@@ -49,7 +51,7 @@ packages = ["src/automix"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

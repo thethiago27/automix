@@ -1,0 +1,798 @@
+"""Sessão de edição segura do MixPlan controlada pelas ferramentas do agente revisor LLM.
+
+Garante:
+- Toda edição passa por `MixPlan.validate()` antes de ser confirmada;
+- Toda alteração de transição/cue/ordem re-otimiza as curvas DDSP sobre os espectros reais;
+- Histórico completo de snapshots (`revert_last_change`) e trilha auditável de métricas antes/depois.
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..domain import (
+    EFFECT_KINDS,
+    TRANSITION_STYLES,
+    AutomationCurves,
+    EffectSpec,
+    MixPlan,
+    MusicalKey,
+    RampCurve,
+    TrackAnalysis,
+    TrackEntry,
+    TransitionSpec,
+    TransitionStyle,
+    harmonic_compatibility,
+    tonnetz_distance,
+)
+from ..ml import infer_acoustic_style_target, optimize_transition_ddsp
+from ..planner.cue_selector import select_cue_pair
+from ..planner.sequencer import effective_bpm_ratio
+from .audit import _lookup_analysis, audit_mix_plan, audit_rendered_transition
+from .models import MixAudit, ReviewChange
+
+VALID_RAMPS: tuple[str, ...] = ("constant", "linear", "s_curve")
+VALID_STEM_MODES: tuple[str, ...] = ("none", "vocal_duck_a", "vocal_bridge_a", "drum_swap")
+
+
+def _clone_plan(plan: MixPlan) -> MixPlan:
+    return copy.deepcopy(plan)
+
+
+def _default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: float) -> EffectSpec | None:
+    if style == "echo_out":
+        dur = float(min(8, max(2, beats // 2)))
+        return EffectSpec(
+            kind="echo_out",
+            at_beat=float(max(0.0, beats - dur)),
+            duration_beats=dur,
+            params={"subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75, "dry_fade_start": 0.25},
+        )
+    if style == "vinyl_brake_cut":
+        brake_len = float(min(2.0, max(1.0, beats * 0.25)))
+        return EffectSpec(
+            kind="vinyl_brake",
+            at_beat=float(max(0.0, beats * 0.5 - brake_len)),
+            duration_beats=brake_len,
+            params={"curve_power": 2.2},
+        )
+    if style == "filter_sweep" and camelot_score < 0.75:
+        dur = float(min(8, max(2, beats // 2)))
+        return EffectSpec(
+            kind="reverb_wash",
+            at_beat=float(max(0.0, beats - dur)),
+            duration_beats=dur,
+            params={"room_size": 0.82, "wet_start": 0.05, "wet_end": 0.60, "dry_end": 0.25},
+        )
+    return None
+
+
+def _parse_effect(raw: dict[str, Any], *, max_end: float | None = None, min_start: float = 0.0) -> EffectSpec:
+    kind = str(raw.get("kind", ""))
+    if kind not in EFFECT_KINDS:
+        raise ValueError(f"efeito inválido: {kind!r} (opções: {', '.join(EFFECT_KINDS)})")
+    at_beat = float(raw["at_beat"])
+    dur = float(raw["duration_beats"])
+    if dur <= 0:
+        raise ValueError("duration_beats precisa ser > 0")
+    if at_beat < min_start - 0.01:
+        raise ValueError(f"at_beat ({at_beat}) menor que o mínimo permitido ({min_start})")
+    if max_end is not None and at_beat + dur > max_end + 0.01:
+        raise ValueError(f"efeito [{at_beat}..{at_beat + dur}] ultrapassa o limite ({max_end})")
+    params = dict(raw.get("params") or {})
+    return EffectSpec(kind=kind, at_beat=at_beat, duration_beats=dur, params=params)  # type: ignore[arg-type]
+
+
+class ReviewSession:
+    """Mantém o estado mutável do MixPlan durante a revisão agêntica e executa operações seguras."""
+
+    def __init__(
+        self,
+        plan: MixPlan,
+        analyses: dict[str, TrackAnalysis],
+        *,
+        base_dir: Path | None = None,
+        ddsp_steps: int = 120,
+        allow_reorder: bool = True,
+        allow_audio_audit: bool = True,
+        stem_cache_dir: Path | None = None,
+    ) -> None:
+        self.initial_plan = _clone_plan(plan)
+        self.plan = _clone_plan(plan)
+        self.analyses = dict(analyses)
+        self.base_dir = base_dir
+        self.ddsp_steps = max(30, int(ddsp_steps))
+        self.allow_reorder = allow_reorder
+        self.allow_audio_audit = allow_audio_audit
+        self.stem_cache_dir = stem_cache_dir
+
+        self.initial_audit: MixAudit = audit_mix_plan(self.plan, self.analyses, base_dir=self.base_dir)
+        self.current_audit: MixAudit = self.initial_audit
+        self._history: list[tuple[MixPlan, MixAudit]] = []
+        self.changes: list[ReviewChange] = []
+
+    def _analysis_for(self, entry: TrackEntry) -> TrackAnalysis | None:
+        return _lookup_analysis(entry, self.analyses, base_dir=self.base_dir)
+
+    def _find_track_index(self, track_id: str) -> int:
+        for i, t in enumerate(self.plan.tracks):
+            if t.id == track_id:
+                return i
+        valid_ids = [t.id for t in self.plan.tracks]
+        raise ValueError(f"faixa '{track_id}' não encontrada no roteiro (IDs válidos: {valid_ids})")
+
+    def _reoptimize_transition_in_plan(
+        self,
+        plan: MixPlan,
+        idx: int,
+        *,
+        steps: int | None = None,
+    ) -> None:
+        tr = plan.transitions[idx]
+        ea = plan.tracks[idx]
+        eb = plan.tracks[idx + 1]
+        ana_a = self._analysis_for(ea)
+        ana_b = self._analysis_for(eb)
+
+        ka = MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones)
+        kb = MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones)
+        hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
+
+        if ana_a is not None and ana_b is not None:
+            curves, ddsp_m = optimize_transition_ddsp(
+                ana_a.profile,
+                ana_b.profile,
+                cue_out_a=ea.cue_out,
+                cue_in_b=eb.cue_in,
+                n_beats=tr.beats,
+                style=tr.style,
+                bpm_a=ea.bpm,
+                bpm_b=eb.bpm,
+                camelot_score=hm.score,
+                steps=steps or self.ddsp_steps,
+            )
+            pa = ana_a.profile.slice_beats(ea.cue_out - tr.beats, ea.cue_out)
+            pb = ana_b.profile.slice_beats(eb.cue_in, eb.cue_in + tr.beats)
+            voc_ov = float(np.mean(pa.vocal_activity * pb.vocal_activity))
+            harm_clash = float(np.mean(tonnetz_distance(pa.chroma, pb.chroma)))
+            metrics = {
+                "camelot_compat": round(hm.score, 4),
+                "vocal_overlap": round(voc_ov, 4),
+                "harmonic_clash": round(harm_clash, 4),
+                "ddsp_loss": round(float(ddsp_m["total"]), 4),
+                "ddsp_bass_clash": round(float(ddsp_m["bass_clash"]), 4),
+                "ddsp_loudness": round(float(ddsp_m.get("loudness", 0.0)), 4),
+                "ddsp_vocal_clash": round(float(ddsp_m.get("vocal_clash", 0.0)), 4),
+                "ddsp_improvement_pct": round(float(ddsp_m["improvement_pct"]), 2),
+            }
+        else:
+            curves = (
+                AutomationCurves.bass_swap_template(33)
+                if tr.style == "bass_swap"
+                else (tr.curves or AutomationCurves.equal_power(33))
+            )
+            metrics = dict(tr.metrics)
+            metrics["camelot_compat"] = round(hm.score, 4)
+
+        plan.transitions[idx] = TransitionSpec(
+            from_id=tr.from_id,
+            to_id=tr.to_id,
+            style=tr.style,
+            beats=tr.beats,
+            tempo_ramp=tr.tempo_ramp,
+            use_stems=tr.use_stems,
+            stem_mode=tr.stem_mode,
+            fx_out=tr.fx_out,
+            fx_in=tr.fx_in,
+            curves=curves,
+            metrics=metrics,
+        )
+
+    def _commit(
+        self,
+        candidate: MixPlan,
+        *,
+        tool: str,
+        target: str,
+        summary: str,
+        reason: str,
+        metrics_before: dict[str, Any],
+        metrics_after: dict[str, Any],
+    ) -> dict[str, Any]:
+        candidate.validate()
+        new_audit = audit_mix_plan(candidate, self.analyses, base_dir=self.base_dir)
+        prev_score = self.current_audit.overall_score
+        self._history.append((self.plan, self.current_audit))
+        self.plan = candidate
+        self.current_audit = new_audit
+
+        change = ReviewChange(
+            step=len(self.changes) + 1,
+            tool=tool,
+            target=target,
+            summary=summary,
+            reason=reason,
+            score_before=prev_score,
+            score_after=new_audit.overall_score,
+            metrics_before=metrics_before,
+            metrics_after=metrics_after,
+        )
+        self.changes.append(change)
+        return {
+            "ok": True,
+            "summary": summary,
+            "overall_score_before": prev_score,
+            "overall_score_after": new_audit.overall_score,
+            "score_delta": round(new_audit.overall_score - prev_score, 2),
+            "remaining_critical": new_audit.critical_count,
+            "remaining_warnings": new_audit.warning_count,
+            "metrics_before": metrics_before,
+            "metrics_after": metrics_after,
+        }
+
+    # --- Operações de Leitura / Inspeção ---
+
+    def get_mix_audit(self) -> dict[str, Any]:
+        return self.current_audit.model_dump()
+
+    def inspect_track_structure(self, track_id: str) -> dict[str, Any]:
+        idx = self._find_track_index(track_id)
+        ta = self.current_audit.tracks[idx]
+        entry = self.plan.tracks[idx]
+        ana = self._analysis_for(entry)
+        result = ta.model_dump()
+        if ana is not None:
+            result["hits"] = list(ana.hits[:24])
+            result["phrase_boundaries_8bar"] = list(ana.grid.phrase_boundaries(8))
+            result["key_name"] = ana.key.name
+            result["key_confidence"] = round(float(ana.key_confidence), 3)
+        return result
+
+    def inspect_transition_window(
+        self,
+        transition_index: int,
+        *,
+        cue_out_a: int | None = None,
+        cue_in_b: int | None = None,
+        beats: int | None = None,
+    ) -> dict[str, Any]:
+        if not (0 <= transition_index < len(self.plan.transitions)):
+            return {"ok": False, "error": f"índice de transição inválido: {transition_index}"}
+
+        tr = self.plan.transitions[transition_index]
+        ea = self.plan.tracks[transition_index]
+        eb = self.plan.tracks[transition_index + 1]
+        ana_a = self._analysis_for(ea)
+        ana_b = self._analysis_for(eb)
+
+        c_out = int(cue_out_a) if cue_out_a is not None else ea.cue_out
+        c_in = int(cue_in_b) if cue_in_b is not None else eb.cue_in
+        n_beats = int(beats) if beats is not None else tr.beats
+
+        if ana_a is None or ana_b is None:
+            return {
+                "ok": True,
+                "transition": self.current_audit.transitions[transition_index].model_dump(),
+                "note": "Análise espectral detalhada indisponível para uma das faixas.",
+            }
+
+        if c_out - n_beats < 0 or c_out > len(ana_a.profile):
+            return {
+                "ok": False,
+                "error": f"cue_out_a={c_out} com beats={n_beats} fora dos limites de {ea.id} (0..{len(ana_a.profile)})",
+            }
+        if c_in < 0 or c_in + n_beats > len(ana_b.profile):
+            return {
+                "ok": False,
+                "error": f"cue_in_b={c_in} com beats={n_beats} fora dos limites de {eb.id} (0..{len(ana_b.profile)})",
+            }
+
+        pa = ana_a.profile.slice_beats(c_out - n_beats, c_out)
+        pb = ana_b.profile.slice_beats(c_in, c_in + n_beats)
+        td = tonnetz_distance(pa.chroma, pb.chroma)
+        voc_ov = pa.vocal_activity * pb.vocal_activity
+
+        # Agrupa por compassos de 4 batidas para leitura clara pelo LLM
+        bpb = max(1, ana_a.grid.beats_per_bar)
+        bars: list[dict[str, Any]] = []
+        for start in range(0, n_beats, bpb):
+            end = min(n_beats, start + bpb)
+            bars.append({
+                "bar": start // bpb + 1,
+                "beats": f"{start}-{end}",
+                "low_a_db": round(float(np.mean(pa.low_db[start:end])), 1),
+                "low_b_db": round(float(np.mean(pb.low_db[start:end])), 1),
+                "vocal_a": round(float(np.mean(pa.vocal_activity[start:end])), 2),
+                "vocal_b": round(float(np.mean(pb.vocal_activity[start:end])), 2),
+                "vocal_overlap": round(float(np.mean(voc_ov[start:end])), 2),
+                "tonnetz_clash": round(float(np.mean(td[start:end])), 2),
+                "perc_a": round(float(np.mean(pa.percussive_ratio[start:end])), 2),
+                "perc_b": round(float(np.mean(pb.percussive_ratio[start:end])), 2),
+            })
+
+        return {
+            "ok": True,
+            "transition_index": transition_index,
+            "from_id": ea.id,
+            "to_id": eb.id,
+            "window": {"cue_out_a": c_out, "cue_in_b": c_in, "beats": n_beats},
+            "summary": {
+                "mean_vocal_a": round(float(np.mean(pa.vocal_activity)), 3),
+                "mean_vocal_b": round(float(np.mean(pb.vocal_activity)), 3),
+                "mean_vocal_overlap": round(float(np.mean(voc_ov)), 3),
+                "mean_tonnetz_clash": round(float(np.mean(td)), 3),
+                "cue_out_a_candidates": list(ana_a.cue_out_candidates[:6]),
+                "cue_in_b_candidates": list(ana_b.cue_in_candidates[:6]),
+            },
+            "bars": bars,
+            "current_audit": self.current_audit.transitions[transition_index].model_dump(),
+        }
+
+    # --- Operações de Correção / Mutação ---
+
+    def update_transition(
+        self,
+        transition_index: int,
+        *,
+        reason: str,
+        style: str | None = None,
+        beats: int | None = None,
+        tempo_ramp: str | None = None,
+        use_stems: bool | None = None,
+        stem_mode: str | None = None,
+        fx_out: dict[str, Any] | None = None,
+        fx_in: dict[str, Any] | None = None,
+        clear_fx_out: bool = False,
+        clear_fx_in: bool = False,
+        reoptimize_ddsp: bool = True,
+        ddsp_steps: int | None = None,
+    ) -> dict[str, Any]:
+        if not (0 <= transition_index < len(self.plan.transitions)):
+            return {"ok": False, "error": f"índice de transição inválido: {transition_index}"}
+
+        old_audit = self.current_audit.transitions[transition_index]
+        candidate = _clone_plan(self.plan)
+        old = candidate.transitions[transition_index]
+        ea = candidate.tracks[transition_index]
+        eb = candidate.tracks[transition_index + 1]
+
+        new_style: TransitionStyle = old.style
+        if style is not None:
+            if style not in TRANSITION_STYLES:
+                return {"ok": False, "error": f"estilo inválido: {style!r} (opções: {', '.join(TRANSITION_STYLES)})"}
+            new_style = style  # type: ignore[assignment]
+
+        new_beats = old.beats
+        if beats is not None:
+            max_b = min(ea.cue_out - ea.cue_in, eb.cue_out - eb.cue_in)
+            if beats < 2 or beats > max_b:
+                return {
+                    "ok": False,
+                    "error": f"beats={beats} fora do intervalo válido [2, {max_b}] para ({ea.id}->{eb.id}).",
+                }
+            new_beats = int(beats)
+
+        new_ramp: RampCurve = old.tempo_ramp
+        if tempo_ramp is not None:
+            if tempo_ramp not in VALID_RAMPS:
+                return {"ok": False, "error": f"tempo_ramp inválido: {tempo_ramp!r} (opções: {', '.join(VALID_RAMPS)})"}
+            new_ramp = tempo_ramp  # type: ignore[assignment]
+
+        new_use_stems = old.use_stems if use_stems is None else bool(use_stems)
+        new_stem_mode = old.stem_mode
+        if stem_mode is not None:
+            if stem_mode not in VALID_STEM_MODES:
+                opts_str = ", ".join(VALID_STEM_MODES)
+                return {"ok": False, "error": f"stem_mode inválido: {stem_mode!r} (opções: {opts_str})"}
+            new_stem_mode = stem_mode  # type: ignore[assignment]
+            if new_stem_mode != "none" and use_stems is None:
+                new_use_stems = True
+        if not new_use_stems:
+            new_stem_mode = "none"
+
+        # Auto-coerência quando muda para stem_vocal_bridge sem explicitar stem_mode
+        if new_style == "stem_vocal_bridge" and not new_use_stems and use_stems is None:
+            new_use_stems = True
+            new_stem_mode = "vocal_bridge_a" if old_audit.vocal_b_mean < 0.20 else "vocal_duck_a"
+
+        # Gestão de fx_out / fx_in com auto-coerência quando o estilo muda
+        new_fx_out = old.fx_out
+        if clear_fx_out:
+            new_fx_out = None
+        elif fx_out is not None:
+            try:
+                new_fx_out = _parse_effect(fx_out, max_end=float(new_beats), min_start=0.0)
+            except (ValueError, KeyError) as exc:
+                return {"ok": False, "error": f"fx_out inválido: {exc}"}
+        elif style is not None and style != old.style:
+            if new_style in ("echo_out", "vinyl_brake_cut", "filter_sweep"):
+                new_fx_out = _default_fx_for_style(new_style, new_beats, old_audit.camelot_score)
+            elif new_style in ("bass_swap", "eq_blend", "drop_swap", "stem_vocal_bridge"):
+                if new_fx_out is not None and new_fx_out.kind in ("vinyl_brake", "echo_out", "reverb_wash"):
+                    new_fx_out = None
+        elif new_fx_out is not None and new_fx_out.at_beat + new_fx_out.duration_beats > new_beats:
+            # Reajusta fx_out existente para caber no novo tamanho de batidas
+            dur = min(new_fx_out.duration_beats, float(max(2, new_beats // 2)))
+            at_b = max(0.0, float(new_beats) - dur)
+            new_fx_out = EffectSpec(
+                kind=new_fx_out.kind, at_beat=at_b, duration_beats=dur, params=dict(new_fx_out.params),
+            )
+
+        new_fx_in = old.fx_in
+        if clear_fx_in:
+            new_fx_in = None
+        elif fx_in is not None:
+            try:
+                new_fx_in = _parse_effect(fx_in, max_end=float(new_beats), min_start=0.0)
+            except (ValueError, KeyError) as exc:
+                return {"ok": False, "error": f"fx_in inválido: {exc}"}
+        elif new_fx_in is not None and new_fx_in.at_beat + new_fx_in.duration_beats > new_beats:
+            dur = min(new_fx_in.duration_beats, float(max(2, new_beats // 2)))
+            new_fx_in = EffectSpec(kind=new_fx_in.kind, at_beat=0.0, duration_beats=dur, params=dict(new_fx_in.params))
+
+        candidate.transitions[transition_index] = TransitionSpec(
+            from_id=old.from_id,
+            to_id=old.to_id,
+            style=new_style,
+            beats=new_beats,
+            tempo_ramp=new_ramp,
+            use_stems=new_use_stems,
+            stem_mode=new_stem_mode,
+            fx_out=new_fx_out,
+            fx_in=new_fx_in,
+            curves=old.curves,
+            metrics=dict(old.metrics),
+        )
+
+        if reoptimize_ddsp:
+            opt_steps = int(np.clip(ddsp_steps, 40, 300)) if ddsp_steps is not None else self.ddsp_steps
+            self._reoptimize_transition_in_plan(candidate, transition_index, steps=opt_steps)
+
+        try:
+            candidate.validate()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        new_audit_tmp = audit_mix_plan(candidate, self.analyses, base_dir=self.base_dir)
+        new_tr_audit = new_audit_tmp.transitions[transition_index]
+
+        changes_desc: list[str] = []
+        if new_style != old.style:
+            changes_desc.append(f"estilo {old.style}→{new_style}")
+        if new_beats != old.beats:
+            changes_desc.append(f"duração {old.beats}→{new_beats}B")
+        if new_ramp != old.tempo_ramp:
+            changes_desc.append(f"rampa {old.tempo_ramp}→{new_ramp}")
+        if (new_use_stems, new_stem_mode) != (old.use_stems, old.stem_mode):
+            changes_desc.append(f"stems={new_stem_mode if new_use_stems else 'off'}")
+        if new_fx_out != old.fx_out:
+            changes_desc.append(f"fx_out={new_fx_out.kind if new_fx_out else 'none'}")
+        if new_fx_in != old.fx_in:
+            changes_desc.append(f"fx_in={new_fx_in.kind if new_fx_in else 'none'}")
+        if not changes_desc and reoptimize_ddsp:
+            changes_desc.append(f"re-otimização DDSP ({ddsp_steps or self.ddsp_steps} passos)")
+
+        summary = f"Transição #{transition_index} ({ea.id}→{eb.id}): " + ", ".join(changes_desc)
+        return self._commit(
+            candidate,
+            tool="update_transition",
+            target=f"transition:{transition_index}",
+            summary=summary,
+            reason=reason,
+            metrics_before={
+                "transition_score": old_audit.score,
+                "ddsp_loss": old_audit.ddsp_loss,
+                "ddsp_bass_clash": old_audit.ddsp_bass_clash,
+                "ddsp_vocal_clash": old_audit.ddsp_vocal_clash,
+                "ddsp_improvement_pct": old_audit.ddsp_improvement_pct,
+                "camelot_score": old_audit.camelot_score,
+            },
+            metrics_after={
+                "transition_score": new_tr_audit.score,
+                "ddsp_loss": new_tr_audit.ddsp_loss,
+                "ddsp_bass_clash": new_tr_audit.ddsp_bass_clash,
+                "ddsp_vocal_clash": new_tr_audit.ddsp_vocal_clash,
+                "ddsp_improvement_pct": new_tr_audit.ddsp_improvement_pct,
+                "camelot_score": new_tr_audit.camelot_score,
+            },
+        )
+
+    def update_track_settings(
+        self,
+        track_id: str,
+        *,
+        reason: str,
+        cue_in: int | None = None,
+        cue_out: int | None = None,
+        pitch_shift_semitones: int | None = None,
+        gain_db: float | None = None,
+        solo_fx: list[dict[str, Any]] | None = None,
+        clear_solo_fx: bool = False,
+        reoptimize_adjacent: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            idx = self._find_track_index(track_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        old_audit = self.current_audit.tracks[idx]
+        candidate = _clone_plan(self.plan)
+        old = candidate.tracks[idx]
+        ana = self._analysis_for(old)
+        max_beat = len(ana.grid) if ana is not None else max(old.cue_out + 16, 64)
+
+        new_cue_in = old.cue_in if cue_in is None else int(cue_in)
+        new_cue_out = old.cue_out if cue_out is None else int(cue_out)
+        if new_cue_in < 0 or new_cue_out > max_beat or new_cue_out <= new_cue_in + 3:
+            return {
+                "ok": False,
+                "error": (
+                    f"cues inválidos para {track_id}: cue_in={new_cue_in}, cue_out={new_cue_out} "
+                    f"(limites: 0..{max_beat}, cue_out >= cue_in + 4)."
+                ),
+            }
+
+        new_pitch = (
+            old.pitch_shift_semitones
+            if pitch_shift_semitones is None
+            else int(np.clip(pitch_shift_semitones, -2, 2))
+        )
+        new_gain = old.gain_db if gain_db is None else round(float(np.clip(gain_db, -3.0, 3.0)), 2)
+
+        # Ajusta transições adjacentes se espaço útil diminuiu
+        usable = new_cue_out - new_cue_in
+        adj_indices = [t_i for t_i in (idx - 1, idx) if 0 <= t_i < len(candidate.transitions)]
+        for t_i in adj_indices:
+            tr = candidate.transitions[t_i]
+            if tr.beats > usable:
+                clamped = max(4, (usable // 4) * 4) if usable >= 4 else max(2, usable)
+                candidate.transitions[t_i] = TransitionSpec(
+                    from_id=tr.from_id, to_id=tr.to_id, style=tr.style, beats=clamped,
+                    tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=dict(tr.metrics),
+                )
+
+        tr_in_b = candidate.transitions[idx - 1].beats if idx > 0 else 0
+        tr_out_b = candidate.transitions[idx].beats if idx < len(candidate.tracks) - 1 else 0
+        solo_start = new_cue_in + tr_in_b
+        solo_end = new_cue_out - tr_out_b
+
+        if clear_solo_fx:
+            new_fx: tuple[EffectSpec, ...] = ()
+        elif solo_fx is not None:
+            parsed: list[EffectSpec] = []
+            for raw_fx in solo_fx:
+                try:
+                    spec = _parse_effect(raw_fx, max_end=float(solo_end), min_start=float(solo_start))
+                except (ValueError, KeyError) as exc:
+                    return {
+                        "ok": False,
+                        "error": f"solo_fx inválido para {track_id} (zona solo [{solo_start}..{solo_end}]): {exc}",
+                    }
+                parsed.append(spec)
+            new_fx = tuple(parsed)
+        else:
+            # Filtra automaticamente FX antigos que saíram da zona solo caso cues tenham mudado
+            new_fx = tuple(
+                f for f in old.fx
+                if f.at_beat >= solo_start - 0.5 and f.at_beat + f.duration_beats <= solo_end + 0.5
+            )
+
+        candidate.tracks[idx] = TrackEntry(
+            id=old.id,
+            file=old.file,
+            bpm=old.bpm,
+            key=old.key,
+            lufs=old.lufs,
+            cue_in=new_cue_in,
+            cue_out=new_cue_out,
+            analysis=old.analysis,
+            pitch_shift_semitones=new_pitch,
+            gain_db=new_gain,
+            fx=new_fx,
+        )
+
+        if reoptimize_adjacent:
+            for t_i in adj_indices:
+                self._reoptimize_transition_in_plan(candidate, t_i)
+
+        try:
+            candidate.validate()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        new_audit_tmp = audit_mix_plan(candidate, self.analyses, base_dir=self.base_dir)
+        new_trk_audit = new_audit_tmp.tracks[idx]
+
+        parts: list[str] = []
+        if new_cue_in != old.cue_in:
+            parts.append(f"cue_in {old.cue_in}→{new_cue_in}")
+        if new_cue_out != old.cue_out:
+            parts.append(f"cue_out {old.cue_out}→{new_cue_out}")
+        if new_pitch != old.pitch_shift_semitones:
+            parts.append(f"pitch {old.pitch_shift_semitones:+d}→{new_pitch:+d}st")
+        if abs(new_gain - old.gain_db) > 1e-3:
+            parts.append(f"gain {old.gain_db:+.1f}→{new_gain:+.1f}dB")
+        if new_fx != old.fx:
+            parts.append(f"solo_fx={len(new_fx)}")
+        summary = f"Faixa {track_id}: " + (", ".join(parts) if parts else "ajustes validados")
+
+        return self._commit(
+            candidate,
+            tool="update_track_settings",
+            target=f"track:{track_id}",
+            summary=summary,
+            reason=reason,
+            metrics_before={
+                "cue_in": old_audit.cue_in,
+                "cue_out": old_audit.cue_out,
+                "effective_key": old_audit.effective_key,
+                "solo_beats": old_audit.solo_beats,
+                "cue_in_bar_aligned": old_audit.cue_in_bar_aligned,
+                "cue_out_bar_aligned": old_audit.cue_out_bar_aligned,
+            },
+            metrics_after={
+                "cue_in": new_trk_audit.cue_in,
+                "cue_out": new_trk_audit.cue_out,
+                "effective_key": new_trk_audit.effective_key,
+                "solo_beats": new_trk_audit.solo_beats,
+                "cue_in_bar_aligned": new_trk_audit.cue_in_bar_aligned,
+                "cue_out_bar_aligned": new_trk_audit.cue_out_bar_aligned,
+            },
+        )
+
+    def reorder_setlist(
+        self,
+        track_ids: list[str],
+        *,
+        reason: str,
+        reoptimize_transitions: bool = True,
+    ) -> dict[str, Any]:
+        if not self.allow_reorder:
+            return {
+                "ok": False,
+                "error": "Reordenação de setlist está desabilitada nesta revisão (allow_reorder=False).",
+            }
+
+        current_ids = [t.id for t in self.plan.tracks]
+        if set(track_ids) != set(current_ids) or len(track_ids) != len(current_ids):
+            return {
+                "ok": False,
+                "error": f"Lista de IDs inválida: recebido {track_ids}, esperado uma permutação de {current_ids}.",
+            }
+        if track_ids == current_ids:
+            return {
+                "ok": True,
+                "summary": "Ordem já é a atual (nenhuma alteração).",
+                "overall_score_after": self.current_audit.overall_score,
+            }
+
+        candidate = _clone_plan(self.plan)
+        by_id = {t.id: t for t in candidate.tracks}
+        old_pairs = {(tr.from_id, tr.to_id): tr for tr in candidate.transitions}
+        reordered = [by_id[tid] for tid in track_ids]
+
+        new_transitions: list[TransitionSpec] = []
+        changed_indices: list[int] = []
+        for i in range(len(reordered) - 1):
+            a, b = reordered[i], reordered[i + 1]
+            if (a.id, b.id) in old_pairs:
+                tr = old_pairs[(a.id, b.id)]
+                beats = max(4, min(tr.beats, a.cue_out - a.cue_in, b.cue_out - b.cue_in))
+                new_transitions.append(TransitionSpec(
+                    from_id=a.id, to_id=b.id, style=tr.style, beats=beats,
+                    tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=dict(tr.metrics),
+                ))
+            else:
+                changed_indices.append(i)
+                ana_a = self._analysis_for(a)
+                ana_b = self._analysis_for(b)
+                ka = MusicalKey.parse(a.key).transpose(a.pitch_shift_semitones)
+                hm = harmonic_compatibility(ka, MusicalKey.parse(b.key), allow_pitch_shift=True)
+                # Atualiza pitch shift sugerido em B se melhorar harmonia
+                if hm.pitch_shift != b.pitch_shift_semitones:
+                    reordered[i + 1] = TrackEntry(
+                        id=b.id, file=b.file, bpm=b.bpm, key=b.key, lufs=b.lufs,
+                        cue_in=b.cue_in, cue_out=b.cue_out, analysis=b.analysis,
+                        pitch_shift_semitones=hm.pitch_shift, gain_db=b.gain_db, fx=b.fx,
+                    )
+                    b = reordered[i + 1]
+
+                if ana_a is not None and ana_b is not None:
+                    cue_dec = select_cue_pair(ana_a, ana_b, camelot_score=hm.score, min_cue_in_a=a.cue_in)
+                    n_beats = min(cue_dec.transition_beats, a.cue_out - a.cue_in, b.cue_out - b.cue_in)
+                    n_beats = max(4, n_beats)
+                    perc_avg = 0.5 * (
+                        float(np.mean(ana_a.profile.slice_beats(a.cue_out - n_beats, a.cue_out).percussive_ratio))
+                        + float(np.mean(ana_b.profile.slice_beats(b.cue_in, b.cue_in + n_beats).percussive_ratio))
+                    )
+                    style = infer_acoustic_style_target(
+                        a.bpm, b.bpm, hm.score, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
+                    )
+                else:
+                    n_beats = max(4, min(16, a.cue_out - a.cue_in, b.cue_out - b.cue_in))
+                    style = "bass_swap"
+
+                bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
+                ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
+                fx_out = _default_fx_for_style(style, n_beats, hm.score)
+                use_stems = style == "stem_vocal_bridge"
+                stem_mode = "vocal_duck_a" if use_stems else "none"
+                new_transitions.append(TransitionSpec(
+                    from_id=a.id, to_id=b.id, style=style, beats=n_beats,
+                    tempo_ramp=ramp_curve, use_stems=use_stems, stem_mode=stem_mode,  # type: ignore[arg-type]
+                    fx_out=fx_out, curves=AutomationCurves.bass_swap_template(33),
+                ))
+
+        candidate.tracks = reordered
+        candidate.transitions = new_transitions
+
+        if reoptimize_transitions:
+            for idx in changed_indices:
+                self._reoptimize_transition_in_plan(candidate, idx)
+
+        try:
+            candidate.validate()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        new_audit_tmp = audit_mix_plan(candidate, self.analyses, base_dir=self.base_dir)
+        return self._commit(
+            candidate,
+            tool="reorder_setlist",
+            target="setlist",
+            summary=f"Setlist reordenado: {' → '.join(current_ids)} para {' → '.join(track_ids)}",
+            reason=reason,
+            metrics_before={
+                "order": current_ids,
+                "average_harmonic_compat": self.current_audit.average_harmonic_compat,
+                "average_bpm_compat": self.current_audit.average_bpm_compat,
+                "arc_adherence_score": self.current_audit.arc_adherence_score,
+            },
+            metrics_after={
+                "order": track_ids,
+                "average_harmonic_compat": new_audit_tmp.average_harmonic_compat,
+                "average_bpm_compat": new_audit_tmp.average_bpm_compat,
+                "arc_adherence_score": new_audit_tmp.arc_adherence_score,
+            },
+        )
+
+    def audit_transition_audio(self, transition_index: int) -> dict[str, Any]:
+        if not self.allow_audio_audit:
+            return {"ok": False, "error": "Auditoria de áudio físico está desabilitada (allow_audio_audit=False)."}
+        if not (0 <= transition_index < len(self.plan.transitions)):
+            return {"ok": False, "error": f"índice de transição inválido: {transition_index}"}
+        try:
+            aud = audit_rendered_transition(
+                self.plan,
+                transition_index,
+                analyses=self.analyses,
+                base_dir=self.base_dir,
+                stem_cache_dir=self.stem_cache_dir,
+            )
+            return {"ok": True, **aud.model_dump()}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": f"Falha ao renderizar auditoria física da transição #{transition_index}: {exc}",
+            }
+
+    def revert_last_change(self) -> dict[str, Any]:
+        if not self._history:
+            return {"ok": False, "error": "Nenhuma alteração anterior para reverter."}
+        prev_plan, prev_audit = self._history.pop()
+        undone = self.changes.pop() if self.changes else None
+        self.plan = prev_plan
+        self.current_audit = prev_audit
+        return {
+            "ok": True,
+            "reverted": undone.summary if undone else "última alteração",
+            "overall_score": prev_audit.overall_score,
+            "remaining_critical": prev_audit.critical_count,
+            "remaining_warnings": prev_audit.warning_count,
+        }

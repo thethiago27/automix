@@ -1,10 +1,11 @@
-export type StudioTab =
-  | 'studio'
-  | 'transitions'
-  | 'camelot'
-  | 'fxlab'
-  | 'trainer'
-  | 'yaml';
+/** Etapas do fluxo principal: Músicas → Mix → Exportar. */
+export type StudioStep = 'library' | 'mix' | 'export';
+/** Ferramentas secundárias, acessadas pelo menu "Ferramentas". */
+export type StudioTool = 'camelot' | 'fxlab' | 'trainer' | 'yaml';
+export type StudioTab = StudioStep | StudioTool;
+
+/** O que está aberto no painel de detalhes da etapa Mix. */
+export type MixSelection = { kind: 'track'; index: number } | { kind: 'transition'; index: number };
 
 export type EnergyArc =
   | 'warmup_peak_cooldown'
@@ -263,6 +264,85 @@ export interface JobStatus {
   error: string | null;
 }
 
+export interface LlmModelOption {
+  id: string;
+  label: string;
+  note: string;
+}
+
+export interface LlmReviewHealth {
+  available: boolean;
+  provider: string;
+  configured: boolean;
+  env_var: string;
+  default_model: string;
+  suggested_models: LlmModelOption[];
+}
+
+export interface AuditIssueData {
+  severity: 'critical' | 'warning' | 'info';
+  target: string;
+  code: string;
+  message: string;
+  suggestion: string;
+  resolved: boolean;
+}
+
+export interface MixAuditData {
+  overall_score: number;
+  energy_arc: string;
+  arc_adherence_score: number;
+  average_harmonic_compat: number;
+  average_bpm_compat: number;
+  average_transition_score: number;
+  estimated_duration_seconds: number;
+  critical_count: number;
+  warning_count: number;
+  info_count: number;
+  issues: AuditIssueData[];
+}
+
+export interface ReviewChangeData {
+  step: number;
+  tool: string;
+  target: string;
+  summary: string;
+  reason: string;
+  score_before: number;
+  score_after: number;
+  metrics_before: Record<string, unknown>;
+  metrics_after: Record<string, unknown>;
+}
+
+export interface ReviewReportData {
+  model_id: string;
+  verdict: 'impeccable' | 'improved' | 'approved' | 'needs_attention';
+  summary: string;
+  highlights: string[];
+  remaining_recommendations: string[];
+  score_before: number;
+  score_after: number;
+  score_delta: number;
+  critical_before: number;
+  critical_after: number;
+  warning_before: number;
+  warning_after: number;
+  audit_before: MixAuditData;
+  audit_after: MixAuditData;
+  issues_before: AuditIssueData[];
+  issues_after: AuditIssueData[];
+  changes: ReviewChangeData[];
+  turns_used: number;
+  usage: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+    reasoning_tokens?: number;
+    cache_read_tokens?: number;
+  };
+  notes_added: string[];
+}
+
 export interface HealthInfo {
   status: string;
   version: string;
@@ -271,6 +351,7 @@ export interface HealthInfo {
   has_ffmpeg: boolean;
   styles: TransitionStyle[];
   effects: EffectKind[];
+  llm_review?: LlmReviewHealth;
 }
 
 export interface StudioSnapshot {
@@ -279,6 +360,7 @@ export interface StudioSnapshot {
   tracks: TrackSummary[];
   plan: MixPlanData | null;
   last_render: RenderResultData | null;
+  last_review: ReviewReportData | null;
   fx_preview: FxPreviewData | null;
   models: ModelInfo[];
   jobs: JobStatus[];

@@ -1,4 +1,4 @@
-import type { EffectKind, EnergyArc, SectionInfo, TransitionStyle } from '../types/studio';
+import type { EffectKind, EnergyArc, RampCurve, SectionInfo, StemMode, TransitionStyle } from '../types/studio';
 
 /** Cores harmônicas oficiais da Roda de Camelot (1..12) */
 export const CAMELOT_COLORS: Record<number, { hex: string; bg: string; text: string }> = {
@@ -45,50 +45,63 @@ export const SECTION_META: Record<SectionInfo['label'], { label: string; color: 
 
 export const TRANSITION_STYLE_META: Record<
   TransitionStyle,
-  { title: string; short: string; desc: string; color: string }
+  { title: string; dj: string; desc: string; color: string }
 > = {
   bass_swap: {
-    title: 'Bass Swap',
-    short: 'BASS SWAP',
-    desc: 'Troca cirúrgica do sub-grave via LR4 sem choque de kick',
+    title: 'Troca de graves',
+    dj: 'Bass Swap',
+    desc: 'O grave de uma música é trocado pelo da outra num ponto exato, sem os dois tocarem juntos.',
     color: '#22d3ee',
   },
   eq_blend: {
-    title: 'EQ Blend',
-    short: 'EQ BLEND',
-    desc: 'Fusão longa e harmônica das 3 bandas com faders suaves',
+    title: 'Mistura longa',
+    dj: 'EQ Blend',
+    desc: 'As duas músicas se misturam aos poucos, equilibrando graves, médios e agudos.',
     color: '#34d399',
   },
   filter_sweep: {
-    title: 'Filter Sweep',
-    short: 'FILTER',
-    desc: 'Varredura ressonante TPT-SVF (HPF saindo / LPF abrindo)',
+    title: 'Varredura de filtro',
+    dj: 'Filter Sweep',
+    desc: 'Um filtro afina a música que sai enquanto abre a que entra.',
     color: '#a78bfa',
   },
   echo_out: {
-    title: 'Echo Out',
-    short: 'ECHO OUT',
-    desc: 'Delay ping-pong sincronizado ao BPM na saída da faixa A',
+    title: 'Saída com eco',
+    dj: 'Echo Out',
+    desc: 'A música que sai termina num eco no ritmo enquanto a próxima entra.',
     color: '#fbbf24',
   },
   stem_vocal_bridge: {
-    title: 'Stem Vocal Bridge',
-    short: 'STEM VOCAL',
-    desc: 'Mantém vocal/isolamento por stems eliminando colisão vocal',
+    title: 'Ponte vocal',
+    dj: 'Vocal Bridge',
+    desc: 'Separa voz e instrumental para as vozes das duas músicas não se atropelarem.',
     color: '#f472b6',
   },
   drop_swap: {
-    title: 'Drop Swap',
-    short: 'DROP SWAP',
-    desc: 'Virada de alto impacto sincronizada direto no drop',
+    title: 'Troca no drop',
+    dj: 'Drop Swap',
+    desc: 'Corte direto no drop da próxima música. Curto e de alto impacto.',
     color: '#fb7185',
   },
   vinyl_brake_cut: {
-    title: 'Vinyl Brake',
-    short: 'VINYL CUT',
-    desc: 'Parada analógica de toca-discos seguida de corte limpo',
+    title: 'Freio de vinil',
+    dj: 'Vinyl Brake',
+    desc: 'A música para como um toca-discos freando e a próxima entra limpa.',
     color: '#fb923c',
   },
+};
+
+export const RAMP_LABELS: Record<RampCurve, string> = {
+  s_curve: 'Suave (curva S)',
+  linear: 'Linear',
+  constant: 'Sem rampa',
+};
+
+export const STEM_MODE_LABELS: Record<StemMode, string> = {
+  none: 'Desligada',
+  vocal_duck_a: 'Abaixar a voz da música que sai',
+  vocal_bridge_a: 'Ponte vocal',
+  drum_swap: 'Trocar a bateria',
 };
 
 export const EFFECT_META: Record<
@@ -96,44 +109,44 @@ export const EFFECT_META: Record<
   { title: string; desc: string; color: string; defaults: Record<string, unknown> }
 > = {
   beat_repeat: {
-    title: 'Beat Repeat / Roll',
-    desc: 'Stutter progressivo (1/2 → 1/4 → 1/8) com HPF ascendente para build-ups',
+    title: 'Repetição de batida',
+    desc: 'Repete trechos cada vez mais curtos para criar tensão antes do drop.',
     color: '#fb7185',
     defaults: { divisions: [0.5, 0.25, 0.125], hpf_start_hz: 160, hpf_end_hz: 2600 },
   },
   filter_sweep: {
-    title: 'Filter Sweep (TPT-SVF)',
-    desc: 'Filtro ressonante de DJ estilo Pioneer Color FX (HPF / LPF / Color)',
+    title: 'Varredura de filtro',
+    desc: 'Filtro que abre ou fecha aos poucos: corta graves, agudos ou dá cor.',
     color: '#22d3ee',
     defaults: { mode: 'hp', start_hz: 80, end_hz: 4200, q: 1.4 },
   },
   echo_out: {
-    title: 'Echo Out (Ping-Pong)',
-    desc: 'Delay estéreo filtrado sincronizado à fração da batida',
+    title: 'Eco',
+    desc: 'Eco no ritmo da música, alternando entre os lados.',
     color: '#fbbf24',
     defaults: { subdivision: 0.75, feedback: 0.55, wet_mix: 0.75, dry_fade_start: 0.35, tail_beats: 4 },
   },
   reverb_wash: {
-    title: 'Reverb Wash',
-    desc: 'Espaço crescente com pré-HPF limpo para elevar tensão sem embolar grave',
+    title: 'Reverb crescente',
+    desc: 'Ambiência que cresce sem embolar o grave.',
     color: '#a78bfa',
     defaults: { room_size: 0.85, damping: 0.4, wet_start: 0.05, wet_end: 0.8, dry_end: 0.2 },
   },
   vinyl_brake: {
-    title: 'Vinyl Brake',
-    desc: 'Desaceleração exponencial de prato com interpolação cúbica',
+    title: 'Freio de vinil',
+    desc: 'A música desacelera até parar, como um toca-discos.',
     color: '#fb923c',
     defaults: { curve_power: 2.2, end_fade_ratio: 0.12 },
   },
   flanger: {
-    title: 'Stereo Flanger',
-    desc: 'LFO estéreo em quadratura sincronizado ao compasso',
+    title: 'Flanger',
+    desc: 'Varredura metálica no ritmo do compasso.',
     color: '#34d399',
     defaults: { period_beats: 4.0, feedback: 0.48, mix: 0.55 },
   },
   eq_kill: {
-    title: 'EQ Isolator Kill',
-    desc: 'Corte total LR4 fase-plana em Low, Mid ou High',
+    title: 'Corte de frequência',
+    desc: 'Tira totalmente os graves, os médios ou os agudos por um trecho.',
     color: '#38bdf8',
     defaults: { band: 'low', gain: 0.0 },
   },
@@ -142,35 +155,39 @@ export const EFFECT_META: Record<
 export const ENERGY_ARCS: { value: EnergyArc; title: string; desc: string; curve: number[] }[] = [
   {
     value: 'warmup_peak_cooldown',
-    title: 'Warmup → Peak → Cooldown',
-    desc: 'Narrativa clássica de pista: abre quente, explode no clímax e fecha suave',
+    title: 'Aquece, explode e desacelera',
+    desc: 'Começa leve, chega ao pico no meio e fecha suave.',
     curve: [0.35, 0.58, 0.92, 1.0, 0.78, 0.45],
   },
   {
     value: 'ascending',
-    title: 'Crescente (Build-Up)',
-    desc: 'Energia e intensidade sobem continuamente da primeira à última faixa',
+    title: 'Sempre subindo',
+    desc: 'A energia cresce da primeira à última música.',
     curve: [0.25, 0.42, 0.58, 0.75, 0.9, 1.0],
   },
   {
     value: 'club_peak',
-    title: 'Club Peak (Alta Energia)',
-    desc: 'Mantém a pista lá em cima o set inteiro com viradas explosivas',
+    title: 'Pista cheia',
+    desc: 'Energia alta do começo ao fim.',
     curve: [0.78, 0.9, 0.96, 1.0, 0.94, 0.88],
   },
   {
     value: 'chill',
-    title: 'Chill / Sunset Lounge',
-    desc: 'Progressão suave, harmônica e relaxante com transições orgânicas',
+    title: 'Tranquilo',
+    desc: 'Progressão leve, sem picos.',
     curve: [0.42, 0.48, 0.52, 0.48, 0.42, 0.35],
   },
   {
     value: 'keep_order',
-    title: 'Manter Ordem Original',
-    desc: 'Preserva exatamente a sequência da biblioteca e otimiza apenas as viradas',
+    title: 'Manter a ordem',
+    desc: 'Usa a ordem da sua lista e só cuida das transições.',
     curve: [0.55, 0.65, 0.55, 0.7, 0.6, 0.65],
   },
 ];
+
+export function energyArcTitle(value: string): string {
+  return ENERGY_ARCS.find((a) => a.value === value)?.title ?? value;
+}
 
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';

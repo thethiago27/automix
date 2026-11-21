@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { EffectSpec, TrackWaveformData } from '../types/studio';
-import { SECTION_META, formatTime } from '../utils/music';
+import { EFFECT_META, SECTION_META, formatTime } from '../utils/music';
 
 interface WaveformCanvasProps {
   data: TrackWaveformData;
@@ -29,6 +29,16 @@ export function WaveformCanvas({
   onClickBeat,
 }: WaveformCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [canvasWidth, setCanvasWidth] = useState(0);
+
+  // Redesenha quando o tamanho muda (janela redimensionada, painel aberto)
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setCanvasWidth(el.clientWidth));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const [hoverSec, setHoverSec] = useState<number | null>(null);
   const [draggingHandle, setDraggingHandle] = useState<'in' | 'out' | null>(null);
 
@@ -85,7 +95,7 @@ export function WaveformCanvas({
     const secToX = (sec: number) => Math.max(0, Math.min(w, (sec / duration) * w));
 
     // Background subtle depth
-    ctx.fillStyle = '#090d16';
+    ctx.fillStyle = '#0a0c11';
     ctx.fillRect(0, 0, w, h);
 
     // 1. Structural Sections Ribbon + subtle column tint
@@ -156,9 +166,9 @@ export function WaveformCanvas({
       ctx.strokeStyle = '#a78bfa';
       ctx.lineWidth = 1.2;
       ctx.strokeRect(x0, waveTop + 0.5, Math.max(4, x1 - x0), waveH - 1);
-      ctx.font = '700 9px "SF Mono", ui-monospace, monospace';
+      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.fillStyle = '#ddd6fe';
-      ctx.fillText(`FX:${fx.kind}`, x0 + 4, waveTop + 13);
+      ctx.fillText(EFFECT_META[fx.kind]?.title ?? fx.kind, x0 + 4, waveTop + 13);
     }
 
     // Optional FX Lab active target window
@@ -250,13 +260,15 @@ export function WaveformCanvas({
       ctx.lineTo(xIn, waveTop + waveH);
       ctx.stroke();
 
+      ctx.font = '700 9px -apple-system, BlinkMacSystemFont, sans-serif';
+      const inLabel = 'ENTRADA';
+      const inW = ctx.measureText(inLabel).width + 10;
       ctx.fillStyle = '#22d3ee';
       ctx.beginPath();
-      ctx.roundRect(xIn, waveTop + 2, 42, 15, 3);
+      ctx.roundRect(xIn, waveTop + 2, inW, 15, 3);
       ctx.fill();
-      ctx.fillStyle = '#051018';
-      ctx.font = '700 8.5px "SF Mono", ui-monospace, monospace';
-      ctx.fillText(`IN ${cueIn}`, xIn + 4, waveTop + 12);
+      ctx.fillStyle = '#04232a';
+      ctx.fillText(inLabel, xIn + 5, waveTop + 12.5);
     }
 
     if (cueOut !== undefined) {
@@ -268,15 +280,16 @@ export function WaveformCanvas({
       ctx.lineTo(xOut, waveTop + waveH);
       ctx.stroke();
 
-      const tagW = 48;
+      ctx.font = '700 9px -apple-system, BlinkMacSystemFont, sans-serif';
+      const outLabel = 'SAÍDA';
+      const tagW = ctx.measureText(outLabel).width + 10;
       const tagX = Math.max(0, xOut - tagW);
       ctx.fillStyle = '#fb7185';
       ctx.beginPath();
       ctx.roundRect(tagX, waveTop + 2, tagW, 15, 3);
       ctx.fill();
-      ctx.fillStyle = '#18050b';
-      ctx.font = '700 8.5px "SF Mono", ui-monospace, monospace';
-      ctx.fillText(`OUT ${cueOut}`, tagX + 4, waveTop + 12);
+      ctx.fillStyle = '#2a0710';
+      ctx.fillText(outLabel, tagX + 5, waveTop + 12.5);
     }
 
     // 9. Hover cursor
@@ -311,7 +324,7 @@ export function WaveformCanvas({
       ctx.closePath();
       ctx.fill();
     }
-  }, [data, cueIn, cueOut, fxSpecs, fxWindow, playheadSec, hoverSec, duration, beats]);
+  }, [data, cueIn, cueOut, fxSpecs, fxWindow, playheadSec, hoverSec, duration, beats, canvasWidth]);
 
   const xToSec = (clientX: number): number => {
     const rect = canvasRef.current?.getBoundingClientRect();
@@ -366,7 +379,7 @@ export function WaveformCanvas({
   };
 
   return (
-    <div className="relative rounded-xl overflow-hidden border border-white/[0.08] bg-[#090d16]">
+    <div className="relative rounded-lg overflow-hidden border border-line bg-base">
       <canvas
         ref={canvasRef}
         style={{ height }}
@@ -380,8 +393,8 @@ export function WaveformCanvas({
         className={`w-full block ${draggingHandle ? 'cursor-ew-resize' : 'cursor-crosshair'}`}
       />
       {hoverSec !== null && (
-        <div className="pointer-events-none absolute bottom-1.5 right-2.5 px-2 py-0.5 rounded bg-[#07090e]/90 border border-white/10 text-[10px] font-mono-studio text-slate-300">
-          {formatTime(hoverSec)} · Beat {secToNearestBeat(hoverSec)}
+        <div className="pointer-events-none absolute bottom-1.5 right-2.5 px-2 py-0.5 rounded bg-base/90 border border-line text-[11px] tabular-nums text-muted">
+          {formatTime(hoverSec)} · batida {secToNearestBeat(hoverSec)}
         </div>
       )}
     </div>

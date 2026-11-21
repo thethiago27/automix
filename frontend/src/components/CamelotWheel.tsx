@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Compass, Play, Sparkles } from 'lucide-react';
+import { Play } from 'lucide-react';
 import type { MixPlanData, TrackSummary } from '../types/studio';
 import { CAMELOT_COLORS, CAMELOT_KEYS_MAP, camelotStyle, parseCamelotNumber } from '../utils/music';
 
@@ -38,7 +38,7 @@ function describeArcSector(
 }
 
 function isHarmonicNeighbor(selectedKey: string, candidateKey: string): string | null {
-  if (selectedKey === candidateKey) return 'Mesma tonalidade (100%)';
+  if (selectedKey === candidateKey) return 'Mesmo tom';
   const n1 = parseCamelotNumber(selectedKey);
   const l1 = selectedKey.slice(-1).toUpperCase();
   const n2 = parseCamelotNumber(candidateKey);
@@ -48,10 +48,10 @@ function isHarmonicNeighbor(selectedKey: string, candidateKey: string): string |
   if (diff > 6) diff -= 12;
   if (diff < -5) diff += 12;
 
-  if (diff === 0 && l1 !== l2) return 'Relativa Maior/Menor (94%)';
-  if (Math.abs(diff) === 1 && l1 === l2) return 'Quinta Adjacente ±1 (92%)';
-  if (diff === 2 && l1 === l2) return 'Energy Boost +2 (80%)';
-  if (Math.abs(diff) === 1 && l1 !== l2) return 'Diagonal (76%)';
+  if (diff === 0 && l1 !== l2) return 'Relativo maior/menor';
+  if (Math.abs(diff) === 1 && l1 === l2) return 'Tom vizinho';
+  if (diff === 2 && l1 === l2) return 'Sobe a energia (+2)';
+  if (Math.abs(diff) === 1 && l1 !== l2) return 'Diagonal, combina com cuidado';
   return null;
 }
 
@@ -104,19 +104,18 @@ export function CamelotWheel({ tracks, plan, onSelectTrack, onPlayTrack }: Camel
   }, [tracks, selectedKey]);
 
   return (
-    <div className="h-full overflow-y-auto p-5">
-      <div className="grid grid-cols-12 gap-5 max-w-[1360px] mx-auto">
-        {/* SVG Camelot Wheel */}
-        <div className="col-span-12 lg:col-span-7 studio-panel rounded-2xl p-5 flex flex-col items-center">
-          <div className="w-full flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <Compass className="w-4 h-4 text-cyan-300" />
-              <h3 className="text-sm font-semibold text-white">Roda de Camelot Interativa</h3>
-            </div>
-            <span className="text-[11px] font-mono-studio text-slate-400">
-              Anel Interno: Menor (A) · Externo: Maior (B)
-            </span>
-          </div>
+    <div className="h-full overflow-y-auto">
+      <div className="max-w-[1200px] mx-auto p-6">
+        <div className="mb-6">
+          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">Harmonia</h1>
+          <p className="text-[13px] text-muted mt-0.5 max-w-[70ch]">
+            Músicas em tons vizinhos na roda de Camelot soam bem juntas. Clique num tom para ver o que combina com ele.
+          </p>
+        </div>
+      <div className="grid grid-cols-12 gap-6">
+        {/* Roda de Camelot */}
+        <div className="col-span-12 lg:col-span-7 studio-panel rounded-xl p-5 flex flex-col items-center">
+          <p className="w-full text-xs text-subtle mb-3">Anel interno: tons menores (A) · anel externo: tons maiores (B)</p>
 
           <svg viewBox="0 0 500 500" className="w-full max-w-[500px] h-auto select-none">
             <defs>
@@ -187,7 +186,7 @@ export function CamelotWheel({ tracks, plan, onSelectTrack, onPlayTrack }: Camel
                       const bp = polarToCartesian(cx, cy, rOuter - 11, idx * 30 + 9);
                       return (
                         <g transform={`translate(${bp.x}, ${bp.y})`}>
-                          <circle r="7.5" fill="#090d16" stroke={col.hex} strokeWidth="1.3" />
+                          <circle r="7.5" fill="#11141b" stroke={col.hex} strokeWidth="1.3" />
                           <text
                             textAnchor="middle"
                             y="3"
@@ -234,8 +233,8 @@ export function CamelotWheel({ tracks, plan, onSelectTrack, onPlayTrack }: Camel
                   if (!p) return null;
                   return (
                     <g key={`node-${t.id}`} transform={`translate(${p.x}, ${p.y})`}>
-                      <circle r="10.5" fill={idx % 2 === 0 ? '#22d3ee' : '#fb7185'} stroke="#07090e" strokeWidth="2" />
-                      <text textAnchor="middle" y="3.5" fill="#07090e" fontSize="9.5" fontWeight="800" className="font-mono-studio">
+                      <circle r="10.5" fill="#eceff5" stroke="#0a0c11" strokeWidth="2" />
+                      <text textAnchor="middle" y="3.5" fill="#0a0c11" fontSize="9.5" fontWeight="800" className="font-mono-studio">
                         {idx + 1}
                       </text>
                     </g>
@@ -245,125 +244,100 @@ export function CamelotWheel({ tracks, plan, onSelectTrack, onPlayTrack }: Camel
             )}
 
             {/* Center Hub */}
-            <circle cx={cx} cy={cy} r="72" fill="#090d16" stroke="rgba(255,255,255,0.1)" strokeWidth="1.5" />
+            <circle cx={cx} cy={cy} r="72" fill="#11141b" stroke="rgba(255,255,255,0.1)" strokeWidth="1.5" />
             <text x={cx} y={cy - 14} textAnchor="middle" fill={camelotStyle(selectedKey).text} fontSize="26" fontWeight="800" className="font-mono-studio">
               {selectedKey}
             </text>
             <text x={cx} y={cy + 6} textAnchor="middle" fill="#e2e8f0" fontSize="12" fontWeight="600">
               {CAMELOT_KEYS_MAP[selectedKey]}
             </text>
-            <text x={cx} y={cy + 24} textAnchor="middle" fill="#64748b" fontSize="9.5" className="font-mono-studio">
-              {matchingTracks.length} compatível(is)
+            <text x={cx} y={cy + 24} textAnchor="middle" fill="#a6aebd" fontSize="10">
+              {matchingTracks.length} {matchingTracks.length === 1 ? 'música combina' : 'músicas combinam'}
             </text>
           </svg>
         </div>
 
         {/* Right Side Panel: Harmonic Matches & Setlist Flow */}
         <div className="col-span-12 lg:col-span-5 space-y-4">
-          <div className="studio-panel rounded-2xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <h4 className="text-sm font-semibold text-white">
-                  Faixas Compatíveis com <span style={{ color: camelotStyle(selectedKey).text }}>{selectedKey} ({CAMELOT_KEYS_MAP[selectedKey]})</span>
-                </h4>
-                <p className="text-[11px] text-slate-400">
-                  Clique em qualquer setor da roda para explorar harmonia e energy boosts
-                </p>
-              </div>
-            </div>
+          <section className="studio-panel rounded-xl p-5 space-y-3">
+            <h2 className="text-base font-semibold text-fg">
+              Combinam com {selectedKey} <span className="font-normal text-muted">({CAMELOT_KEYS_MAP[selectedKey]})</span>
+            </h2>
 
             {matchingTracks.length === 0 ? (
-              <div className="rounded-xl bg-[#0a0e18] border border-white/[0.05] p-5 text-center text-xs text-slate-400">
-                Nenhuma faixa da biblioteca está nos setores harmônicos vizinhos de {selectedKey}.
-              </div>
+              <p className="text-[13px] text-subtle">Nenhuma música sua está num tom que combina com {selectedKey}.</p>
             ) : (
-              <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
+              <ul className="divide-y divide-line max-h-[320px] overflow-y-auto">
                 {matchingTracks.map(({ track, rel }) => {
                   const cs = camelotStyle(track.key);
                   return (
-                    <div
-                      key={track.track_id}
-                      onClick={() => onSelectTrack(track.track_id)}
-                      className="flex items-center gap-3 p-2.5 rounded-xl bg-[#0b101b] hover:bg-[#121a2b] border border-white/[0.06] cursor-pointer transition"
-                    >
+                    <li key={track.track_id} className="flex items-center gap-3 py-2">
                       <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onPlayTrack(track);
-                        }}
-                        className="w-7 h-7 rounded-lg bg-white/[0.06] hover:bg-cyan-400/20 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer"
+                        type="button"
+                        onClick={() => onPlayTrack(track)}
+                        aria-label={`Ouvir ${track.name}`}
+                        title={`Ouvir ${track.name}`}
+                        className="w-8 h-8 rounded-lg text-muted hover:text-fg hover:bg-raised flex items-center justify-center shrink-0 cursor-pointer"
                       >
-                        <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+                        <Play className="w-4 h-4 fill-current" />
                       </button>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-medium text-white truncate">{track.name}</p>
-                        <p className="text-[10px] text-emerald-300/90 mt-0.5">{rel}</p>
-                      </div>
-                      <span
-                        className="px-2 py-0.5 rounded text-[10px] font-mono-studio font-bold"
-                        style={{ backgroundColor: cs.bg, color: cs.text }}
+                      <button
+                        type="button"
+                        onClick={() => onSelectTrack(track.track_id)}
+                        title="Ver no mix"
+                        className="min-w-0 flex-1 text-left cursor-pointer"
                       >
+                        <span className="block text-[13px] text-fg truncate">{track.name}</span>
+                        <span className="block text-xs text-subtle">{rel}</span>
+                      </button>
+                      <span className="text-[13px] tabular-nums" style={{ color: cs.text }}>
                         {track.key}
                       </span>
-                      <span className="text-[11px] font-mono-studio text-slate-300">{track.bpm.toFixed(1)}</span>
-                    </div>
+                      <span className="w-16 text-right text-[13px] text-muted tabular-nums whitespace-nowrap">{track.bpm.toFixed(0)} BPM</span>
+                    </li>
                   );
                 })}
-              </div>
+              </ul>
             )}
-          </div>
+          </section>
 
-          {/* Active Setlist Harmonic Journey */}
-          <div className="studio-panel rounded-2xl p-4 space-y-3">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-violet-300" />
-              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                Trajetória Harmônica do Set Atual
-              </h4>
-            </div>
+          <section className="studio-panel rounded-xl p-5 space-y-3">
+            <h2 className="text-base font-semibold text-fg">Caminho do mix</h2>
             {plan && plan.tracks.length > 0 ? (
-              <div className="space-y-1.5">
+              <ol className="divide-y divide-line">
                 {plan.tracks.map((t, idx) => {
                   const cs = camelotStyle(t.key);
                   const trNext = plan.transitions[idx];
                   return (
-                    <div key={t.id} className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0a0f1a] border border-white/[0.05]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`w-5 h-5 rounded-full text-[10px] font-mono-studio font-bold flex items-center justify-center shrink-0 ${
-                            idx % 2 === 0 ? 'bg-cyan-400 text-[#051018]' : 'bg-rose-400 text-[#18050b]'
-                          }`}
-                        >
+                    <li key={t.id} className="flex items-center justify-between gap-3 py-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-6 h-6 rounded-full bg-hover text-muted text-xs font-semibold tabular-nums flex items-center justify-center shrink-0">
                           {idx + 1}
                         </span>
-                        <span className="text-xs text-slate-100 truncate">{t.name}</span>
+                        <span className="text-[13px] text-fg truncate">{t.name}</span>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono-studio font-bold" style={{ background: cs.bg, color: cs.text }}>
+                      <div className="flex items-center gap-3 shrink-0 text-[13px] tabular-nums">
+                        <span style={{ color: cs.text }}>
                           {t.key}
+                          {t.pitch_shift_semitones !== 0 &&
+                            ` (${t.pitch_shift_semitones > 0 ? '+' : '−'}${Math.abs(t.pitch_shift_semitones)})`}
                         </span>
-                        {t.pitch_shift_semitones !== 0 && (
-                          <span className="text-[10px] font-mono-studio text-amber-300">
-                            {t.pitch_shift_semitones > 0 ? `+${t.pitch_shift_semitones}` : t.pitch_shift_semitones}st
-                          </span>
-                        )}
                         {trNext && (
-                          <span className="text-[10px] font-mono-studio text-emerald-300">
-                            → {Math.round(trNext.camelot_score * 100)}%
+                          <span className="w-24 text-right text-subtle" title="Compatibilidade de tom com a próxima música">
+                            combina {Math.round(trNext.camelot_score * 100)}%
                           </span>
                         )}
                       </div>
-                    </div>
+                    </li>
                   );
                 })}
-              </div>
+              </ol>
             ) : (
-              <p className="text-xs text-slate-400">
-                Gere um AutoMix para visualizar o caminho harmônico desenhado sobre a Roda de Camelot.
-              </p>
+              <p className="text-[13px] text-subtle">Crie o mix para ver o caminho dele desenhado na roda.</p>
             )}
-          </div>
+          </section>
         </div>
+      </div>
       </div>
     </div>
   );

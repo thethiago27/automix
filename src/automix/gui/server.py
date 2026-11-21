@@ -51,6 +51,8 @@ from ..render import (
     render_transition,
     save_audio,
 )
+from ..reviewer import ReviewOptions, audit_mix_plan, get_gateway_status, review_mix_plan
+from .messages import format_duration, plural, render_step, review_done, review_step
 from .state import AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -77,6 +79,24 @@ class AutoPlanRequest(BaseModel):
     add_track_fx: bool = True
     ddsp_steps: int = Field(default=100, ge=10, le=500)
     model_path: str | None = None
+    auto_review: bool = False
+    review_model: str | None = None
+    review_api_key: str | None = None
+    review_instructions: str | None = None
+    review_allow_reorder: bool = True
+    review_audio_audit: bool = False
+    review_max_turns: int = Field(default=10, ge=1, le=20)
+
+
+class ReviewPlanRequest(BaseModel):
+    model_id: str | None = None
+    api_key: str | None = None
+    max_turns: int = Field(default=10, ge=1, le=20)
+    ddsp_steps: int = Field(default=120, ge=30, le=300)
+    allow_reorder: bool = True
+    allow_audio_audit: bool = True
+    include_diagnostic_image: bool = False
+    user_instructions: str | None = None
 
 
 class LoadPlanRequest(BaseModel):
@@ -436,7 +456,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.jobs.update(
                 job,
                 progress=idx / max(1, total) * 0.92,
-                message=f"Analisando [{idx + 1}/{total}] {p.name}...",
+                message=f"Analisando música {idx + 1} de {total}: {p.name}…",
                 log=f"[{idx + 1}/{total}] Analisando espectro, batidas e harmonia de {p.name}",
             )
             ana, jpath = analyze_or_load(
@@ -457,7 +477,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     f"{ana.lufs:.1f} LUFS | drop={ana.drop}"
                 ),
             )
-        studio.jobs.update(job, message=f"{len(added)} faixa(s) analisada(s) com sucesso!")
+        studio.jobs.update(job, message=plural(len(added), "música analisada", "músicas analisadas"))
         return {"tracks": added}
 
     # --- Endpoints de Status & Estado ---
@@ -473,6 +493,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "has_ffmpeg": _has_ffmpeg(),
             "styles": list(TRANSITION_STYLES),
             "effects": list(EFFECT_KINDS),
+            "llm_review": get_gateway_status(),
         }
 
     @app.get("/api/state")
@@ -483,6 +504,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "tracks": [r.summary_dict() for r in studio.list_tracks()],
             "plan": _serialize_plan(studio),
             "last_render": studio.last_render,
+            "last_review": studio.last_review,
             "fx_preview": studio.fx_preview,
             "models": studio.discover_models(),
             "jobs": studio.jobs.list_recent(8),
@@ -493,7 +515,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def get_job(job_id: str) -> dict[str, Any]:
         job = studio.jobs.get(job_id)
         if job is None:
-            raise HTTPException(status_code=404, detail="Job não encontrado")
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
         return job.to_dict()
 
     # --- Endpoints de Biblioteca & Análise ---
@@ -528,7 +550,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             dest.write_bytes(content)
             saved_paths.append(dest)
         if not saved_paths:
-            raise HTTPException(status_code=400, detail="Nenhum arquivo de áudio válido enviado.")
+            raise HTTPException(
+                status_code=400,
+                detail="Nenhum desses arquivos é de áudio. Use .wav, .mp3, .flac, .m4a, .ogg ou .aiff.",
+            )
         job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, saved_paths))
         return {"job_id": job.id, "count": len(saved_paths)}
 
@@ -538,11 +563,13 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.jobs.update(
                 job,
                 progress=0.08,
-                message="Sintetizando pack demo de estúdio (4 faixas harmônicas)...",
+                message="Criando 4 músicas de exemplo…",
                 log="Gerando 4 faixas eletrônicas estéreo 44.1kHz (8A, 9A, 10A, 8A)...",
             )
             paths = generate_demo_tracks(studio.workspace_dir / "demo_tracks")
             res = _analyze_paths_job(job, paths, reanalyze=False, use_stems=False, prefer_neural=False)
+            n_demo = len(res["tracks"])
+            studio.jobs.update(job, message=plural(n_demo, "música de exemplo pronta", "músicas de exemplo prontas"))
             return res
 
         job = studio.jobs.submit("demo", _run)
@@ -551,14 +578,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     @app.delete("/api/tracks/{track_id}")
     def delete_track(track_id: str) -> dict[str, Any]:
         if not studio.remove_track(track_id):
-            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+            raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
         return {"removed": track_id}
 
     @app.get("/api/tracks/{track_id}/waveform")
     def get_track_waveform(track_id: str) -> dict[str, Any]:
         rec = studio.get_track(track_id)
         if rec is None:
-            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+            raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
         if rec.waveform is None:
             rec.waveform = compute_rgb_waveform(rec.path, n_bins=420)
         a = rec.analysis
@@ -597,7 +624,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def stream_track_audio(track_id: str) -> FileResponse:
         rec = studio.get_track(track_id)
         if rec is None or not rec.path.exists():
-            raise HTTPException(status_code=404, detail="Áudio da faixa não encontrado")
+            raise HTTPException(
+                status_code=404,
+                detail="O arquivo desta música não foi encontrado. Ele pode ter sido movido ou apagado.",
+            )
         return FileResponse(path=str(rec.path), filename=rec.filename)
 
     @app.get("/api/audio/artifact/{rel_path:path}")
@@ -608,14 +638,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=403, detail="Acesso negado") from exc
         if not target.exists() or not target.is_file():
-            raise HTTPException(status_code=404, detail="Artefato não encontrado")
+            raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
         return FileResponse(path=str(target), filename=target.name)
 
     @app.get("/api/audio/path")
     def stream_allowed_path(path: str = Query(...)) -> FileResponse:
         target = Path(path).resolve()
         if not studio.is_file_allowed(target) or not target.exists():
-            raise HTTPException(status_code=403, detail="Arquivo não autorizado ou inexistente")
+            raise HTTPException(status_code=403, detail="Este arquivo não existe ou o app não pode abri-lo.")
         return FileResponse(path=str(target), filename=target.name)
 
     # --- Endpoints de Planejamento AutoMix & MixPlan ---
@@ -632,14 +662,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         if len(selected) < 2:
             raise HTTPException(
                 status_code=400,
-                detail="Importe pelo menos 2 músicas para gerar um AutoMix automático.",
+                detail="Adicione pelo menos 2 músicas para criar um mix.",
             )
 
         def _run(job: Job) -> dict[str, Any]:
             studio.jobs.update(
                 job,
                 progress=0.12,
-                message=f"Sequenciando {len(selected)} faixas (arco={req.energy_arc}) e otimizando curvas DDSP...",
+                message=f"Escolhendo a ordem das {len(selected)} músicas e montando as transições…",
                 log=(
                     f"AutoMixPlanner iniciado: {len(selected)} faixas | "
                     f"arco={req.energy_arc} | DDSP={req.ddsp_steps} passos"
@@ -667,30 +697,170 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.plan = plan
             studio.plan_path = default_yaml
             studio.plan_base_dir = studio.workspace_dir
+            studio.last_review = None
             studio.transition_auditions.clear()
 
             for note in plan.notes:
                 studio.jobs.update(job, log=f"  • {note}")
-            studio.jobs.update(job, progress=0.98, message="Roteiro AutoMix otimizado com sucesso!")
-            return {"plan": _serialize_plan(studio)}
+
+            review_dict: dict[str, Any] | None = None
+            if req.auto_review:
+                studio.jobs.update(
+                    job,
+                    progress=0.58,
+                    message="A IA está revisando o mix…",
+                    log="Iniciando revisão automática LLM sobre o MixPlan gerado...",
+                )
+                analyses_map = {r.analysis.file: r.analysis for r in selected}
+                rev_step = [0]
+
+                def _rev_log(msg: str) -> None:
+                    rev_step[0] += 1
+                    frac = min(0.96, 0.60 + 0.04 * rev_step[0])
+                    studio.jobs.update(job, progress=frac, message=review_step(msg), log=msg)
+
+                rev_res = review_mix_plan(
+                    plan,
+                    analyses_map,
+                    options=ReviewOptions(
+                        model_id=req.review_model,
+                        api_key=req.review_api_key,
+                        max_turns=req.review_max_turns,
+                        ddsp_steps=req.ddsp_steps,
+                        allow_reorder=req.review_allow_reorder,
+                        allow_audio_audit=req.review_audio_audit,
+                        user_instructions=req.review_instructions,
+                        base_dir=studio.workspace_dir,
+                    ),
+                    progress=_rev_log,
+                    stem_cache_dir=studio.workspace_dir / "stems",
+                )
+                plan = rev_res.plan
+                save_mixplan(plan, default_yaml)
+                studio.plan = plan
+                review_dict = rev_res.to_dict()
+                studio.last_review = review_dict
+                studio.jobs.update(
+                    job,
+                    progress=0.98,
+                    message=review_done(
+                        rev_res.verdict,
+                        rev_res.score_before,
+                        rev_res.score_after,
+                        len(rev_res.changes),
+                        lead="Mix pronto e revisado pela IA",
+                    ),
+                )
+            else:
+                studio.jobs.update(
+                    job,
+                    progress=0.98,
+                    message=(
+                        f"Mix pronto: {plural(len(plan.tracks), 'música', 'músicas')} e "
+                        f"{plural(len(plan.transitions), 'transição', 'transições')}"
+                    ),
+                )
+            return {"plan": _serialize_plan(studio), "review": review_dict}
 
         job = studio.jobs.submit("auto_plan", _run)
+        return {"job_id": job.id}
+
+    def _collect_plan_analyses_from_studio() -> dict[str, Any]:
+        analyses_map: dict[str, Any] = {}
+        if studio.plan is None:
+            return analyses_map
+        for entry in studio.plan.tracks:
+            rec = studio.find_track_by_path(entry.file, studio.plan_base_dir)
+            if rec is not None:
+                analyses_map[entry.id] = rec.analysis
+                analyses_map[str(rec.path)] = rec.analysis
+        return analyses_map
+
+    @app.get("/api/plan/audit")
+    def audit_active_plan() -> dict[str, Any]:
+        """Executa auditoria determinística instantânea do roteiro ativo (sem chamar LLM)."""
+        if studio.plan is None:
+            raise HTTPException(status_code=400, detail="Ainda não há um mix para conferir.")
+        analyses_map = _collect_plan_analyses_from_studio()
+        audit = audit_mix_plan(studio.plan, analyses_map, base_dir=studio.plan_base_dir)
+        return audit.model_dump()
+
+    @app.post("/api/plan/review")
+    def review_active_plan(req: ReviewPlanRequest) -> dict[str, Any]:
+        """Executa revisão e correção automática do MixPlan ativo via LLM (Vercel AI Gateway)."""
+        if studio.plan is None:
+            raise HTTPException(status_code=400, detail="Crie um mix antes de pedir a revisão da IA.")
+
+        plan_snapshot = studio.plan
+        analyses_map = _collect_plan_analyses_from_studio()
+        base_dir = studio.plan_base_dir
+
+        def _run(job: Job) -> dict[str, Any]:
+            step_counter = [0]
+
+            def _progress(msg: str) -> None:
+                step_counter[0] += 1
+                frac = min(0.94, 0.08 + 0.06 * step_counter[0])
+                studio.jobs.update(job, progress=frac, message=review_step(msg), log=msg)
+
+            studio.jobs.update(
+                job,
+                progress=0.05,
+                message="Preparando a revisão com IA…",
+                log="Preparando auditoria espectral e ferramentas DJ para o agente LLM...",
+            )
+            rev = review_mix_plan(
+                plan_snapshot,
+                analyses_map,
+                options=ReviewOptions(
+                    model_id=req.model_id,
+                    api_key=req.api_key,
+                    max_turns=req.max_turns,
+                    ddsp_steps=req.ddsp_steps,
+                    allow_reorder=req.allow_reorder,
+                    allow_audio_audit=req.allow_audio_audit,
+                    include_diagnostic_image=req.include_diagnostic_image,
+                    user_instructions=req.user_instructions,
+                    base_dir=base_dir,
+                ),
+                progress=_progress,
+                stem_cache_dir=studio.workspace_dir / "stems",
+            )
+
+            studio.plan = rev.plan
+            studio.transition_auditions.clear()
+            dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+            save_mixplan(rev.plan, dest)
+            studio.plan_path = dest
+
+            review_data = rev.to_dict()
+            studio.last_review = review_data
+            studio.jobs.update(
+                job,
+                progress=1.0,
+                message=review_done(rev.verdict, rev.score_before, rev.score_after, len(rev.changes)),
+                log=f"✓ Roteiro atualizado salvo em {dest}",
+            )
+            return {"review": review_data, "plan": _serialize_plan(studio)}
+
+        job = studio.jobs.submit("review", _run)
         return {"job_id": job.id}
 
     @app.post("/api/plan/load")
     def load_plan_endpoint(req: LoadPlanRequest) -> dict[str, Any]:
         p = Path(req.path).expanduser().resolve()
         if not p.exists():
-            raise HTTPException(status_code=404, detail=f"Arquivo YAML não encontrado: {p}")
+            raise HTTPException(status_code=404, detail=f"Arquivo não encontrado: {p}")
         try:
             plan = load_mixplan(p)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Erro ao ler YAML: {exc}") from exc
+            raise HTTPException(status_code=400, detail=f"Não foi possível ler o arquivo: {exc}") from exc
 
         base_dir = p.parent.resolve()
         studio.plan = plan
         studio.plan_path = p
         studio.plan_base_dir = base_dir
+        studio.last_review = None
         studio.transition_auditions.clear()
 
         # Importa automaticamente as faixas referenciadas no plano se existirem no disco
@@ -712,7 +882,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     @app.post("/api/plan/save")
     def save_plan_endpoint(req: SavePlanRequest) -> dict[str, Any]:
         if studio.plan is None:
-            raise HTTPException(status_code=400, detail="Nenhum roteiro ativo para salvar.")
+            raise HTTPException(status_code=400, detail="Ainda não há um mix para salvar.")
         dest = (
             Path(req.path).expanduser().resolve()
             if req.path
@@ -736,7 +906,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 if tmp_path.exists():
                     tmp_path.unlink()
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"YAML inválido: {exc}") from exc
+            raise HTTPException(status_code=400, detail=f"O mix.yaml tem um erro: {exc}") from exc
 
         studio.plan = plan
         if studio.plan_path:
@@ -748,7 +918,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def update_plan_track(track_index: int, req: UpdateTrackEntryRequest) -> dict[str, Any]:
         plan = studio.plan
         if plan is None or not (0 <= track_index < len(plan.tracks)):
-            raise HTTPException(status_code=404, detail="Faixa do roteiro não encontrada")
+            raise HTTPException(status_code=404, detail="Essa música não está mais no mix.")
 
         old = plan.tracks[track_index]
         new_fx = tuple(EffectSpec.from_dict(f) for f in req.fx) if req.fx is not None else old.fx
@@ -788,7 +958,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         try:
             candidate.validate()
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=f"Essa mudança deixaria o mix inválido. Detalhe: {exc}",
+            ) from exc
 
         studio.plan = candidate
         studio.transition_auditions.pop(track_index, None)
@@ -801,10 +974,13 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def reorder_plan_tracks(req: ReorderTracksRequest) -> dict[str, Any]:
         plan = studio.plan
         if plan is None:
-            raise HTTPException(status_code=400, detail="Nenhum roteiro ativo")
+            raise HTTPException(status_code=400, detail="Ainda não há um mix.")
         by_id = {t.id: t for t in plan.tracks}
         if set(req.order) != set(by_id.keys()) or len(req.order) != len(plan.tracks):
-            raise HTTPException(status_code=400, detail="Lista de IDs inválida para reordenação")
+            raise HTTPException(
+                status_code=400,
+                detail="A nova ordem não bate com as músicas do mix. Recarregue a página e tente de novo.",
+            )
 
         reordered_tracks = [by_id[tid] for tid in req.order]
         # Preserva transições existentes para pares consecutivos mantidos; cria bass_swap para novos pares
@@ -852,7 +1028,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def update_transition(idx: int, req: UpdateTransitionRequest) -> dict[str, Any]:
         plan = studio.plan
         if plan is None or not (0 <= idx < len(plan.transitions)):
-            raise HTTPException(status_code=404, detail="Transição não encontrada")
+            raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
 
         old = plan.transitions[idx]
         style = req.style if req.style is not None else old.style
@@ -879,7 +1055,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         if beats > max_beats:
             raise HTTPException(
                 status_code=400,
-                detail=f"Duração ({beats} batidas) excede o espaço útil das faixas (máx {max_beats} batidas).",
+                detail=(
+                    f"Uma transição de {beats} batidas não cabe nessas músicas. "
+                    f"O máximo aqui é {max_beats} batidas."
+                ),
             )
 
         metrics = _evaluate_transition_metrics(studio, plan, idx, curves, style, beats)
@@ -903,7 +1082,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         try:
             candidate.validate()
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=400,
+                detail=f"Essa mudança deixaria o mix inválido. Detalhe: {exc}",
+            ) from exc
 
         studio.plan = candidate
         studio.transition_auditions.pop(idx, None)
@@ -915,7 +1097,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def optimize_single_transition(idx: int, req: OptimizeTransitionRequest) -> dict[str, Any]:
         plan = studio.plan
         if plan is None or not (0 <= idx < len(plan.transitions)):
-            raise HTTPException(status_code=404, detail="Transição não encontrada")
+            raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
 
         old = plan.transitions[idx]
         tr_a = plan.tracks[idx]
@@ -923,7 +1105,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         rec_a = studio.find_track_by_path(tr_a.file, studio.plan_base_dir)
         rec_b = studio.find_track_by_path(tr_b.file, studio.plan_base_dir)
         if rec_a is None or rec_b is None:
-            raise HTTPException(status_code=400, detail="Análises espectrais das faixas A/B não carregadas.")
+            raise HTTPException(
+                status_code=400,
+                detail="As análises dessas duas músicas não foram encontradas. Analise as músicas de novo.",
+            )
 
         style = req.style or old.style
         ka = rec_a.analysis.key.transpose(tr_a.pitch_shift_semitones)
@@ -970,7 +1155,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         """Renderiza apenas 1 transição com margem de entrada/saída (~3s) + espectrograma Mel para audição imediata."""
         plan = studio.plan
         if plan is None or not (0 <= idx < len(plan.transitions)):
-            raise HTTPException(status_code=404, detail="Transição não encontrada")
+            raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
 
         sr = plan.master.sample_rate
         target_lufs = plan.master.target_lufs
@@ -1076,7 +1261,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def render_full_mix(req: RenderMixRequest) -> dict[str, Any]:
         plan = studio.plan
         if plan is None:
-            raise HTTPException(status_code=400, detail="Nenhum roteiro ativo para renderizar.")
+            raise HTTPException(status_code=400, detail="Crie um mix antes de exportar.")
 
         if req.target_lufs is not None or req.true_peak_db is not None:
             plan.master = MasterConfig(
@@ -1091,11 +1276,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         def _run(job: Job) -> dict[str, Any]:
             step_counter = [0]
             est_steps = len(plan.tracks) + len(plan.transitions) + 2
+            track_ids = [t.id for t in plan.tracks]
 
             def _progress(msg: str) -> None:
                 step_counter[0] += 1
                 frac = min(0.88, step_counter[0] / max(1, est_steps))
-                studio.jobs.update(job, progress=frac, message=msg, log=msg)
+                studio.jobs.update(job, progress=frac, message=render_step(msg, track_ids), log=msg)
 
             res = render_mix(
                 plan,
@@ -1122,7 +1308,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             preview_url = None
             diagnostic_url = None
             if req.include_preview:
-                studio.jobs.update(job, progress=0.92, message="Gerando prévia das viradas e folha espectral...")
+                studio.jobs.update(job, progress=0.92, message="Preparando a prévia das transições…")
                 prev_audio = extract_transitions_preview_audio(res, margin_seconds=3.5)
                 prev_wav = studio.workspace_dir / "previews" / f"set_preview_{ts}.wav"
                 save_audio(prev_audio, res.sr, prev_wav)
@@ -1153,8 +1339,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.jobs.update(
                 job,
                 progress=1.0,
-                message=f"Mix masterizado pronto! {res.lufs:.1f} LUFS | {res.true_peak_db:.1f} dBTP",
-                log=f"✓ Exportado em {exported_path}",
+                message=f"Mix exportado ({format_duration(res.duration_seconds)})",
+                log=f"✓ Exportado em {exported_path} | {res.lufs:.1f} LUFS | {res.true_peak_db:.1f} dBTP",
             )
             return render_info
 
@@ -1167,7 +1353,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def fx_preview(req: FxPreviewRequest) -> dict[str, Any]:
         rec = studio.get_track(req.track_id)
         if rec is None:
-            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+            raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
         if req.kind not in EFFECT_KINDS:
             raise HTTPException(status_code=400, detail=f"Efeito desconhecido: {req.kind}")
 
@@ -1224,10 +1410,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def fx_apply_to_plan(req: FxApplyToPlanRequest) -> dict[str, Any]:
         plan = studio.plan
         if plan is None:
-            raise HTTPException(status_code=400, detail="Gere um AutoMix primeiro para anexar FX ao roteiro.")
+            raise HTTPException(status_code=400, detail="Crie um mix antes de adicionar efeitos a ele.")
         rec = studio.get_track(req.track_id)
         if rec is None:
-            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+            raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
 
         spec = EffectSpec(
             kind=req.kind,  # type: ignore[arg-type]
@@ -1242,7 +1428,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 matched_idx = idx
                 break
         if matched_idx is None:
-            raise HTTPException(status_code=400, detail="Esta faixa não está no roteiro AutoMix ativo.")
+            raise HTTPException(status_code=400, detail="Esta música não faz parte do mix atual.")
 
         old = plan.tracks[matched_idx]
         plan.tracks[matched_idx] = TrackEntry(
@@ -1259,7 +1445,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def fx_export(req: FxExportRequest) -> dict[str, Any]:
         rec = studio.get_track(req.track_id)
         if rec is None:
-            raise HTTPException(status_code=404, detail="Faixa não encontrada")
+            raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
 
         sr = 44100
         audio, _ = load_audio(rec.path, sr=sr)
@@ -1331,7 +1517,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         if not selected:
             raise HTTPException(
                 status_code=400,
-                detail="Importe pelo menos 1 música analisada para treinar a rede neural.",
+                detail="Adicione pelo menos 1 música para treinar o modelo.",
             )
 
         out_name = Path(req.output_name).name
@@ -1345,7 +1531,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.jobs.update(
                 job,
                 progress=0.05,
-                message=f"Preparando {req.n_pairs} pares DDSP de {len(selected)} faixas...",
+                message=f"Preparando exemplos de treino com {plural(len(selected), 'música', 'músicas')}…",
                 log=(
                     f"Treinando TransitionPolicyNet ({req.epochs} épocas, "
                     f"{req.n_pairs} pares, lr={req.lr}, device={req.device})"
@@ -1361,7 +1547,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 studio.jobs.update(
                     job,
                     progress=0.08 + 0.90 * (ep / max(1, total_ep)),
-                    message=f"Época {ep}/{total_ep} — Loss: {loss:.4f} | Estilo: {acc * 100:.1f}%",
+                    message=f"Treinando: rodada {ep} de {total_ep} · acerto de estilo {acc * 100:.0f}%",
                     log=ep_log if should_log else None,
                     extra={"history": list(history)},
                 )
@@ -1379,11 +1565,11 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             acc_pct = report.style_accuracy * 100.0
             studio.jobs.update(
                 job,
-                message=(
-                    f"Modelo treinado! Loss {report.initial_loss:.3f} → "
-                    f"{report.final_loss:.3f} ({acc_pct:.1f}%)"
+                message=f"Modelo treinado: acerta o estilo em {acc_pct:.0f}% dos exemplos",
+                log=(
+                    f"✓ Checkpoint salvo em: {out_path} | loss {report.initial_loss:.3f} → "
+                    f"{report.final_loss:.3f} | style_acc {acc_pct:.1f}%"
                 ),
-                log=f"✓ Checkpoint salvo em: {out_path}",
             )
             return {
                 "epochs": report.epochs,

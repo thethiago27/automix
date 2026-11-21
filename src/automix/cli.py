@@ -2,7 +2,8 @@
 
 Comandos:
 - `automix analyze <faixas_ou_pasta>`: analisa BPM, Camelot, LUFS, drop, seções e salva `.analysis.json`
-- `automix auto <faixas_ou_pasta>`: analisa, sequencia, otimiza transições com ML/DDSP e gera `mix.yaml`
+- `automix auto <faixas_ou_pasta>`: analisa, sequencia, otimiza com ML/DDSP (com `--review` opcional) e gera `mix.yaml`
+- `automix review <mix.yaml>`: revisa automaticamente o mix.yaml com LLM via Vercel AI Gateway e corrige problemas
 - `automix render <mix.yaml>`: renderiza o set completo masterizado (WAV/FLAC/MP3)
 - `automix preview <mix.yaml>`: gera áudio só das transições + painel espectral PNG
 - `automix fx <musica>`: aplica efeito DJ sincronizado ao BPM em uma música
@@ -13,6 +14,7 @@ Comandos:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -24,6 +26,13 @@ from .io import load_mixplan, save_analysis, save_mixplan
 from .ml import train_policy_net
 from .planner import AutoMixPlanner, PlanOptions
 from .render import analyze_or_load, render_mix, render_preview, save_audio
+from .reviewer import (
+    DEFAULT_REVIEW_MODEL,
+    ReviewOptions,
+    audit_mix_plan,
+    load_plan_analyses,
+    review_mix_plan,
+)
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aiff", ".aif"}
 
@@ -107,6 +116,26 @@ def cmd_auto(args: argparse.Namespace) -> int:
     for note in plan.notes:
         print(f"  • {note}")
 
+    if args.review:
+        print("\nIniciando revisão automática com LLM via Vercel AI Gateway...")
+        analyses_by_file = {a.file: a for a in analyses}
+        rev_opts = ReviewOptions(
+            model_id=args.review_model,
+            api_key=args.review_api_key,
+            max_turns=args.review_max_turns,
+            ddsp_steps=args.ddsp_steps,
+            allow_reorder=not args.no_review_reorder,
+            allow_audio_audit=args.review_audio_audit,
+            include_diagnostic_image=args.review_diagnostic_image,
+            user_instructions=args.review_instructions,
+            base_dir=out_yaml.parent.resolve(),
+        )
+        rev = review_mix_plan(plan, analyses_by_file, options=rev_opts, progress=print)
+        plan = rev.plan
+        save_mixplan(plan, out_yaml)
+        _print_review_summary(rev)
+        print(f"Roteiro revisado salvo em: {out_yaml}")
+
     if args.render:
         out_audio = Path(args.render) if isinstance(args.render, str) else out_yaml.with_suffix(".wav")
         res = render_mix(plan, base_dir=out_yaml.parent.resolve(), progress=print)
@@ -121,6 +150,95 @@ def cmd_auto(args: argparse.Namespace) -> int:
         prev_png = out_yaml.with_name(f"{out_yaml.stem}_preview.png")
         a_out, p_out, _ = render_preview(
             plan, base_dir=out_yaml.parent.resolve(), output_audio=prev_wav, output_png=prev_png,
+        )
+        print(f"Prévia das transições: {a_out} | Diagnóstico visual: {p_out}")
+
+    return 0
+
+
+def _print_review_summary(rev) -> None:
+    print(
+        f"\n=== Relatório LLM Review ({rev.model_id}) ===\n"
+        f"Veredito: {rev.verdict.upper()} | Score: {rev.score_before:.1f} → {rev.score_after:.1f}/100 "
+        f"({rev.score_delta:+.1f}) | Turnos: {rev.turns_used}"
+    )
+    print(f"Resumo: {rev.summary}")
+    if rev.changes:
+        print(f"Correções aplicadas ({len(rev.changes)}):")
+        for ch in rev.changes:
+            print(f"  {ch.step}. [{ch.target}] {ch.summary} ({ch.score_before:.1f}→{ch.score_after:.1f}) — {ch.reason}")
+    if rev.remaining_recommendations:
+        print("Recomendações opcionais:")
+        for rec in rev.remaining_recommendations:
+            print(f"  • {rec}")
+    if rev.usage.get("total_tokens"):
+        print(
+            f"Tokens AI Gateway: {rev.usage['input_tokens']} in / "
+            f"{rev.usage['output_tokens']} out ({rev.usage['total_tokens']} total)"
+        )
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    plan_path = Path(args.plan)
+    plan = load_mixplan(plan_path)
+    base_dir = plan_path.parent.resolve()
+    analyses = load_plan_analyses(plan, base_dir=base_dir, prefer_neural_beats=not args.no_neural)
+
+    if args.audit_only:
+        audit = audit_mix_plan(plan, analyses, base_dir=base_dir)
+        print(
+            f"Auditoria determinística ({plan_path.name}): score {audit.overall_score:.1f}/100 | "
+            f"{audit.critical_count} críticos, {audit.warning_count} avisos, {audit.info_count} infos"
+        )
+        for iss in audit.issues:
+            print(f"  [{iss.severity.upper()}] ({iss.target}) {iss.code}: {iss.message}")
+            if iss.suggestion:
+                print(f"     → {iss.suggestion}")
+        if args.json_report:
+            Path(args.json_report).write_text(
+                json.dumps(audit.model_dump(), ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            print(f"Relatório JSON salvo em: {args.json_report}")
+        return 0
+
+    opts = ReviewOptions(
+        model_id=args.model,
+        api_key=args.api_key,
+        max_turns=args.max_turns,
+        ddsp_steps=args.ddsp_steps,
+        allow_reorder=not args.no_reorder,
+        allow_audio_audit=not args.no_audio_audit,
+        include_diagnostic_image=args.diagnostic_image,
+        user_instructions=args.instructions,
+        base_dir=base_dir,
+    )
+    rev = review_mix_plan(plan, analyses, options=opts, progress=print)
+    _print_review_summary(rev)
+
+    out_yaml = Path(args.output) if args.output else plan_path
+    save_mixplan(rev.plan, out_yaml)
+    print(f"Roteiro revisado salvo em: {out_yaml}")
+
+    if args.json_report:
+        Path(args.json_report).write_text(
+            json.dumps(rev.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        print(f"Relatório JSON salvo em: {args.json_report}")
+
+    if args.render:
+        out_audio = Path(args.render) if isinstance(args.render, str) else out_yaml.with_suffix(".wav")
+        res = render_mix(rev.plan, base_dir=out_yaml.parent.resolve(), progress=print)
+        save_audio(res.audio, res.sr, out_audio)
+        print(
+            f"Mix renderizado: {out_audio} "
+            f"({res.duration_seconds:.1f}s | {res.lufs:.1f} LUFS | {res.true_peak_db:.1f} dBTP)"
+        )
+
+    if args.preview:
+        prev_wav = out_yaml.with_name(f"{out_yaml.stem}_preview.wav")
+        prev_png = out_yaml.with_name(f"{out_yaml.stem}_preview.png")
+        a_out, p_out, _ = render_preview(
+            rev.plan, base_dir=out_yaml.parent.resolve(), output_audio=prev_wav, output_png=prev_png,
         )
         print(f"Prévia das transições: {a_out} | Diagnóstico visual: {p_out}")
 
@@ -271,9 +389,51 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--no-fx", action="store_true", help="não agenda efeitos DJ solo nos risers")
     au.add_argument("--no-neural", action="store_true", help="usa detector de batidas librosa")
     au.add_argument("--reanalyze", action="store_true", help="ignora .analysis.json em cache")
+    au.add_argument("--review", action="store_true",
+                    help="executa revisão e correção automática com LLM via Vercel AI Gateway antes de renderizar")
+    au.add_argument("--review-model", default=None,
+                    help=f"modelo no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
+    au.add_argument("--review-api-key", default=None,
+                    help="chave AI_GATEWAY_API_KEY (opcional; usa variável de ambiente por padrão)")
+    au.add_argument("--review-instructions", default=None,
+                    help="instruções criativas extras para o revisor LLM (ex.: 'viradas curtas de club')")
+    au.add_argument("--review-max-turns", type=int, default=10, help="máximo de turnos agênticos da revisão LLM")
+    au.add_argument("--review-audio-audit", action="store_true",
+                    help="permite ao LLM renderizar transições para auditar fisicamente o áudio DSP")
+    au.add_argument("--review-diagnostic-image", action="store_true",
+                    help="anexa folha diagnóstica espectral PNG para revisão multimodal")
+    au.add_argument("--no-review-reorder", action="store_true", help="impede o LLM de reordenar o setlist")
     au.add_argument("--render", nargs="?", const=True, help="já renderiza o mix (opcional: caminho do arquivo)")
     au.add_argument("--preview", action="store_true", help="gera também prévia das transições + gráfico PNG")
     au.set_defaults(func=cmd_auto)
+
+    # review
+    rv = sub.add_parser(
+        "review",
+        help="revisa automaticamente um mix.yaml com LLM (Vercel AI Gateway) e corrige problemas",
+    )
+    rv.add_argument("plan", help="arquivo mix.yaml gerado pelo motor")
+    rv.add_argument("-o", "--output", help="caminho de saída do YAML corrigido (padrão: sobrescreve o original)")
+    rv.add_argument("--model", default=None, help=f"modelo no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
+    rv.add_argument("--api-key", default=None, help="chave AI_GATEWAY_API_KEY (padrão: env AI_GATEWAY_API_KEY)")
+    rv.add_argument("--instructions", default=None, help="instruções criativas opcionais para a revisão")
+    rv.add_argument("--max-turns", type=int, default=10, help="limite de turnos do agente revisor")
+    rv.add_argument("--ddsp-steps", type=int, default=120, help="iterações DDSP ao re-otimizar transições")
+    rv.add_argument("--no-reorder", action="store_true", help="não permite reordenar faixas do setlist")
+    rv.add_argument(
+        "--no-audio-audit", action="store_true", help="desativa ferramenta de auditoria física de áudio DSP",
+    )
+    rv.add_argument(
+        "--diagnostic-image", action="store_true", help="envia PNG espectral das viradas ao modelo (multimodal)",
+    )
+    rv.add_argument(
+        "--audit-only", action="store_true", help="executa apenas a auditoria objetiva local sem chamar LLM",
+    )
+    rv.add_argument("--json-report", help="salva relatório detalhado da auditoria/revisão em JSON")
+    rv.add_argument("--no-neural", action="store_true", help="usa librosa se precisar analisar faixas sem cache")
+    rv.add_argument("--render", nargs="?", const=True, help="renderiza o set após revisar (opcional: caminho de saída)")
+    rv.add_argument("--preview", action="store_true", help="gera prévia das viradas + PNG após revisar")
+    rv.set_defaults(func=cmd_review)
 
     # render
     r = sub.add_parser("render", help="renderiza o áudio final masterizado a partir de um mix.yaml")

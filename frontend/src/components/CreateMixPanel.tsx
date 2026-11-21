@@ -1,0 +1,349 @@
+import { useEffect, useState } from 'react';
+import { ArrowRight, RotateCcw, Sparkles } from 'lucide-react';
+import type { EnergyArc, LlmReviewHealth, ModelInfo } from '../types/studio';
+import { ENERGY_ARCS } from '../utils/music';
+import { Button, Disclosure, FieldLabel, Segmented, Switch, inputClass } from './ui';
+
+export interface CreateMixOptions {
+  energy_arc: EnergyArc;
+  target_lufs: number;
+  transition_beats: number | null;
+  allow_pitch_shift: boolean;
+  use_stems: boolean;
+  add_track_fx: boolean;
+  ddsp_steps: number;
+  model_path: string | null;
+  auto_review: boolean;
+  review_model: string | null;
+  review_api_key: string | null;
+  review_instructions: string | null;
+}
+
+interface CreateMixPanelProps {
+  trackCount: number;
+  hasPlan: boolean;
+  /** Músicas da biblioteca que não estão no mix atual. */
+  missingFromPlan: number;
+  planTrackCount: number;
+  isBusy: boolean;
+  models: ModelInfo[];
+  activeModelPath: string | null;
+  llmHealth?: LlmReviewHealth;
+  onSubmit: (opts: CreateMixOptions) => void;
+  onGoToMix: () => void;
+}
+
+export function CreateMixPanel({
+  trackCount,
+  hasPlan,
+  missingFromPlan,
+  planTrackCount,
+  isBusy,
+  models,
+  activeModelPath,
+  llmHealth,
+  onSubmit,
+  onGoToMix,
+}: CreateMixPanelProps) {
+  const [arc, setArc] = useState<EnergyArc>('warmup_peak_cooldown');
+  const [beats, setBeats] = useState<number | null>(null);
+  const [targetLufs, setTargetLufs] = useState(-14.0);
+  const [ddspSteps, setDdspSteps] = useState(110);
+  const [allowPitchShift, setAllowPitchShift] = useState(true);
+  const [useStems, setUseStems] = useState(false);
+  const [addTrackFx, setAddTrackFx] = useState(true);
+  const [modelPath, setModelPath] = useState<string | null>(activeModelPath);
+  const [autoReview, setAutoReview] = useState(false);
+  const [reviewModel, setReviewModel] = useState<string>(llmHealth?.default_model ?? 'anthropic/claude-sonnet-4.5');
+  const [reviewApiKey, setReviewApiKey] = useState('');
+  const [reviewInstructions, setReviewInstructions] = useState('');
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => setModelPath(activeModelPath), [activeModelPath]);
+  useEffect(() => {
+    if (llmHealth?.default_model) setReviewModel(llmHealth.default_model);
+  }, [llmHealth?.default_model]);
+
+  const reviewReady = !autoReview || Boolean(llmHealth?.configured || reviewApiKey.trim().length > 0);
+  const canCreate = trackCount >= 2 && !isBusy && reviewReady;
+  const llmAvailable = llmHealth?.available ?? false;
+
+  const submit = () => {
+    onSubmit({
+      energy_arc: arc,
+      target_lufs: targetLufs,
+      transition_beats: beats,
+      allow_pitch_shift: allowPitchShift,
+      use_stems: useStems,
+      add_track_fx: addTrackFx,
+      ddsp_steps: ddspSteps,
+      model_path: modelPath,
+      auto_review: autoReview,
+      review_model: autoReview ? reviewModel : null,
+      review_api_key: autoReview && reviewApiKey.trim() ? reviewApiKey.trim() : null,
+      review_instructions: autoReview && reviewInstructions.trim() ? reviewInstructions.trim() : null,
+    });
+  };
+
+  if (hasPlan && !editing) {
+    return (
+      <section aria-labelledby="create-mix-title" className="studio-panel rounded-xl p-5">
+        <h2 id="create-mix-title" className="text-base font-semibold text-fg tracking-[-0.01em]">
+          Mix pronto
+        </h2>
+        <p className="mt-1 text-[13px] text-muted leading-relaxed">
+          {planTrackCount} músicas no mix.{' '}
+          {missingFromPlan > 0
+            ? `${missingFromPlan} ${missingFromPlan === 1 ? 'música nova ainda não entrou' : 'músicas novas ainda não entraram'}. Refaça o mix para incluir.`
+            : 'Ouça e ajuste as transições na próxima etapa.'}
+        </p>
+        <div className="mt-4 space-y-2">
+          <Button variant="primary" size="lg" className="w-full" onClick={onGoToMix} icon={<ArrowRight className="w-4 h-4" />}>
+            Ver o mix
+          </Button>
+          <Button
+            variant={missingFromPlan > 0 ? 'secondary' : 'ghost'}
+            size="lg"
+            className="w-full"
+            disabled={isBusy}
+            onClick={() => setEditing(true)}
+            icon={<RotateCcw className="w-4 h-4" />}
+          >
+            Refazer o mix
+          </Button>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section aria-labelledby="create-mix-title" className="studio-panel rounded-xl p-5">
+      <h2 id="create-mix-title" className="text-base font-semibold text-fg tracking-[-0.01em]">
+        {hasPlan ? 'Refazer o mix' : 'Criar o mix'}
+      </h2>
+      <p className="mt-1 text-[13px] text-muted leading-relaxed">
+        O AutoMix escolhe a ordem, onde cada música entra e sai, e como fazer cada transição.
+      </p>
+
+      {/* Energia */}
+      <fieldset className="mt-5">
+        <legend className="text-xs font-medium text-muted mb-2">Energia do set</legend>
+        <div role="radiogroup" aria-label="Energia do set" className="space-y-1">
+          {ENERGY_ARCS.map((item) => {
+            const active = arc === item.value;
+            const pts = item.curve
+              .map((v, i) => `${(i / (item.curve.length - 1)) * 44 + 2},${20 - v * 16}`)
+              .join(' ');
+            return (
+              <button
+                key={item.value}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => setArc(item.value)}
+                className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg border text-left transition-colors duration-150 cursor-pointer ${
+                  active ? 'bg-accent-soft border-accent/50' : 'border-transparent hover:bg-raised'
+                }`}
+              >
+                <svg viewBox="0 0 48 24" className="w-10 h-5 shrink-0" aria-hidden>
+                  <polyline
+                    fill="none"
+                    stroke={active ? 'var(--color-accent)' : 'var(--color-subtle)'}
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={pts}
+                  />
+                </svg>
+                <span className="min-w-0">
+                  <span className={`block text-[13px] font-medium ${active ? 'text-fg' : 'text-fg/90'}`}>{item.title}</span>
+                  <span className="block text-xs text-subtle leading-snug">{item.desc}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      {/* Duração das transições */}
+      <div className="mt-5">
+        <FieldLabel>Duração das transições</FieldLabel>
+        <Segmented
+          label="Duração das transições"
+          value={beats}
+          onChange={setBeats}
+          className="w-full"
+          options={[
+            { value: null, label: 'Auto', title: 'O AutoMix escolhe para cada transição' },
+            { value: 8, label: '8', title: '8 batidas (2 compassos)' },
+            { value: 16, label: '16', title: '16 batidas (4 compassos)' },
+            { value: 24, label: '24', title: '24 batidas (6 compassos)' },
+            { value: 32, label: '32', title: '32 batidas (8 compassos)' },
+          ]}
+        />
+        <p className="mt-1.5 text-xs text-subtle">Em batidas. Auto escolhe o melhor para cada par.</p>
+      </div>
+
+      <Disclosure title="Opções avançadas" className="mt-4 border-t border-line pt-2">
+        <div className="space-y-5">
+          <div>
+            <FieldLabel value={`${targetLufs.toFixed(1)} LUFS`}>Volume final</FieldLabel>
+            <input
+              type="range"
+              min={-18}
+              max={-8}
+              step={0.5}
+              value={targetLufs}
+              aria-label="Volume final em LUFS"
+              onChange={(e) => setTargetLufs(parseFloat(e.target.value))}
+              className="studio-slider w-full"
+            />
+            <p className="mt-1.5 text-xs text-subtle">−14 é o padrão de streaming. Mais perto de 0 = mais alto.</p>
+          </div>
+
+          <div>
+            <FieldLabel value={`${ddspSteps} passos`}>Refinamento das transições</FieldLabel>
+            <input
+              type="range"
+              min={40}
+              max={240}
+              step={20}
+              value={ddspSteps}
+              aria-label="Passos de otimização das transições"
+              onChange={(e) => setDdspSteps(parseInt(e.target.value, 10))}
+              className="studio-slider w-full"
+            />
+            <p className="mt-1.5 text-xs text-subtle">Mais passos deixam as transições mais limpas, mas demoram mais.</p>
+          </div>
+
+          <div className="divide-y divide-line">
+            <Switch
+              checked={allowPitchShift}
+              onChange={setAllowPitchShift}
+              label="Ajustar o tom para combinar"
+              hint="Sobe ou desce até 1 semitom quando as tonalidades não combinam."
+            />
+            <Switch
+              checked={addTrackFx}
+              onChange={setAddTrackFx}
+              label="Efeitos antes dos drops"
+              hint="Repetição de batida e filtro nos trechos de subida."
+            />
+            <Switch
+              checked={useStems}
+              onChange={setUseStems}
+              label="Separar voz e bateria"
+              hint="Evita vozes atropeladas. Bem mais lento."
+            />
+          </div>
+
+          <div>
+            <FieldLabel htmlFor="mix-model">Modelo</FieldLabel>
+            <select
+              id="mix-model"
+              value={modelPath ?? ''}
+              onChange={(e) => setModelPath(e.target.value || null)}
+              className={inputClass}
+            >
+              <option value="">Padrão (não precisa de treino)</option>
+              {models.map((m) => (
+                <option key={m.path} value={m.path}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {llmAvailable && (
+            <div>
+              <Switch
+                checked={autoReview}
+                onChange={setAutoReview}
+                label="Revisar com IA ao terminar"
+                hint={
+                  llmHealth?.configured
+                    ? 'Um modelo de linguagem confere e corrige o mix logo depois de criado.'
+                    : `Precisa da variável ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'} configurada.`
+                }
+              />
+              {autoReview && (
+                <div className="mt-2 space-y-2">
+                  <select
+                    value={reviewModel}
+                    aria-label="Modelo de linguagem da revisão"
+                    onChange={(e) => setReviewModel(e.target.value)}
+                    className={inputClass}
+                  >
+                    {(llmHealth?.suggested_models ?? []).map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                  {!llmHealth?.configured && (
+                    <input
+                      type="password"
+                      value={reviewApiKey}
+                      onChange={(e) => setReviewApiKey(e.target.value)}
+                      placeholder={`Chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'} (vck_…)`}
+                      aria-label={`Chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'}`}
+                      className={`${inputClass} font-mono-studio`}
+                    />
+                  )}
+                  <input
+                    type="text"
+                    value={reviewInstructions}
+                    onChange={(e) => setReviewInstructions(e.target.value)}
+                    placeholder="Pedido opcional (ex.: transições mais suaves)"
+                    aria-label="Pedido para a revisão"
+                    className={inputClass}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Disclosure>
+
+      <div className="mt-5 pt-4 border-t border-line space-y-2">
+        {hasPlan ? (
+          <>
+            <Button
+              variant="primary"
+              size="lg"
+              className="w-full"
+              disabled={!canCreate}
+              onClick={() => {
+                submit();
+                setEditing(false);
+              }}
+              icon={<Sparkles className="w-4 h-4" />}
+            >
+              Refazer com {trackCount} músicas
+            </Button>
+            <Button variant="ghost" size="lg" className="w-full" onClick={() => setEditing(false)}>
+              Cancelar
+            </Button>
+            <p className="text-xs text-subtle text-center">O mix atual será substituído.</p>
+          </>
+        ) : (
+          <>
+            <Button
+              variant="primary"
+              size="lg"
+              className="w-full"
+              disabled={!canCreate}
+              onClick={submit}
+              icon={<Sparkles className="w-4 h-4" />}
+            >
+              Criar mix com {trackCount} {trackCount === 1 ? 'música' : 'músicas'}
+            </Button>
+            {trackCount < 2 && (
+              <p className="text-xs text-subtle text-center">Adicione pelo menos 2 músicas.</p>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}

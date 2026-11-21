@@ -23,6 +23,10 @@ automix auto musicas/ --render set_final.wav --preview
   - **Differentiable DJ Mixer em PyTorch**: otimiza por gradiente (zero-shot, funciona imediatamente em qualquer par de músicas!) as curvas contínuas de fader, EQ 3 bandas e filtro minimizando uma **função de perda psicoacústica** (continuidade de loudness, **zero choque de grave / Bass Swap**, **zero choque vocal**, mascaramento espectral ponderado pela distância harmônica **Tonnetz** e suavidade dos faders).
   - **`TransitionPolicyNet` (`1D-ResNet + BiGRU`)**: rede neural treinável (`automix train`) em modo *self-supervised* diretamente através do mixer diferenciável para classificar estilos de transição e prever curvas em milissegundos.
   - **Suporte a Stems (`drums`, `bass`, `vocals`, `other`)**: integra `demucs-mlx` (nativo Apple Silicon M4), `demucs` (PyTorch) e um separador DSP aditivo exato como fallback offline.
+- **Revisão e Correção Automática com LLM (`automix review` / `--review`)**:
+  - Agente revisor construído com o **AI SDK for Python (`ai`)** roteando nativamente via **Vercel AI Gateway** (`anthropic/claude-sonnet-4.5`, `openai/gpt-5`, `google/gemini-2.5-pro`, etc.);
+  - Audita o roteiro gerado (choque de graves, choque vocal, compatibilidade Camelot/Tonnetz, alinhamento de compassos/frases, duração solo, coerência estilo ↔ FX e arco de energia);
+  - Usa ferramentas reais de estúdio DJ (`@ai.tool`) para ajustar estilos, ativar stems, alinhar cues/pitch, reordenar o setlist, **re-otimizar as curvas DDSP** automaticamente e até **auditar fisicamente o áudio DSP renderizado** (dips/surges de volume, pico `<250 Hz`, sync de kick e coerência de emendas), revertendo qualquer tentativa que não melhore o resultado.
 - **Engenharia de Som (DSP) de estúdio**:
   - **Beatmatching com rampa contínua de BPM (`TempoRamp`)**: integração analítica exata de fase (curva linear e S-curve via substituição de Weierstrass com duração exata $T = 60N/\sqrt{B_0 B_1}$) + Rubber Band R3 (`pedalboard.time_stretch`) + **alinhamento sub-milissegundo do kick** via correlação cruzada `< 150 Hz`;
   - **Isolador EQ de 3 bandas Linkwitz-Riley LR4 (24 dB/oitava) + compensação All-Pass**: reconstrução plana de $0.00\text{ dB}$ de 20 Hz a 20 kHz sem *comb filtering*;
@@ -34,7 +38,11 @@ automix auto musicas/ --render set_final.wav --preview
 
 ## Instalação
 
-Requer **Python 3.11+** (recomendado com [`uv`](https://docs.astral.sh/uv/)) e `ffmpeg` opcional para exportar MP3/M4A.
+Requer **Python 3.12+** (recomendado com [`uv`](https://docs.astral.sh/uv/)) e `ffmpeg` opcional para exportar MP3/M4A. Para revisão automática com LLM, configure sua chave do [Vercel AI Gateway](https://vercel.com/docs/ai-gateway/sdks-and-apis/ai-sdk-python):
+
+```bash
+export AI_GATEWAY_API_KEY="sua_chave_vercel_ai_gateway"
+```
 
 ```bash
 uv venv --python 3.12
@@ -52,7 +60,8 @@ uv pip install -e ".[sota]"
 | Comando | O que faz |
 |---|---|
 | `automix analyze musicas/` | Analisa BPM, Camelot, LUFS, drop, seções e salva `<faixa>.analysis.json` |
-| `automix auto musicas/ --render --preview` | Sequencia, otimiza transições com ML/DDSP, salva `mix.yaml`, renderiza áudio e prévia visual |
+| `automix auto musicas/ --review --render --preview` | Sequencia, otimiza com DDSP, **revisa e corrige com LLM (Vercel AI Gateway)** e renderiza |
+| `automix review mix.yaml` | Audita e corrige automaticamente um `mix.yaml` existente via LLM (use `--audit-only` para auditoria local) |
 | `automix render mix.yaml -o set.wav` | Renderiza o set completo masterizado (`.wav`, `.flac`, `.mp3`, `.m4a`) |
 | `automix preview mix.yaml` | Gera áudio curto só das viradas (`mix_preview.wav`) + gráfico espectral e curvas (`mix_preview.png`) |
 | `automix fx musica.mp3 --effect beat_repeat` | Aplica um efeito DJ sincronizado ao BPM em uma música individual |
@@ -90,6 +99,7 @@ Espelhando a separação limpa do `reelbeat`:
 | `src/automix/analysis/` | Análise espectral, `beat_this`/`librosa`, SSM + Novidade de Foote, estimativa tonal e separação de stems (`demucs-mlx`/`demucs`/DSP) |
 | `src/automix/ml/` | PyTorch `DifferentiableDJMixer`, `PsychoacousticMixLoss`, otimizador DDSP zero-shot, `TransitionPolicyNet` e trainer *self-supervised* |
 | `src/automix/planner/` | Sequenciador em grafo (Held-Karp / 2-opt), seletor de pares `(cue_out, cue_in)` e `AutoMixPlanner` |
+| `src/automix/reviewer/` | Auditor determinístico + Agente Revisor LLM via `ai-sdk-python` & Vercel AI Gateway com ferramentas DJ reais |
 | `src/automix/render/` | Renderizador multi-faixa com micro-crossfades de emenda, prévia das viradas e painel diagnóstico PNG |
 | `src/automix/io/` | Serialização JSON/YAML |
 | `src/automix/gui/` | AutoMix Studio GUI: servidor FastAPI, streaming de áudio Range, waveforms RGB 3-bandas e launcher nativo `pywebview` |

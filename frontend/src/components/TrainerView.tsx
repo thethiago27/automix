@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { Brain, CheckCircle2, Cpu, Loader2, Play, Sparkles } from 'lucide-react';
+import { Brain, CheckCircle2, Play } from 'lucide-react';
 import type { ModelInfo, TrackSummary, TrainEpochPoint } from '../types/studio';
+import { Button, Disclosure, FieldLabel, inputClass } from './ui';
 
 interface TrainerViewProps {
   tracks: TrackSummary[];
@@ -46,231 +47,176 @@ export function TrainerView({
   const lossSpan = Math.max(0.05, maxLoss - minLoss);
 
   const chartW = 620;
-  const chartH = 210;
-  const padL = 44;
-  const padR = 44;
-  const padT = 16;
-  const padB = 26;
+  const chartH = 200;
+  const padL = 40;
+  const padR = 40;
+  const padT = 14;
+  const padB = 14;
   const pw = chartW - padL - padR;
   const ph = chartH - padT - padB;
+  const xAt = (i: number) => padL + (history.length <= 1 ? pw / 2 : (i / (history.length - 1)) * pw);
 
-  const lossPoints = history
-    .map((pt, i) => {
-      const x = padL + (history.length <= 1 ? pw / 2 : (i / (history.length - 1)) * pw);
-      const y = padT + ((maxLoss - pt.loss) / lossSpan) * ph;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
-
-  const accPoints = history
-    .map((pt, i) => {
-      const x = padL + (history.length <= 1 ? pw / 2 : (i / (history.length - 1)) * pw);
-      const y = padT + ((100 - pt.accuracy) / 100) * ph;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
-
+  const lossPoints = history.map((pt, i) => `${xAt(i).toFixed(1)},${(padT + ((maxLoss - pt.loss) / lossSpan) * ph).toFixed(1)}`).join(' ');
+  const accPoints = history.map((pt, i) => `${xAt(i).toFixed(1)},${(padT + ((100 - pt.accuracy) / 100) * ph).toFixed(1)}`).join(' ');
   const latest = history[history.length - 1] ?? null;
 
   return (
-    <div className="h-full overflow-y-auto p-5 max-w-[1360px] mx-auto space-y-4">
-      <div className="grid grid-cols-12 gap-4">
-        {/* Hyperparameters Card */}
-        <div className="col-span-12 lg:col-span-5 studio-panel rounded-2xl p-5 space-y-4">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-violet-500/20 border border-violet-400/30 flex items-center justify-center">
-              <Brain className="w-5 h-5 text-violet-300" />
-            </div>
-            <div>
-              <h3 className="text-sm font-semibold text-white">TransitionPolicyNet (1D-ResNet + BiGRU)</h3>
-              <p className="text-[11px] text-slate-400">
-                Treinamento self-supervised via Differentiable DJ Mixer (PyTorch)
-              </p>
-            </div>
-          </div>
-
-          <div className="space-y-3 pt-1">
-            <div>
-              <label className="text-[11px] font-mono-studio text-slate-400">Nome do Checkpoint (.pt)</label>
-              <input
-                type="text"
-                value={outputName}
-                onChange={(e) => setOutputName(e.target.value)}
-                className="mt-1 w-full px-3 py-1.5 rounded-lg text-xs font-mono-studio bg-[#0a0e18] border border-white/[0.08] text-white"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="text-[11px] font-mono-studio text-slate-400 flex justify-between">
-                  <span>Épocas</span>
-                  <span className="text-violet-300">{epochs}</span>
-                </label>
-                <input type="range" min={6} max={80} step={2} value={epochs} onChange={(e) => setEpochs(Number(e.target.value))} className="studio-slider violet w-full mt-2" />
-              </div>
-              <div>
-                <label className="text-[11px] font-mono-studio text-slate-400 flex justify-between">
-                  <span>Pares DDSP</span>
-                  <span className="text-cyan-300">{nPairs}</span>
-                </label>
-                <input type="range" min={64} max={512} step={32} value={nPairs} onChange={(e) => setNPairs(Number(e.target.value))} className="studio-slider w-full mt-2" />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2.5">
-              <div>
-                <label className="text-[10px] font-mono-studio text-slate-400">Batch</label>
-                <select value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value))} className="mt-1 w-full px-2 py-1.5 rounded-lg text-xs bg-[#0a0e18] border border-white/[0.08] text-white">
-                  <option value={16}>16</option>
-                  <option value={32}>32</option>
-                  <option value={64}>64</option>
-                </select>
-              </div>
-              <div>
-                <label className="text-[10px] font-mono-studio text-slate-400">Learning Rate</label>
-                <select value={lr} onChange={(e) => setLr(Number(e.target.value))} className="mt-1 w-full px-2 py-1.5 rounded-lg text-xs bg-[#0a0e18] border border-white/[0.08] text-white">
-                  <option value={0.001}>1e-3</option>
-                  <option value={0.002}>2e-3</option>
-                  <option value={0.005}>5e-3</option>
-                </select>
-              </div>
-              <div>
-                <label className="text-[10px] font-mono-studio text-slate-400">Device</label>
-                <select value={device} onChange={(e) => setDevice(e.target.value)} className="mt-1 w-full px-2 py-1.5 rounded-lg text-xs bg-[#0a0e18] border border-white/[0.08] text-white">
-                  <option value="auto">Auto ({deviceDefault.toUpperCase()})</option>
-                  <option value="mps">Apple MPS</option>
-                  <option value="cpu">CPU</option>
-                </select>
-              </div>
-            </div>
-          </div>
-
-          <button
-            onClick={() => void onStartTrain({ output_name: outputName, epochs, n_pairs: nPairs, batch_size: batchSize, lr, device })}
-            disabled={tracks.length === 0 || isTraining}
-            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-semibold text-[#061018] bg-gradient-to-r from-violet-300 via-fuchsia-300 to-cyan-300 hover:brightness-110 disabled:opacity-40 cursor-pointer"
-          >
-            {isTraining ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}
-            <span>
-              {isTraining
-                ? `Treinando (${Math.round(trainProgress * 100)}%)...`
-                : `Treinar na Biblioteca (${tracks.length} faixas)`}
-            </span>
-          </button>
-
-          {isTraining && (
-            <div className="space-y-1.5">
-              <div className="h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-violet-400 to-cyan-300 transition-all"
-                  style={{ width: `${Math.round(trainProgress * 100)}%` }}
-                />
-              </div>
-              <p className="text-[11px] font-mono-studio text-slate-300">{trainMessage}</p>
-            </div>
-          )}
+    <div className="h-full overflow-y-auto">
+      <div className="max-w-[1100px] mx-auto p-6 space-y-6">
+        <div>
+          <h1 className="text-xl font-semibold text-fg tracking-[-0.02em]">Modelo de IA</h1>
+          <p className="text-[13px] text-muted mt-0.5 max-w-[68ch]">
+            Opcional. O AutoMix já funciona sem treino. Treinar ensina o modelo a escolher transições a partir das suas
+            músicas, e o modelo treinado pode ser usado ao criar o mix.
+          </p>
         </div>
 
-        {/* Live Telemetry Loss / Accuracy Chart */}
-        <div className="col-span-12 lg:col-span-7 studio-panel rounded-2xl p-5 flex flex-col justify-between gap-4">
-          <div className="flex items-center justify-between">
+        <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-6 items-start">
+          {/* Treino */}
+          <section aria-labelledby="train-title" className="studio-panel rounded-xl p-5 space-y-5">
+            <h2 id="train-title" className="text-base font-semibold text-fg">
+              Treinar
+            </h2>
+
             <div>
-              <h4 className="text-sm font-semibold text-white">Curva de Convergência em Tempo Real</h4>
-              <p className="text-[11px] text-slate-400">
-                Perda Psicoacústica (violeta) vs. Acurácia de Estilo DJ (esmeralda)
-              </p>
+              <FieldLabel value={epochs}>Rodadas de treino</FieldLabel>
+              <input type="range" min={6} max={80} step={2} value={epochs} aria-label="Rodadas de treino (épocas)" onChange={(e) => setEpochs(Number(e.target.value))} className="studio-slider w-full" />
             </div>
-            {latest && (
-              <div className="flex items-center gap-3 font-mono-studio text-xs">
-                <span className="text-violet-300">Loss {latest.loss.toFixed(4)}</span>
-                <span className="text-emerald-300">Acc {latest.accuracy.toFixed(1)}%</span>
-              </div>
-            )}
-          </div>
+            <div>
+              <FieldLabel value={nPairs}>Exemplos de transição</FieldLabel>
+              <input type="range" min={64} max={512} step={32} value={nPairs} aria-label="Exemplos de transição (pares)" onChange={(e) => setNPairs(Number(e.target.value))} className="studio-slider w-full" />
+              <p className="mt-1.5 text-xs text-subtle">Mais exemplos e rodadas = melhor resultado, treino mais demorado.</p>
+            </div>
 
-          <div className="rounded-xl bg-[#080c15] border border-white/[0.07] p-2">
-            {history.length > 0 ? (
-              <svg viewBox={`0 0 ${chartW} ${chartH}`} className="w-full h-auto">
-                {[0, 0.25, 0.5, 0.75, 1].map((t) => {
-                  const y = padT + t * ph;
-                  return (
-                    <line key={t} x1={padL} x2={padL + pw} y1={y} y2={y} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
-                  );
-                })}
-                <polyline fill="none" stroke="#a78bfa" strokeWidth="2.5" points={lossPoints} />
-                <polyline fill="none" stroke="#34d399" strokeWidth="2.2" strokeDasharray="5 3" points={accPoints} />
-                <text x={padL - 6} y={padT + 8} textAnchor="end" fill="#a78bfa" fontSize="9.5" className="font-mono-studio">
-                  {maxLoss.toFixed(2)}
-                </text>
-                <text x={padL - 6} y={padT + ph} textAnchor="end" fill="#a78bfa" fontSize="9.5" className="font-mono-studio">
-                  {minLoss.toFixed(2)}
-                </text>
-                <text x={padL + pw + 6} y={padT + 8} textAnchor="start" fill="#34d399" fontSize="9.5" className="font-mono-studio">
-                  100%
-                </text>
-                <text x={padL + pw + 6} y={padT + ph} textAnchor="start" fill="#34d399" fontSize="9.5" className="font-mono-studio">
-                  0%
-                </text>
-              </svg>
-            ) : (
-              <div className="h-[210px] flex flex-col items-center justify-center text-center px-6">
-                <Cpu className="w-8 h-8 text-violet-400/50 mb-2" />
-                <p className="text-xs text-slate-400">
-                  Inicie um treinamento para acompanhar os gradientes da <code className="text-violet-300">PsychoacousticMixLoss</code> convergindo em tempo real.
-                </p>
+            <Disclosure title="Avançado" className="border-t border-line pt-2">
+              <div className="space-y-4">
+                <div>
+                  <FieldLabel htmlFor="ckpt-name">Nome do arquivo</FieldLabel>
+                  <input id="ckpt-name" type="text" value={outputName} onChange={(e) => setOutputName(e.target.value)} className={`${inputClass} font-mono-studio`} />
+                </div>
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <FieldLabel htmlFor="batch">Lote</FieldLabel>
+                    <select id="batch" value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value))} className={inputClass}>
+                      <option value={16}>16</option>
+                      <option value={32}>32</option>
+                      <option value={64}>64</option>
+                    </select>
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="lr">Taxa</FieldLabel>
+                    <select id="lr" value={lr} onChange={(e) => setLr(Number(e.target.value))} className={inputClass} title="Taxa de aprendizado">
+                      <option value={0.001}>1e-3</option>
+                      <option value={0.002}>2e-3</option>
+                      <option value={0.005}>5e-3</option>
+                    </select>
+                  </div>
+                  <div>
+                    <FieldLabel htmlFor="device">Processador</FieldLabel>
+                    <select id="device" value={device} onChange={(e) => setDevice(e.target.value)} className={inputClass}>
+                      <option value="auto">Auto ({deviceDefault.toUpperCase()})</option>
+                      <option value="mps">GPU Apple</option>
+                      <option value="cpu">CPU</option>
+                    </select>
+                  </div>
+                </div>
               </div>
-            )}
-          </div>
+            </Disclosure>
 
-          {/* Saved Models Checkpoints */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Checkpoints Salvos (.pt)
-              </span>
-              {activeModelPath && (
-                <button
-                  onClick={() => onSelectActiveModel(null)}
-                  className="text-[11px] text-slate-400 hover:text-white cursor-pointer"
-                >
-                  Voltar ao Zero-Shot padrão
-                </button>
+            <div className="space-y-2">
+              <Button
+                variant="primary"
+                size="lg"
+                className="w-full"
+                loading={isTraining}
+                disabled={tracks.length === 0}
+                onClick={() => void onStartTrain({ output_name: outputName, epochs, n_pairs: nPairs, batch_size: batchSize, lr, device })}
+                icon={<Play className="w-4 h-4 fill-current" />}
+              >
+                {isTraining ? `Treinando… ${Math.round(trainProgress * 100)}%` : `Treinar com ${tracks.length} músicas`}
+              </Button>
+              {isTraining && <p className="text-xs text-muted">{trainMessage}</p>}
+              {tracks.length === 0 && <p className="text-xs text-subtle text-center">Adicione músicas primeiro.</p>}
+            </div>
+          </section>
+
+          <div className="space-y-6 min-w-0">
+            {/* Evolução */}
+            <section aria-labelledby="chart-title" className="studio-panel rounded-xl p-5">
+              <div className="flex flex-wrap items-baseline justify-between gap-3 mb-3">
+                <h2 id="chart-title" className="text-base font-semibold text-fg">
+                  Evolução do treino
+                </h2>
+                <div className="flex items-center gap-4 text-xs text-muted">
+                  <span className="flex items-center gap-1.5">
+                    <span aria-hidden className="w-3 h-0.5 rounded bg-[#a78bfa]" /> Erro (menor é melhor)
+                    {latest && <span className="text-fg tabular-nums">{latest.loss.toFixed(3)}</span>}
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span aria-hidden className="w-3 h-0.5 rounded bg-ok" /> Acerto de estilo
+                    {latest && <span className="text-fg tabular-nums">{latest.accuracy.toFixed(0)}%</span>}
+                  </span>
+                </div>
+              </div>
+              {history.length > 0 ? (
+                <svg viewBox={`0 0 ${chartW} ${chartH}`} className="w-full h-auto" role="img" aria-label="Gráfico de erro e acerto por rodada de treino">
+                  {[0, 0.25, 0.5, 0.75, 1].map((t) => (
+                    <line key={t} x1={padL} x2={padL + pw} y1={padT + t * ph} y2={padT + t * ph} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
+                  ))}
+                  <polyline fill="none" stroke="#a78bfa" strokeWidth="2" strokeLinejoin="round" points={lossPoints} />
+                  <polyline fill="none" stroke="#34d399" strokeWidth="2" strokeLinejoin="round" points={accPoints} />
+                  <text x={padL - 6} y={padT + 8} textAnchor="end" fill="#7f889a" fontSize="10">{maxLoss.toFixed(2)}</text>
+                  <text x={padL - 6} y={padT + ph} textAnchor="end" fill="#7f889a" fontSize="10">{minLoss.toFixed(2)}</text>
+                  <text x={padL + pw + 6} y={padT + 8} textAnchor="start" fill="#7f889a" fontSize="10">100%</text>
+                  <text x={padL + pw + 6} y={padT + ph} textAnchor="start" fill="#7f889a" fontSize="10">0%</text>
+                </svg>
+              ) : (
+                <div className="h-[200px] flex flex-col items-center justify-center text-center rounded-lg border border-dashed border-line">
+                  <Brain className="w-6 h-6 text-subtle mb-2" aria-hidden />
+                  <p className="text-[13px] text-muted">O gráfico aparece aqui durante o treino.</p>
+                </div>
               )}
-            </div>
-            {models.length === 0 ? (
-              <p className="text-xs text-slate-500">Nenhum checkpoint salvo ainda.</p>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {models.map((m) => {
-                  const active = activeModelPath === m.path;
-                  return (
-                    <button
-                      key={m.path}
-                      onClick={() => onSelectActiveModel(active ? null : m.path)}
-                      className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-left transition cursor-pointer ${
-                        active
-                          ? 'bg-emerald-500/15 border-emerald-400/45'
-                          : 'bg-[#0b101b] hover:bg-white/[0.05] border-white/[0.06]'
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs font-mono-studio font-semibold text-white truncate">{m.name}</p>
-                        <p className="text-[10px] font-mono-studio text-slate-400">{m.size_kb} KB</p>
-                      </div>
-                      {active ? (
-                        <span className="flex items-center gap-1 text-[10px] font-semibold text-emerald-300 shrink-0">
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Ativo
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-1 text-[10px] text-cyan-300 shrink-0">
-                          <Sparkles className="w-3 h-3" /> Usar
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
+            </section>
+
+            {/* Modelos salvos */}
+            <section aria-labelledby="models-title" className="studio-panel rounded-xl p-5">
+              <div className="flex items-center justify-between gap-3 mb-3">
+                <h2 id="models-title" className="text-base font-semibold text-fg">
+                  Modelos salvos
+                </h2>
+                {activeModelPath && (
+                  <Button size="sm" variant="ghost" onClick={() => onSelectActiveModel(null)}>
+                    Voltar ao padrão
+                  </Button>
+                )}
               </div>
-            )}
+              {models.length === 0 ? (
+                <p className="text-[13px] text-subtle">Nenhum modelo treinado ainda.</p>
+              ) : (
+                <ul className="divide-y divide-line">
+                  {models.map((m) => {
+                    const active = activeModelPath === m.path;
+                    return (
+                      <li key={m.path} className="flex items-center justify-between gap-3 py-2.5">
+                        <div className="min-w-0">
+                          <p className="text-[13px] text-fg truncate font-mono-studio">{m.name}</p>
+                          <p className="text-xs text-subtle tabular-nums">{m.size_kb} KB</p>
+                        </div>
+                        {active ? (
+                          <span className="flex items-center gap-1.5 text-xs font-medium text-ok">
+                            <CheckCircle2 className="w-4 h-4" aria-hidden /> Em uso
+                          </span>
+                        ) : (
+                          <Button size="sm" variant="secondary" onClick={() => onSelectActiveModel(m.path)}>
+                            Usar este
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
           </div>
         </div>
       </div>

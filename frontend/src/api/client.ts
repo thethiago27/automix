@@ -6,6 +6,7 @@ import type {
   FxPreviewData,
   HealthInfo,
   JobStatus,
+  MixAuditData,
   MixPlanData,
   RampCurve,
   StemMode,
@@ -38,6 +39,14 @@ export function getNativeBridge(): NativeBridgeApi | null {
   return window.pywebview?.api ?? null;
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -54,7 +63,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore json parse error
     }
-    throw new Error(detail);
+    throw new ApiError(detail, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -104,8 +113,31 @@ export const api = {
     add_track_fx: boolean;
     ddsp_steps: number;
     model_path?: string | null;
+    auto_review?: boolean;
+    review_model?: string | null;
+    review_api_key?: string | null;
+    review_instructions?: string | null;
+    review_allow_reorder?: boolean;
+    review_audio_audit?: boolean;
   }) =>
     request<{ job_id: string }>('/api/plan/auto', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  auditPlan: () => request<MixAuditData>('/api/plan/audit'),
+
+  reviewPlan: (payload: {
+    model_id?: string | null;
+    api_key?: string | null;
+    max_turns?: number;
+    ddsp_steps?: number;
+    allow_reorder?: boolean;
+    allow_audio_audit?: boolean;
+    include_diagnostic_image?: boolean;
+    user_instructions?: string | null;
+  }) =>
+    request<{ job_id: string }>('/api/plan/review', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
