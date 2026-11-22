@@ -1,4 +1,14 @@
-import type { EffectKind, EnergyArc, RampCurve, SectionInfo, StemMode, TransitionStyle } from '../types/studio';
+import type {
+  CreativityLevel,
+  EffectKind,
+  EnergyArc,
+  LoopMode,
+  MixMode,
+  RampCurve,
+  SectionInfo,
+  StemMode,
+  TransitionStyle,
+} from '../types/studio';
 
 /** Cores harmônicas oficiais da Roda de Camelot (1..12) */
 export const CAMELOT_COLORS: Record<number, { hex: string; bg: string; text: string }> = {
@@ -89,6 +99,65 @@ export const TRANSITION_STYLE_META: Record<
     desc: 'A música para como um toca-discos freando e a próxima entra limpa.',
     color: '#fb923c',
   },
+  loop_out_blend: {
+    title: 'Loop na saída',
+    dj: 'Loop-Out',
+    desc: 'Trava um groove instrumental em loop na música que sai enquanto a próxima entra limpa.',
+    color: '#06b6d4',
+  },
+  backspin_cut: {
+    title: 'Spinback no prato',
+    dj: 'Backspin Cut',
+    desc: 'Giro reverso acelerado de vinil cortando direto para o impacto da próxima faixa.',
+    color: '#f97316',
+  },
+  riser_drop_swap: {
+    title: 'Subida no drop',
+    dj: 'Riser Drop',
+    desc: 'Constrói tensão com Noise Riser + corte de grave e explode direto no drop da próxima música.',
+    color: '#ec4899',
+  },
+};
+
+export const MIX_MODES: { value: MixMode; title: string; short: string; desc: string }[] = [
+  {
+    value: 'full',
+    title: 'Completo',
+    short: 'Full',
+    desc: 'Toca quase a música inteira da intro até o outro, sem cortes internos.',
+  },
+  {
+    value: 'club',
+    title: 'Club (Equilibrado)',
+    short: 'Club',
+    desc: 'Pula intros vazios e trechos parados longos, mantendo a jornada musical viva.',
+  },
+  {
+    value: 'quick_mix',
+    title: 'Quick Mix',
+    short: 'Quick',
+    desc: 'Seleciona o trecho principal (buildup + drop/refrão) com viradas ágeis.',
+  },
+  {
+    value: 'festival',
+    title: 'Festival',
+    short: 'Festival',
+    desc: 'Máxima energia: vai direto aos melhores drops, risers, rolls e cortes de impacto.',
+  },
+];
+
+export const CREATIVITY_LEVELS: { value: CreativityLevel; title: string; desc: string }[] = [
+  { value: 'subtle', title: 'Sutil', desc: 'Foco em viradas limpas e efeitos mínimos.' },
+  { value: 'club', title: 'Club', desc: 'Equilibrado: risers, loop-outs e cortes só onde brilham.' },
+  { value: 'festival', title: 'Festival', desc: 'Agressivo: rolls, gates, sub drops, backspins e loops.' },
+];
+
+export const LOOP_MODE_LABELS: Record<LoopMode, string> = {
+  repeat: 'Repetição limpa',
+  ramp_hpf: 'Loop + filtro subindo (HPF)',
+  ramp_lpf: 'Loop + filtro fechando (LPF)',
+  roll_halving: 'Roll acelerando (1/2 → 1/4)',
+  echo_fade: 'Loop + saída com eco',
 };
 
 export const RAMP_LABELS: Record<RampCurve, string> = {
@@ -149,6 +218,54 @@ export const EFFECT_META: Record<
     desc: 'Tira totalmente os graves, os médios ou os agudos por um trecho.',
     color: '#38bdf8',
     defaults: { band: 'low', gain: 0.0 },
+  },
+  backspin: {
+    title: 'Backspin (Spinback)',
+    desc: 'Gira o vinil para trás acelerando com chicote de agudos.',
+    color: '#f97316',
+    defaults: { speed_end: 5.5, curve_power: 2.2, end_fade_ratio: 0.18 },
+  },
+  trans_gate: {
+    title: 'Trance Gate (Chopper)',
+    desc: 'Picota o volume em pulsos rítmicos sincronizados ao BPM.',
+    color: '#e879f9',
+    defaults: { subdivision: 0.25, duty: 0.45, depth: 0.9 },
+  },
+  phaser: {
+    title: 'Phaser estéreo',
+    desc: 'Modulação espacial de 6 estágios varrendo o espectro no compasso.',
+    color: '#2dd4bf',
+    defaults: { period_beats: 8.0, min_hz: 260, max_hz: 3400, feedback: 0.45, mix: 0.55 },
+  },
+  noise_riser: {
+    title: 'Noise Riser (DJM)',
+    desc: 'Ruído estéreo filtrado subindo em tensão (ou descendo como impacto).',
+    color: '#f43f5e',
+    defaults: { mode: 'up', start_hz: 280, end_hz: 8200, q: 2.6, level: 0.28 },
+  },
+  spiral_echo: {
+    title: 'Spiral Echo (Pitch)',
+    desc: 'Eco em ping-pong que sobe ou desce de tom a cada repetição.',
+    color: '#c084fc',
+    defaults: { subdivision: 0.5, feedback: 0.62, wet_mix: 0.72, pitch_ratio: 1.06, tail_beats: 2 },
+  },
+  bitcrush: {
+    title: 'Bitcrush (Crush)',
+    desc: 'Degrada bits e sample rate para textura lo-fi agressiva em subidas.',
+    color: '#facc15',
+    defaults: { bits: 6, downsample: 6, mix: 0.75, ramp: true },
+  },
+  slip_roll: {
+    title: 'Slip Roll (Loop Roll)',
+    desc: 'Trava uma fatia de batida em loop e solta exatamente no tempo certo.',
+    color: '#06b6d4',
+    defaults: { loop_beats: 0.5, hpf_start_hz: 120, hpf_end_hz: 1800 },
+  },
+  sub_drop: {
+    title: 'Sub Drop 808',
+    desc: 'Impacto sub-grave 808 descendente para explodir o downbeat do drop.',
+    color: '#6366f1',
+    defaults: { start_hz: 92, end_hz: 34, level: 0.42, decay_beats: 2.5 },
   },
 };
 

@@ -48,6 +48,18 @@ def weights_for_style(style: TransitionStyle) -> LossWeights:
         return LossWeights(
             loudness=2.6, bass_clash=5.2, vocal_clash=4.0, spectral_masking=1.8, smoothness=0.5, filter_reg=0.4,
         )
+    if style == "loop_out_blend":
+        return LossWeights(
+            loudness=2.6, bass_clash=5.0, vocal_clash=3.6, spectral_masking=1.4, smoothness=1.5, filter_reg=0.45,
+        )
+    if style == "riser_drop_swap":
+        return LossWeights(
+            loudness=2.4, bass_clash=5.4, vocal_clash=4.2, spectral_masking=1.7, smoothness=0.6, filter_reg=0.12,
+        )
+    if style == "backspin_cut":
+        return LossWeights(
+            loudness=1.5, bass_clash=4.8, vocal_clash=4.5, spectral_masking=1.8, smoothness=0.35, filter_reg=0.25,
+        )
     # vinyl_brake_cut
     return LossWeights(
         loudness=1.5, bass_clash=4.5, vocal_clash=4.5, spectral_masking=1.8, smoothness=0.4, filter_reg=0.3,

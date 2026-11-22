@@ -1,7 +1,7 @@
 /** Etapas do fluxo principal: Músicas → Mix → Exportar. */
 export type StudioStep = 'library' | 'mix' | 'export';
-/** Ferramentas secundárias, acessadas pelo menu "Ferramentas". */
-export type StudioTool = 'camelot' | 'fxlab' | 'trainer' | 'yaml';
+/** Ferramentas secundárias, acessadas pela barra superior. */
+export type StudioTool = 'console' | 'camelot' | 'fxlab' | 'trainer' | 'yaml';
 export type StudioTab = StudioStep | StudioTool;
 
 /** O que está aberto no painel de detalhes da etapa Mix. */
@@ -14,6 +14,11 @@ export type EnergyArc =
   | 'chill'
   | 'keep_order';
 
+export type MixMode = 'full' | 'club' | 'quick_mix' | 'festival';
+export type CreativityLevel = 'subtle' | 'club' | 'festival';
+export type LoopMode = 'repeat' | 'ramp_hpf' | 'ramp_lpf' | 'roll_halving' | 'echo_fade';
+export type LoopRole = 'solo_hook' | 'buildup_roll' | 'loop_out' | 'loop_in';
+
 export type TransitionStyle =
   | 'bass_swap'
   | 'eq_blend'
@@ -21,7 +26,10 @@ export type TransitionStyle =
   | 'echo_out'
   | 'stem_vocal_bridge'
   | 'drop_swap'
-  | 'vinyl_brake_cut';
+  | 'vinyl_brake_cut'
+  | 'loop_out_blend'
+  | 'backspin_cut'
+  | 'riser_drop_swap';
 
 export type EffectKind =
   | 'filter_sweep'
@@ -30,7 +38,15 @@ export type EffectKind =
   | 'beat_repeat'
   | 'vinyl_brake'
   | 'flanger'
-  | 'eq_kill';
+  | 'eq_kill'
+  | 'backspin'
+  | 'trans_gate'
+  | 'phaser'
+  | 'noise_riser'
+  | 'spiral_echo'
+  | 'bitcrush'
+  | 'slip_roll'
+  | 'sub_drop';
 
 export type RampCurve = 'constant' | 'linear' | 's_curve';
 export type StemMode = 'none' | 'vocal_duck_a' | 'vocal_bridge_a' | 'drum_swap';
@@ -40,6 +56,38 @@ export interface SectionInfo {
   end_beat: number;
   label: 'intro' | 'verse' | 'buildup' | 'drop' | 'breakdown' | 'outro';
   energy: number;
+}
+
+export interface LoopCandidate {
+  start_beat: number;
+  length_beats: number;
+  kind: 'instrumental_groove' | 'vocal_hook' | 'buildup_groove';
+  score: number;
+  vocal_mean: number;
+  energy: number;
+}
+
+export interface HighlightSegment {
+  start_beat: number;
+  end_beat: number;
+  label: string;
+  score: number;
+  energy: number;
+}
+
+export interface LoopSpec {
+  at_beat: number;
+  length_beats: number;
+  repeats: number;
+  mode: LoopMode;
+  role: LoopRole;
+  params?: Record<string, unknown>;
+}
+
+export interface BeatCut {
+  start_beat: number;
+  end_beat: number;
+  reason?: string;
 }
 
 export interface EffectSpec {
@@ -70,6 +118,8 @@ export interface TrackSummary {
   sections: SectionInfo[];
   cue_in_candidates: number[];
   cue_out_candidates: number[];
+  loop_candidates?: LoopCandidate[];
+  highlights?: HighlightSegment[];
   risers: [number, number][];
   hits: number[];
   has_waveform: boolean;
@@ -100,6 +150,8 @@ export interface TrackWaveformData {
   sections: SectionInfo[];
   cue_in_candidates: number[];
   cue_out_candidates: number[];
+  loop_candidates?: LoopCandidate[];
+  highlights?: HighlightSegment[];
   spectral: {
     energy: number[];
     vocal: number[];
@@ -160,7 +212,11 @@ export interface PlanTrackEntry {
   pitch_shift_semitones: number;
   gain_db: number;
   fx: EffectSpec[];
+  loops: LoopSpec[];
+  cuts: BeatCut[];
   sections: SectionInfo[];
+  loop_candidates?: LoopCandidate[];
+  highlights?: HighlightSegment[];
   drop: number | null;
   mean_energy: number;
 }
@@ -185,6 +241,8 @@ export interface PlanTransition {
   stem_mode: StemMode;
   fx_out: EffectSpec | null;
   fx_in: EffectSpec | null;
+  loop_a: LoopSpec | null;
+  loop_b: LoopSpec | null;
   curves: AutomationCurves;
   metrics: Record<string, number>;
   camelot_relation: string;
@@ -199,6 +257,8 @@ export interface MixPlanData {
     target_lufs: number;
     true_peak_db: number;
     energy_arc: EnergyArc;
+    mix_mode?: MixMode;
+    creativity?: CreativityLevel;
     crossover_low_hz: number;
     crossover_high_hz: number;
   };

@@ -22,11 +22,15 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..analysis import load_audio
 from ..domain import (
+    CREATIVITY_LEVELS,
     EFFECT_KINDS,
+    MIX_MODES,
     TRANSITION_STYLES,
     AutomationCurves,
+    BeatCut,
     BeatGrid,
     EffectSpec,
+    LoopSpec,
     MasterConfig,
     MixPlan,
     MusicalKey,
@@ -85,12 +89,16 @@ class ImportTracksRequest(BaseModel):
 class AutoPlanRequest(BaseModel):
     track_ids: list[str] | None = None
     energy_arc: str = "warmup_peak_cooldown"
+    mix_mode: str = "club"
+    creativity: str = "club"
     target_lufs: float = -14.0
     true_peak_db: float = -1.0
     transition_beats: int | None = None
     allow_pitch_shift: bool = True
     use_stems: bool = False
     add_track_fx: bool = True
+    allow_loops: bool = True
+    allow_cuts: bool = True
     ddsp_steps: int = Field(default=100, ge=10, le=500)
     model_path: str | None = None
     auto_review: bool = False
@@ -131,6 +139,8 @@ class UpdateTrackEntryRequest(BaseModel):
     pitch_shift_semitones: int | None = None
     gain_db: float | None = None
     fx: list[dict[str, Any]] | None = None
+    loops: list[dict[str, Any]] | None = None
+    cuts: list[dict[str, Any]] | None = None
 
 
 class ReorderTracksRequest(BaseModel):
@@ -145,8 +155,12 @@ class UpdateTransitionRequest(BaseModel):
     stem_mode: str | None = None
     fx_out: dict[str, Any] | None = None
     fx_in: dict[str, Any] | None = None
+    loop_a: dict[str, Any] | None = None
+    loop_b: dict[str, Any] | None = None
     clear_fx_out: bool = False
     clear_fx_in: bool = False
+    clear_loop_a: bool = False
+    clear_loop_b: bool = False
     curves: dict[str, list[float]] | None = None
     template: str | None = None  # "equal_power" | "bass_swap"
 
@@ -288,9 +302,14 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             grid = rec.analysis.grid
             cue_in_sec = grid.time(t.cue_in)
             cue_out_sec = grid.time(t.cue_out)
+            cut_sec = sum(max(0.0, grid.time(c.end_beat) - grid.time(c.start_beat)) for c in t.cuts)
+            loop_sec = sum(lp.extra_beats * grid.period for lp in t.loops)
+            playable_sec = max(0.0, cue_out_sec - cue_in_sec - cut_sec + loop_sec)
             total_sec = rec.analysis.duration
             total_beats = len(grid)
             sections = [s.to_dict() for s in rec.analysis.sections]
+            loop_candidates = [lc.to_dict() for lc in rec.analysis.loop_candidates[:6]]
+            highlights = [hl.to_dict() for hl in rec.analysis.highlights[:4]]
             drop = rec.analysis.drop
             energy = round(rec.analysis.mean_energy, 3)
             audio_url = _audio_url_for_track(rec.track_id)
@@ -299,9 +318,12 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             beat_sec = 60.0 / max(1.0, t.bpm)
             cue_in_sec = t.cue_in * beat_sec
             cue_out_sec = t.cue_out * beat_sec
+            playable_sec = max(0.0, t.effective_beats * beat_sec)
             total_sec = max(cue_out_sec, (t.cue_out + 8) * beat_sec)
             total_beats = t.cue_out + 8
             sections = []
+            loop_candidates = []
+            highlights = []
             drop = None
             energy = 0.65
             audio_url = f"/api/audio/path?path={urllib.parse.quote(str(resolved))}"
@@ -324,12 +346,16 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             "cue_in_sec": round(cue_in_sec, 3),
             "cue_out_sec": round(cue_out_sec, 3),
             "duration_sec": round(total_sec, 3),
-            "playable_sec": round(max(0.0, cue_out_sec - cue_in_sec), 3),
+            "playable_sec": round(playable_sec, 3),
             "total_beats": total_beats,
             "pitch_shift_semitones": t.pitch_shift_semitones,
             "gain_db": round(t.gain_db, 2),
             "fx": [fx.to_dict() for fx in t.fx],
+            "loops": [lp.to_dict() for lp in t.loops],
+            "cuts": [c.to_dict() for c in t.cuts],
             "sections": sections,
+            "loop_candidates": loop_candidates,
+            "highlights": highlights,
             "drop": drop,
             "mean_energy": energy,
         }
@@ -378,6 +404,8 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             "stem_mode": tr.stem_mode,
             "fx_out": tr.fx_out.to_dict() if tr.fx_out else None,
             "fx_in": tr.fx_in.to_dict() if tr.fx_in else None,
+            "loop_a": tr.loop_a.to_dict() if tr.loop_a else None,
+            "loop_b": tr.loop_b.to_dict() if tr.loop_b else None,
             "curves": curves.to_dict(),
             "metrics": {k: round(float(v), 4) for k, v in tr.metrics.items()},
             "camelot_relation": relation,
@@ -395,6 +423,8 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             "target_lufs": round(plan.master.target_lufs, 2),
             "true_peak_db": round(plan.master.true_peak_db, 2),
             "energy_arc": plan.master.energy_arc,
+            "mix_mode": plan.master.mix_mode,
+            "creativity": plan.master.creativity,
             "crossover_low_hz": round(plan.master.crossover_low_hz, 1),
             "crossover_high_hz": round(plan.master.crossover_high_hz, 1),
         },
@@ -564,6 +594,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "has_ffmpeg": _has_ffmpeg(),
             "styles": list(TRANSITION_STYLES),
             "effects": list(EFFECT_KINDS),
+            "mix_modes": list(MIX_MODES),
+            "creativity_levels": list(CREATIVITY_LEVELS),
             "llm_review": get_gateway_status(),
         }
 
@@ -776,6 +808,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "sections": [s.to_dict() for s in a.sections],
             "cue_in_candidates": list(a.cue_in_candidates),
             "cue_out_candidates": list(a.cue_out_candidates),
+            "loop_candidates": [lc.to_dict() for lc in a.loop_candidates],
+            "highlights": [hl.to_dict() for hl in a.highlights],
             "spectral": {
                 "energy": [round(float(x), 3) for x in p.energy_normalized()],
                 "vocal": [round(float(x), 3) for x in p.vocal_activity],
@@ -865,12 +899,16 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
             opts = PlanOptions(
                 energy_arc=req.energy_arc,  # type: ignore[arg-type]
+                mix_mode=req.mix_mode,  # type: ignore[arg-type]
+                creativity=req.creativity,  # type: ignore[arg-type]
                 target_lufs=req.target_lufs,
                 true_peak_db=req.true_peak_db,
                 transition_beats=req.transition_beats,
                 allow_pitch_shift=req.allow_pitch_shift,
                 use_stems=req.use_stems,
                 add_track_fx=req.add_track_fx,
+                allow_loops=req.allow_loops,
+                allow_cuts=req.allow_cuts,
                 ddsp_steps=req.ddsp_steps,
                 model_path=req.model_path,
                 base_dir=studio.workspace_dir,
@@ -1130,28 +1168,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Essa música não está mais no mix.")
 
         old = plan.tracks[track_index]
+        new_cue_in = int(req.cue_in) if req.cue_in is not None else old.cue_in
+        new_cue_out = int(req.cue_out) if req.cue_out is not None else old.cue_out
         new_fx = tuple(EffectSpec.from_dict(f) for f in req.fx) if req.fx is not None else old.fx
-        updated = TrackEntry(
-            id=old.id,
-            file=old.file,
-            bpm=old.bpm,
-            key=old.key,
-            lufs=old.lufs,
-            cue_in=int(req.cue_in) if req.cue_in is not None else old.cue_in,
-            cue_out=int(req.cue_out) if req.cue_out is not None else old.cue_out,
-            analysis=old.analysis,
-            pitch_shift_semitones=(
-                int(req.pitch_shift_semitones) if req.pitch_shift_semitones is not None else old.pitch_shift_semitones
-            ),
-            gain_db=float(req.gain_db) if req.gain_db is not None else old.gain_db,
-            fx=new_fx,
-        )
+        new_loops = tuple(LoopSpec.from_dict(lp) for lp in req.loops) if req.loops is not None else old.loops
 
         # Ajusta transições adjacentes se a nova duração útil ficar menor que beats
-        new_tracks = list(plan.tracks)
-        new_tracks[track_index] = updated
         new_transitions = list(plan.transitions)
-        usable = updated.cue_out - updated.cue_in
+        usable = new_cue_out - new_cue_in
         for t_idx in (track_index - 1, track_index):
             if 0 <= t_idx < len(new_transitions):
                 tr = new_transitions[t_idx]
@@ -1160,11 +1184,41 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     new_transitions[t_idx] = TransitionSpec(
                         from_id=tr.from_id, to_id=tr.to_id, style=tr.style, beats=clamped,
                         tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
-                        fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=tr.metrics,
+                        fx_out=tr.fx_out, fx_in=tr.fx_in, loop_a=tr.loop_a, loop_b=tr.loop_b,
+                        curves=tr.curves, metrics=tr.metrics,
                     )
 
-        candidate = MixPlan(tracks=new_tracks, transitions=new_transitions, master=plan.master, notes=plan.notes)
+        tr_in_b = new_transitions[track_index - 1].beats if track_index > 0 else 0
+        tr_out_b = new_transitions[track_index].beats if track_index < len(plan.tracks) - 1 else 0
+        solo_lo, solo_hi = new_cue_in + tr_in_b, new_cue_out - tr_out_b
+        if req.cuts is not None:
+            new_cuts = tuple(sorted((BeatCut.from_dict(c) for c in req.cuts), key=lambda c: c.start_beat))
+        else:
+            new_cuts = tuple(c for c in old.cuts if c.start_beat >= solo_lo and c.end_beat <= solo_hi)
+
         try:
+            updated = TrackEntry(
+                id=old.id,
+                file=old.file,
+                bpm=old.bpm,
+                key=old.key,
+                lufs=old.lufs,
+                cue_in=new_cue_in,
+                cue_out=new_cue_out,
+                analysis=old.analysis,
+                pitch_shift_semitones=(
+                    int(req.pitch_shift_semitones)
+                    if req.pitch_shift_semitones is not None
+                    else old.pitch_shift_semitones
+                ),
+                gain_db=float(req.gain_db) if req.gain_db is not None else old.gain_db,
+                fx=new_fx,
+                loops=new_loops,
+                cuts=new_cuts,
+            )
+            new_tracks = list(plan.tracks)
+            new_tracks[track_index] = updated
+            candidate = MixPlan(tracks=new_tracks, transitions=new_transitions, master=plan.master, notes=plan.notes)
             candidate.validate()
         except ValueError as exc:
             raise HTTPException(
@@ -1205,7 +1259,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 new_transitions.append(TransitionSpec(
                     from_id=a.id, to_id=b.id, style=tr.style, beats=max(2, beats),
                     tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
-                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=tr.metrics,
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, loop_a=tr.loop_a, loop_b=tr.loop_b,
+                    curves=tr.curves, metrics=tr.metrics,
                 ))
             else:
                 beats = min(16, a.cue_out - a.cue_in, b.cue_out - b.cue_in)
@@ -1214,6 +1269,21 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     from_id=a.id, to_id=b.id, style="bass_swap", beats=max(4, beats),
                     tempo_ramp="s_curve", curves=curves,
                 ))
+
+        # Remove cortes internos que eventualmente colidiriam com novas durações de transição após reordenar
+        for t_idx, tk in enumerate(reordered_tracks):
+            if not tk.cuts:
+                continue
+            b_in = new_transitions[t_idx - 1].beats if t_idx > 0 else 0
+            b_out = new_transitions[t_idx].beats if t_idx < len(reordered_tracks) - 1 else 0
+            kept = tuple(c for c in tk.cuts if c.start_beat >= tk.cue_in + b_in and c.end_beat <= tk.cue_out - b_out)
+            if kept != tk.cuts:
+                reordered_tracks[t_idx] = TrackEntry(
+                    id=tk.id, file=tk.file, bpm=tk.bpm, key=tk.key, lufs=tk.lufs,
+                    cue_in=tk.cue_in, cue_out=tk.cue_out, analysis=tk.analysis,
+                    pitch_shift_semitones=tk.pitch_shift_semitones, gain_db=tk.gain_db,
+                    fx=tk.fx, loops=tk.loops, cuts=kept,
+                )
 
         candidate = MixPlan(tracks=reordered_tracks, transitions=new_transitions, master=plan.master, notes=plan.notes)
         candidate.validate()
@@ -1224,7 +1294,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 candidate.transitions[i] = TransitionSpec(
                     from_id=tr.from_id, to_id=tr.to_id, style=tr.style, beats=tr.beats,
                     tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
-                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=metrics,
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, loop_a=tr.loop_a, loop_b=tr.loop_b,
+                    curves=tr.curves, metrics=metrics,
                 )
 
         studio.plan = candidate
@@ -1252,6 +1323,48 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
         fx_out = None if req.clear_fx_out else (EffectSpec.from_dict(req.fx_out) if req.fx_out else old.fx_out)
         fx_in = None if req.clear_fx_in else (EffectSpec.from_dict(req.fx_in) if req.fx_in else old.fx_in)
+        loop_a = None if req.clear_loop_a else (LoopSpec.from_dict(req.loop_a) if req.loop_a else old.loop_a)
+        loop_b = None if req.clear_loop_b else (LoopSpec.from_dict(req.loop_b) if req.loop_b else old.loop_b)
+
+        # Auto-coerência ao trocar de estilo pela interface sem especificar FX/Loop manualmente
+        if req.style is not None and req.style != old.style:
+            if req.style == "backspin_cut" and fx_out is None and not req.clear_fx_out:
+                dur_bs = float(min(2.0, max(1.0, beats * 0.25)))
+                fx_out = EffectSpec(
+                    kind="backspin", at_beat=float(max(0.0, beats * 0.5 - dur_bs)), duration_beats=dur_bs,
+                    params={"speed_end": 5.5, "curve_power": 2.2},
+                )
+            elif req.style == "riser_drop_swap" and fx_out is None and not req.clear_fx_out:
+                dur_r = float(min(8, max(4, beats // 2)))
+                fx_out = EffectSpec(
+                    kind="noise_riser", at_beat=float(max(0.0, beats * 0.5 - dur_r)), duration_beats=dur_r,
+                    params={"mode": "up", "start_hz": 260.0, "end_hz": 8400.0, "q": 2.6, "level": 0.28},
+                )
+            elif req.style == "echo_out" and fx_out is None and not req.clear_fx_out:
+                dur_e = float(min(8, max(2, beats // 2)))
+                fx_out = EffectSpec(
+                    kind="echo_out", at_beat=float(max(0.0, beats - dur_e)), duration_beats=dur_e,
+                    params={"subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75, "dry_fade_start": 0.25},
+                )
+            elif req.style == "vinyl_brake_cut" and fx_out is None and not req.clear_fx_out:
+                dur_vb = float(min(2.0, max(1.0, beats * 0.25)))
+                fx_out = EffectSpec(
+                    kind="vinyl_brake", at_beat=float(max(0.0, beats * 0.5 - dur_vb)), duration_beats=dur_vb,
+                    params={"curve_power": 2.2},
+                )
+            elif req.style == "loop_out_blend" and loop_a is None and not req.clear_loop_a:
+                a_entry = plan.tracks[idx]
+                rec_a = studio.find_track_by_path(a_entry.file, studio.plan_base_dir)
+                if rec_a is not None:
+                    from ..planner import find_best_loop_out
+
+                    loop_a = find_best_loop_out(rec_a.analysis, a_entry.cue_out, beats)
+                if loop_a is None:
+                    l_len = float(min(4, beats))
+                    loop_a = LoopSpec(
+                        at_beat=float(max(a_entry.cue_in, a_entry.cue_out - beats)),
+                        length_beats=l_len, repeats=max(2, int(beats // l_len)), mode="repeat", role="loop_out",
+                    )
 
         if req.curves is not None:
             curves = AutomationCurves.from_dict(req.curves)
@@ -1285,13 +1398,33 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             stem_mode=stem_mode,  # type: ignore[arg-type]
             fx_out=fx_out,
             fx_in=fx_in,
+            loop_a=loop_a,
+            loop_b=loop_b,
             curves=curves,
             metrics=metrics,
         )
 
+        new_tracks = list(plan.tracks)
         new_trs = list(plan.transitions)
         new_trs[idx] = updated
-        candidate = MixPlan(tracks=list(plan.tracks), transitions=new_trs, master=plan.master, notes=list(plan.notes))
+        # Remove cortes internos que colidiriam com uma transição ampliada
+        for t_idx in (idx, idx + 1):
+            tk = new_tracks[t_idx]
+            if not tk.cuts:
+                continue
+            b_in = new_trs[t_idx - 1].beats if t_idx > 0 else 0
+            b_out = new_trs[t_idx].beats if t_idx < len(new_tracks) - 1 else 0
+            kept_cuts = tuple(
+                c for c in tk.cuts if c.start_beat >= tk.cue_in + b_in and c.end_beat <= tk.cue_out - b_out
+            )
+            if kept_cuts != tk.cuts:
+                new_tracks[t_idx] = TrackEntry(
+                    id=tk.id, file=tk.file, bpm=tk.bpm, key=tk.key, lufs=tk.lufs,
+                    cue_in=tk.cue_in, cue_out=tk.cue_out, analysis=tk.analysis,
+                    pitch_shift_semitones=tk.pitch_shift_semitones, gain_db=tk.gain_db,
+                    fx=tk.fx, loops=tk.loops, cuts=kept_cuts,
+                )
+        candidate = MixPlan(tracks=new_tracks, transitions=new_trs, master=plan.master, notes=list(plan.notes))
         try:
             candidate.validate()
         except ValueError as exc:
@@ -1356,6 +1489,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             stem_mode=old.stem_mode,
             fx_out=old.fx_out,
             fx_in=old.fx_in,
+            loop_a=old.loop_a,
+            loop_b=old.loop_b,
             curves=curves,
             metrics=full_metrics,
         )
@@ -1489,6 +1624,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 target_lufs=req.target_lufs if req.target_lufs is not None else plan.master.target_lufs,
                 true_peak_db=req.true_peak_db if req.true_peak_db is not None else plan.master.true_peak_db,
                 energy_arc=plan.master.energy_arc,
+                mix_mode=plan.master.mix_mode,
+                creativity=plan.master.creativity,
                 crossover_low_hz=plan.master.crossover_low_hz,
                 crossover_high_hz=plan.master.crossover_high_hz,
             )
@@ -1670,7 +1807,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             id=old.id, file=old.file, bpm=old.bpm, key=old.key, lufs=old.lufs,
             cue_in=old.cue_in, cue_out=old.cue_out, analysis=old.analysis,
             pitch_shift_semitones=old.pitch_shift_semitones, gain_db=old.gain_db,
-            fx=old.fx + (spec,),
+            fx=old.fx + (spec,), loops=old.loops, cuts=old.cuts,
         )
         dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
         save_mixplan(plan, dest)

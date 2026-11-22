@@ -1,11 +1,15 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, RotateCcw, Sparkles } from 'lucide-react';
-import type { EnergyArc, LlmReviewHealth, ModelInfo } from '../types/studio';
-import { ENERGY_ARCS, formatTime } from '../utils/music';
+import type { CreativityLevel, EnergyArc, LlmReviewHealth, MixMode, ModelInfo } from '../types/studio';
+import { CREATIVITY_LEVELS, ENERGY_ARCS, MIX_MODES, formatTime } from '../utils/music';
 import { Button, Disclosure, FieldLabel, Segmented, Switch, inputClass } from './ui';
 
 export interface CreateMixOptions {
   energy_arc: EnergyArc;
+  mix_mode: MixMode;
+  creativity: CreativityLevel;
+  allow_loops: boolean;
+  allow_cuts: boolean;
   target_lufs: number;
   transition_beats: number | null;
   allow_pitch_shift: boolean;
@@ -48,6 +52,10 @@ export function CreateMixPanel({
   onGoToMix,
 }: CreateMixPanelProps) {
   const [arc, setArc] = useState<EnergyArc>('warmup_peak_cooldown');
+  const [mixMode, setMixMode] = useState<MixMode>('club');
+  const [creativity, setCreativity] = useState<CreativityLevel>('club');
+  const [allowLoops, setAllowLoops] = useState(true);
+  const [allowCuts, setAllowCuts] = useState(true);
   const [beats, setBeats] = useState<number | null>(null);
   const [targetLufs, setTargetLufs] = useState(-14.0);
   const [ddspSteps, setDdspSteps] = useState(110);
@@ -73,6 +81,10 @@ export function CreateMixPanel({
   const submit = () => {
     onSubmit({
       energy_arc: arc,
+      mix_mode: mixMode,
+      creativity,
+      allow_loops: allowLoops,
+      allow_cuts: allowCuts,
       target_lufs: targetLufs,
       transition_beats: beats,
       allow_pitch_shift: allowPitchShift,
@@ -196,6 +208,36 @@ export function CreateMixPanel({
         </div>
       </fieldset>
 
+      {/* Seleção de trechos (Mix Mode) */}
+      <div className="mt-5">
+        <FieldLabel>Seleção de trechos</FieldLabel>
+        <Segmented
+          label="Modo de seleção de trechos"
+          value={mixMode}
+          onChange={setMixMode}
+          className="w-full"
+          options={MIX_MODES.map((m) => ({ value: m.value, label: m.short, title: m.desc }))}
+        />
+        <p className="mt-1.5 text-xs text-subtle">
+          {MIX_MODES.find((m) => m.value === mixMode)?.desc}
+        </p>
+      </div>
+
+      {/* Criatividade DJ (FX + Loops + Cortes) */}
+      <div className="mt-4">
+        <FieldLabel>Criatividade DJ (FX & Loops)</FieldLabel>
+        <Segmented
+          label="Nível de criatividade DJ"
+          value={creativity}
+          onChange={setCreativity}
+          className="w-full"
+          options={CREATIVITY_LEVELS.map((c) => ({ value: c.value, label: c.title, title: c.desc }))}
+        />
+        <p className="mt-1.5 text-xs text-subtle">
+          {CREATIVITY_LEVELS.find((c) => c.value === creativity)?.desc}
+        </p>
+      </div>
+
       {/* Duração das transições */}
       <div className="mt-5">
         <FieldLabel>Duração das transições</FieldLabel>
@@ -257,8 +299,20 @@ export function CreateMixPanel({
             <Switch
               checked={addTrackFx}
               onChange={setAddTrackFx}
-              label="Efeitos antes dos drops"
-              hint="Repetição de batida e filtro nos trechos de subida."
+              label="Efeitos criativos nas faixas"
+              hint="Risers, rolls, sub drops, phaser e gates nos momentos ideais."
+            />
+            <Switch
+              checked={allowLoops}
+              onChange={setAllowLoops}
+              label="Loops e repetições automáticas"
+              hint="Usa Loop-Out em grooves instrumentais e repetições antes de drops."
+            />
+            <Switch
+              checked={allowCuts}
+              onChange={setAllowCuts}
+              label="Cortar trechos parados longos"
+              hint="Pula breakdowns mortos no meio da faixa alinhado ao compasso."
             />
             <Switch
               checked={useStems}

@@ -225,6 +225,8 @@ def rebase_mixplan_paths(
                 pitch_shift_semitones=entry.pitch_shift_semitones,
                 gain_db=entry.gain_db,
                 fx=entry.fx,
+                loops=entry.loops,
+                cuts=entry.cuts,
             )
         )
     return MixPlan(

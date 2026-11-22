@@ -28,7 +28,7 @@ def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
     u = np.linspace(0.0, 1.0, n_points, dtype=np.float32)
     raw = np.zeros((1, n_points, 12), dtype=np.float32)
 
-    if style == "bass_swap":
+    if style in ("bass_swap", "loop_out_blend"):
         tmpl = AutomationCurves.bass_swap_template(n_points, swap_u=0.5)
         raw[0, :, 0] = _logit(np.asarray(tmpl.gain_a))
         raw[0, :, 1] = _logit(np.asarray(tmpl.gain_b))
@@ -45,20 +45,23 @@ def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
         raw[0, :, 2:8] = 1.4  # EQ perto de 1.0
         raw[0, :, 8] = 0.85 * (u ** 1.3)       # HPF crescendo na faixa A
         raw[0, :, 9] = -0.65 * ((1.0 - u) ** 1.3)  # LPF abrindo na faixa B
-    elif style in ("echo_out", "vinyl_brake_cut"):
+    elif style in ("echo_out", "vinyl_brake_cut", "backspin_cut"):
         # Entrega mais rápida no último terço
         raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(12.0 * (u - 0.62))))
         raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-12.0 * (u - 0.52))))
         raw[0, :, 2:8] = 1.2
         raw[0, :, 10] = 2.0 * u - 0.5  # FX wet crescendo na saída de A
-    elif style == "drop_swap":
-        # Troca limpa e rápida exatamente no meio (u=0.5)
+    elif style in ("drop_swap", "riser_drop_swap"):
+        # Troca limpa e rápida exatamente no meio (u=0.5); riser_drop_swap adiciona HPF crescente em A
         raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(18.0 * (u - 0.52))))
         raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-18.0 * (u - 0.48))))
         raw[0, :, 2] = _logit(1.0 / (1.0 + np.exp(24.0 * (u - 0.5))))
         raw[0, :, 5] = _logit(1.0 / (1.0 + np.exp(-24.0 * (u - 0.5))))
         raw[0, :, 3:5] = 1.2
         raw[0, :, 6:8] = 1.2
+        if style == "riser_drop_swap":
+            raw[0, :, 8] = 0.75 * (u ** 1.2)
+            raw[0, :, 10] = 1.8 * u - 0.4
     else:  # eq_blend / stem_vocal_bridge
         tmpl = AutomationCurves.equal_power(n_points)
         raw[0, :, 0] = _logit(np.asarray(tmpl.gain_a))
@@ -128,7 +131,14 @@ def optimize_transition_ddsp(
     )
     mixer = DifferentiableDJMixer()
     loss_fn = PsychoacousticMixLoss(weights_for_style(style))
-    allow_filter = style in ("filter_sweep", "echo_out", "drop_swap", "vinyl_brake_cut")
+    allow_filter = style in (
+        "filter_sweep",
+        "echo_out",
+        "drop_swap",
+        "vinyl_brake_cut",
+        "backspin_cut",
+        "riser_drop_swap",
+    )
 
     # Baseline equal-power para auditoria objetiva
     baseline_metrics = evaluate_curves(ctx, AutomationCurves.equal_power(n_points), style=style)

@@ -49,6 +49,10 @@ const ISSUE_TEXT: Record<string, { title: string; fix: string }> = {
     title: 'Efeito fora do trecho tocado',
     fix: 'Um efeito começa ou termina fora da parte da música que entra no mix.',
   },
+  LOOP_OUT_OF_BOUNDS: {
+    title: 'Loop fora da zona solo',
+    fix: 'Reposicione o loop dentro da zona solo da música ou use Loop-Out/Loop-In na transição.',
+  },
   CUE_IN_NOT_BAR_ALIGNED: {
     title: 'Entrada fora do compasso',
     fix: 'O ponto de entrada não cai no início de um compasso. Mova em passos de 1 compasso.',

@@ -49,16 +49,23 @@ def infer_acoustic_style_target(
     vocal_overlap: float,
     perc_avg: float,
     energy_jump: float,
+    has_loop_out: bool = False,
 ) -> TransitionStyle:
     """Rótulo acústico-musical de referência para supervisionar a cabeça de classificação de estilo."""
     bpm_diff_pct = abs(bpm_b - bpm_a) / max(1.0, bpm_a)
     if bpm_diff_pct > 0.16:
-        return "vinyl_brake_cut" if energy_jump > 0.15 else "echo_out"
+        if energy_jump > 0.22:
+            return "backspin_cut"
+        return "vinyl_brake_cut" if energy_jump > 0.12 else "echo_out"
     if bpm_diff_pct > 0.09 or camelot_score < 0.50:
+        if bpm_diff_pct > 0.12 and energy_jump > 0.18:
+            return "backspin_cut"
         return "echo_out" if vocal_overlap > 0.25 else "filter_sweep"
     if vocal_overlap > 0.30:
-        return "stem_vocal_bridge"
-    if energy_jump > 0.25 and perc_avg > 0.45:
+        return "loop_out_blend" if has_loop_out else "stem_vocal_bridge"
+    if energy_jump > 0.28 and perc_avg > 0.45:
+        return "riser_drop_swap"
+    if energy_jump > 0.20 and perc_avg > 0.45:
         return "drop_swap"
     if perc_avg >= 0.42:
         return "bass_swap"

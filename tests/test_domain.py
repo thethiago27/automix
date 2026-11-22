@@ -10,8 +10,10 @@ from scipy import integrate
 
 from automix.domain import (
     AutomationCurves,
+    BeatCut,
     BeatGrid,
     EffectSpec,
+    LoopSpec,
     MasterConfig,
     MixPlan,
     MusicalKey,
@@ -133,6 +135,68 @@ def test_mixplan_yaml_roundtrip(tmp_path) -> None:
     assert loaded.tracks[0].fx[0].kind == "beat_repeat"
     assert loaded.transitions[0].curves is not None
     assert len(loaded.transitions[0].curves.u) == 17
+
+
+def test_mixplan_smart_dj_fields_roundtrip_and_validation(tmp_path) -> None:
+    """Testa serialização YAML e validação de mix_mode, creativity, cuts, loops, loop_a e loop_b."""
+    plan = MixPlan(
+        master=MasterConfig(
+            sample_rate=44100, target_lufs=-14.0, mix_mode="quick_mix", creativity="festival",
+        ),
+        tracks=[
+            TrackEntry(
+                id="t1", file="a.wav", bpm=124.0, key="8A", lufs=-10.0, cue_in=8, cue_out=128,
+                loops=(
+                    LoopSpec(at_beat=32.0, length_beats=4.0, repeats=2, mode="ramp_hpf", role="solo_hook"),
+                ),
+                cuts=(BeatCut(start_beat=48, end_beat=64, reason="breakdown longo"),),
+            ),
+            TrackEntry(id="t2", file="b.wav", bpm=126.0, key="9A", lufs=-9.5, cue_in=16, cue_out=112),
+        ],
+        transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="loop_out_blend", beats=16, tempo_ramp="s_curve",
+                loop_a=LoopSpec(at_beat=112.0, length_beats=4.0, repeats=4, mode="ramp_hpf", role="loop_out"),
+                loop_b=LoopSpec(at_beat=16.0, length_beats=4.0, repeats=2, mode="repeat", role="loop_in"),
+                fx_out=EffectSpec(kind="noise_riser", at_beat=0.0, duration_beats=8.0, params={"mode": "up"}),
+                curves=AutomationCurves.bass_swap_template(17),
+            ),
+        ],
+    )
+    plan.validate()
+    # (128 - 8) - 16 (corte) + 4 (1 repetição extra do loop de 4b × 2) = 108.0
+    assert plan.tracks[0].effective_beats == 108.0
+
+    out = save_mixplan(plan, tmp_path / "smart_mix.yaml")
+    loaded = load_mixplan(out)
+    loaded.validate()
+    assert loaded.master.mix_mode == "quick_mix"
+    assert loaded.master.creativity == "festival"
+    assert len(loaded.tracks[0].loops) == 1
+    assert loaded.tracks[0].loops[0].mode == "ramp_hpf"
+    assert len(loaded.tracks[0].cuts) == 1
+    assert loaded.tracks[0].cuts[0].start_beat == 48
+    assert loaded.tracks[0].cuts[0].end_beat == 64
+    assert loaded.transitions[0].style == "loop_out_blend"
+    assert loaded.transitions[0].loop_a is not None
+    assert loaded.transitions[0].loop_a.length_beats == 4.0
+    assert loaded.transitions[0].loop_b is not None
+    assert loaded.transitions[0].fx_out is not None
+    assert loaded.transitions[0].fx_out.kind == "noise_riser"
+
+    # Corte que invade a zona de transição deve falhar em validate()
+    bad_plan = MixPlan(
+        tracks=[
+            TrackEntry(
+                id="t1", file="a.wav", bpm=124.0, key="8A", lufs=-10.0, cue_in=0, cue_out=64,
+                cuts=(BeatCut(start_beat=44, end_beat=56),),  # invade [48, 64] da transição de 16b
+            ),
+            TrackEntry(id="t2", file="b.wav", bpm=124.0, key="8A", lufs=-10.0, cue_in=0, cue_out=64),
+        ],
+        transitions=[TransitionSpec(from_id="t1", to_id="t2", style="bass_swap", beats=16)],
+    )
+    with pytest.raises(ValueError, match="corte"):
+        bad_plan.validate()
 
 
 def test_beatgrid_regularized_removes_tracker_jitter_and_outliers() -> None:

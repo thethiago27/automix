@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { api, ApiError, getNativeBridge, pollJob } from './api/client';
+import { djConsole } from './audio/djConsole';
 import { audioEngine, type AudioSourceMeta, type PlayerState } from './audio/player';
 import { CamelotWheel } from './components/CamelotWheel';
 import type { CreateMixOptions } from './components/CreateMixPanel';
+import { DjConsoleView } from './components/DjConsoleView';
 import { ExportView } from './components/ExportView';
 import { FxLabView } from './components/FxLabView';
 import { LibraryView } from './components/LibraryView';
@@ -45,7 +47,7 @@ interface ToastItem {
   kind: 'ok' | 'err';
 }
 
-const VALID_TABS: StudioTab[] = ['library', 'mix', 'export', 'camelot', 'fxlab', 'trainer', 'yaml'];
+const VALID_TABS: StudioTab[] = ['library', 'mix', 'export', 'console', 'camelot', 'fxlab', 'trainer', 'yaml'];
 /** Links antigos (?tab=studio, ?tab=transitions) continuam funcionando. */
 const LEGACY_TABS: Record<string, StudioTab> = { studio: 'mix', transitions: 'mix' };
 
@@ -304,6 +306,7 @@ export default function App() {
 
   const resetForProjectSwitch = () => {
     audioEngine.pause();
+    djConsole.pauseAll();
     setWaveformCache({});
     setAudit(null);
     setReviewOpen(false);
@@ -490,6 +493,7 @@ export default function App() {
   /* ---------------- Reprodução ---------------- */
 
   const playSource = (meta: AudioSourceMeta, startSec = 0) => {
+    djConsole.pauseAll();
     void audioEngine.loadAndPlay(meta, startSec);
   };
 
@@ -747,6 +751,68 @@ export default function App() {
     setTab('fxlab');
   };
 
+  const ensureWaveform = useCallback(
+    async (trackId: string): Promise<TrackWaveformData | null> => {
+      if (waveformCache[trackId]) return waveformCache[trackId];
+      try {
+        const wf = await api.trackWaveform(trackId);
+        setWaveformCache((prev) => ({ ...prev, [trackId]: wf }));
+        return wf;
+      } catch {
+        return null;
+      }
+    },
+    [waveformCache]
+  );
+
+  const openConsoleWithTrack = (trackId: string) => {
+    const trk = tracks.find((t) => t.track_id === trackId);
+    if (!trk) return;
+    const planEntry = plan?.tracks.find((e) => e.track_id === trackId);
+    const startSec = planEntry?.cue_in_sec ?? 0;
+    const wf = waveformCache[trackId] ?? null;
+    void djConsole.loadTrack('A', trk, wf, { startSec, cueSec: startSec });
+    if (!wf) {
+      void ensureWaveform(trackId).then((loaded) => {
+        if (loaded) djConsole.updateDeckWaveform('A', trackId, loaded);
+      });
+    }
+    setTab('console');
+  };
+
+  const openConsoleWithTransition = (idx: number) => {
+    const tr = plan?.transitions[idx];
+    if (!tr || !plan) {
+      setTab('console');
+      return;
+    }
+    const entryA = plan.tracks.find((e) => e.id === tr.from_id);
+    const entryB = plan.tracks.find((e) => e.id === tr.to_id);
+    const trackA = entryA?.track_id ? tracks.find((t) => t.track_id === entryA.track_id) : undefined;
+    const trackB = entryB?.track_id ? tracks.find((t) => t.track_id === entryB.track_id) : undefined;
+    if (trackA && trackB) {
+      const preRollSec = Math.max(6, (tr.beats + 8) * (60 / Math.max(60, trackA.bpm)));
+      const startA = Math.max(0, (entryA?.cue_out_sec ?? trackA.duration * 0.75) - preRollSec);
+      const startB = Math.max(0, entryB?.cue_in_sec ?? 0);
+      djConsole.pauseAll();
+      djConsole.setCrossfader(-1);
+      djConsole.setMasterDeck('A');
+      const wfA = waveformCache[trackA.track_id] ?? null;
+      const wfB = waveformCache[trackB.track_id] ?? null;
+      void Promise.all([
+        djConsole.loadTrack('A', trackA, wfA, { startSec: startA, cueSec: startA }),
+        djConsole.loadTrack('B', trackB, wfB, { startSec: startB, cueSec: startB }),
+      ]).then(() => djConsole.syncDeckToOther('B'));
+      if (!wfA) {
+        void ensureWaveform(trackA.track_id).then((w) => w && djConsole.updateDeckWaveform('A', trackA.track_id, w));
+      }
+      if (!wfB) {
+        void ensureWaveform(trackB.track_id).then((w) => w && djConsole.updateDeckWaveform('B', trackB.track_id, w));
+      }
+    }
+    setTab('console');
+  };
+
   const selectedTrack = tracks.find((t) => t.track_id === selectedTrackId) ?? tracks[0] ?? null;
   const selectedWaveform = selectedTrack ? waveformCache[selectedTrack.track_id] ?? null : null;
   const isBusy = activeJob !== null && (activeJob.status === 'queued' || activeJob.status === 'running');
@@ -870,8 +936,22 @@ export default function App() {
                 onOptimize={handleOptimizeTransition}
                 onAudition={handleAuditionTransition}
                 onOpenFxForTrack={openFxForTrack}
+                onOpenConsoleWithTransition={openConsoleWithTransition}
+                onOpenConsoleWithTrack={openConsoleWithTrack}
                 onOpenReview={() => setReviewOpen(true)}
                 onGoToExport={() => setTab('export')}
+                onGoToLibrary={() => setTab('library')}
+              />
+            )}
+
+            {tab === 'console' && (
+              <DjConsoleView
+                tracks={tracks}
+                plan={plan}
+                waveformCache={waveformCache}
+                onEnsureWaveform={ensureWaveform}
+                onUpdatePlanTrack={handleUpdatePlanTrack}
+                onToast={pushToast}
                 onGoToLibrary={() => setTab('library')}
               />
             )}

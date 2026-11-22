@@ -4,22 +4,32 @@ from __future__ import annotations
 
 import numpy as np
 
-from automix.domain import BeatGrid, TempoRamp
+from automix.domain import BeatGrid, EffectSpec, LoopSpec, TempoRamp
 from automix.dsp import (
     apply_3band_isolator,
+    apply_effect_clip,
     design_lr4_3band,
     dj_color_filter,
+    effect_backspin,
     effect_beat_repeat,
+    effect_bitcrush,
     effect_echo_out,
     effect_eq_kill,
     effect_filter_sweep,
     effect_flanger,
+    effect_noise_riser,
+    effect_phaser,
     effect_reverb_wash,
+    effect_slip_roll,
+    effect_spiral_echo,
+    effect_sub_drop,
+    effect_trans_gate,
     effect_vinyl_brake,
     measure_lufs,
     measure_true_peak_db,
     normalize_loudness,
     refine_kick_phase,
+    render_loop_clip,
     shift_audio,
     split_3band,
     svf_filter,
@@ -136,6 +146,60 @@ def test_beat_synced_dj_effects() -> None:
     assert echo.shape[1] > n
     tail_rms = float(np.sqrt(np.mean(echo[:, n:] ** 2)))
     assert tail_rms > 1e-3
+
+
+def test_new_djm_effects_and_loop_clip_engine() -> None:
+    """Valida todos os 8 novos efeitos estilo DJM-A9 + gerador de loops criativos."""
+    sr = 44100
+    bpm = 128.0
+    beat_n = int(round(sr * 60.0 / bpm))
+    n = beat_n * 4
+    t = np.arange(n, dtype=np.float32) / sr
+    sig = np.stack([
+        0.30 * np.sin(2 * np.pi * 110 * t) + 0.20 * np.sin(2 * np.pi * 660 * t),
+        0.30 * np.sin(2 * np.pi * 110 * t) + 0.20 * np.sin(2 * np.pi * 550 * t),
+    ], axis=0).astype(np.float32)
+
+    # 8 novos efeitos DSP
+    for name, out in [
+        ("backspin", effect_backspin(sig, sr, speed_end=5.0)),
+        ("trans_gate", effect_trans_gate(sig, sr, bpm=bpm, subdivision=0.25, duty=0.45)),
+        ("phaser", effect_phaser(sig, sr, bpm=bpm, period_beats=4.0)),
+        ("noise_riser_up", effect_noise_riser(sig, sr, mode="up", level=0.30)),
+        ("noise_riser_down", effect_noise_riser(sig, sr, mode="down", level=0.30)),
+        ("bitcrush", effect_bitcrush(sig, sr, bits=5, downsample=6, mix=0.8)),
+        ("slip_roll", effect_slip_roll(sig, sr, bpm=bpm, loop_beats=0.5)),
+        ("sub_drop", effect_sub_drop(sig, sr, bpm=bpm, level=0.45)),
+    ]:
+        assert out.shape == sig.shape, f"{name}: shape divergente {out.shape}"
+        assert np.all(np.isfinite(out)), f"{name}: valores não-finitos"
+        assert float(np.max(np.abs(out))) > 1e-3, f"{name}: saída silenciosa"
+
+    # Spiral echo adiciona cauda com energia
+    spiral = effect_spiral_echo(sig, sr, bpm=bpm, subdivision=0.5, feedback=0.6, tail_beats=2.0)
+    assert spiral.shape[0] == 2 and spiral.shape[1] > n
+    assert np.all(np.isfinite(spiral))
+    assert float(np.sqrt(np.mean(spiral[:, n:] ** 2))) > 1e-4
+
+    # Despacho genérico apply_effect_clip para todos os 8 novos kinds
+    for kind in (
+        "backspin", "trans_gate", "phaser", "noise_riser",
+        "spiral_echo", "bitcrush", "slip_roll", "sub_drop",
+    ):
+        spec = EffectSpec(kind=kind, at_beat=0.0, duration_beats=4.0, params={})  # type: ignore[arg-type]
+        res = apply_effect_clip(sig, sr, bpm, spec)
+        assert res.shape[0] == 2 and res.shape[1] >= n
+        assert np.all(np.isfinite(res))
+
+    # render_loop_clip em todos os 5 modos (repeat, ramp_hpf, ramp_lpf, roll_halving, echo_fade)
+    loop_slice = sig[:, : beat_n * 2]
+    for mode in ("repeat", "ramp_hpf", "ramp_lpf", "roll_halving", "echo_fade"):
+        lspec = LoopSpec(at_beat=0.0, length_beats=2.0, repeats=3, mode=mode, role="solo_hook")  # type: ignore[arg-type]
+        looped = render_loop_clip(loop_slice, sr=sr, bpm=bpm, spec=lspec)
+        assert looped.shape[0] == 2
+        assert looped.shape[1] == loop_slice.shape[1] * 3
+        assert np.all(np.isfinite(looped))
+        assert float(np.max(np.abs(looped))) > 1e-3
 
 
 def test_ebu_r128_normalization_and_true_peak_limiter() -> None:

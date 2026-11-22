@@ -1,12 +1,14 @@
 import type {
   AutomationCurves,
   CamelotMatrixData,
+  CreativityLevel,
   EffectKind,
   EnergyArc,
   FxPreviewData,
   HealthInfo,
   JobStatus,
   MixAuditData,
+  MixMode,
   MixPlanData,
   ProjectSnapshotResponse,
   ProjectSummary,
@@ -166,12 +168,16 @@ export const api = {
   createAutoPlan: (payload: {
     track_ids?: string[];
     energy_arc: EnergyArc;
+    mix_mode?: MixMode;
+    creativity?: CreativityLevel;
     target_lufs: number;
     true_peak_db?: number;
     transition_beats?: number | null;
     allow_pitch_shift: boolean;
     use_stems: boolean;
     add_track_fx: boolean;
+    allow_loops?: boolean;
+    allow_cuts?: boolean;
     ddsp_steps: number;
     model_path?: string | null;
     auto_review?: boolean;
@@ -229,6 +235,8 @@ export const api = {
       pitch_shift_semitones?: number;
       gain_db?: number;
       fx?: unknown[];
+      loops?: unknown[];
+      cuts?: unknown[];
     }
   ) =>
     request<{ plan: MixPlanData }>(`/api/plan/tracks/${trackIndex}`, {
@@ -252,8 +260,12 @@ export const api = {
       stem_mode?: StemMode;
       fx_out?: unknown;
       fx_in?: unknown;
+      loop_a?: unknown;
+      loop_b?: unknown;
       clear_fx_out?: boolean;
       clear_fx_in?: boolean;
+      clear_loop_a?: boolean;
+      clear_loop_b?: boolean;
       curves?: AutomationCurves;
       template?: 'equal_power' | 'bass_swap';
     }

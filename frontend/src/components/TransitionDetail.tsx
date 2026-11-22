@@ -1,8 +1,16 @@
 import { useState } from 'react';
-import { AlertTriangle, ArrowRight, CheckCircle2, Info, Pause, Play, RefreshCw } from 'lucide-react';
-import type { MixAuditData, PlanTransition, RampCurve, StemMode, TransitionStyle } from '../types/studio';
+import { AlertTriangle, ArrowRight, CheckCircle2, Disc3, Info, Pause, Play, RefreshCw, Repeat, Wand2 } from 'lucide-react';
+import type {
+  EffectKind,
+  LoopMode,
+  MixAuditData,
+  PlanTransition,
+  RampCurve,
+  StemMode,
+  TransitionStyle,
+} from '../types/studio';
 import { issuesFor, LEVEL_LABEL, LEVEL_TEXT_CLASS, type PlainIssue } from '../utils/audit';
-import { RAMP_LABELS, STEM_MODE_LABELS, TRANSITION_STYLE_META } from '../utils/music';
+import { EFFECT_META, LOOP_MODE_LABELS, RAMP_LABELS, STEM_MODE_LABELS, TRANSITION_STYLE_META } from '../utils/music';
 import { CurveEditor, Spectrogram } from './CurveEditor';
 import { Button, CamelotBadge, Disclosure, FieldLabel, Segmented, inputClass } from './ui';
 
@@ -16,6 +24,7 @@ interface TransitionDetailProps {
   playheadU: number | null;
   onAudition: () => void;
   onPause: () => void;
+  onOpenConsole: () => void;
   onUpdateTransition: (idx: number, patch: Record<string, unknown>) => Promise<void>;
   onOptimize: (idx: number, steps: number, style?: TransitionStyle) => Promise<void>;
 }
@@ -30,6 +39,7 @@ export function TransitionDetail({
   playheadU,
   onAudition,
   onPause,
+  onOpenConsole,
   onUpdateTransition,
   onOptimize,
 }: TransitionDetailProps) {
@@ -89,21 +99,32 @@ export function TransitionDetail({
             </span>
           </div>
 
-          {isPlayingThis ? (
-            <Button variant="primary" size="lg" onClick={onPause} icon={<Pause className="w-4 h-4 fill-current" />}>
-              Pausar prévia
-            </Button>
-          ) : (
+          <div className="flex items-center gap-2">
             <Button
-              variant="primary"
+              variant="secondary"
               size="lg"
-              onClick={onAudition}
-              loading={auditioning}
-              icon={<Play className="w-4 h-4 fill-current" />}
+              onClick={onOpenConsole}
+              icon={<Disc3 className="w-4 h-4 text-accent" />}
+              title="Carregar este par nos Decks A e B da Mesa de DJ ao vivo"
             >
-              {auditioning ? 'Renderizando…' : 'Ouvir transição'}
+              Mesa DJ
             </Button>
-          )}
+            {isPlayingThis ? (
+              <Button variant="primary" size="lg" onClick={onPause} icon={<Pause className="w-4 h-4 fill-current" />}>
+                Pausar prévia
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="lg"
+                onClick={onAudition}
+                loading={auditioning}
+                icon={<Play className="w-4 h-4 fill-current" />}
+              >
+                {auditioning ? 'Renderizando…' : 'Ouvir transição'}
+              </Button>
+            )}
+          </div>
         </div>
 
         {/* Cartões Deck A → Deck B */}
@@ -259,6 +280,219 @@ export function TransitionDetail({
         >
           {optimizing ? 'Otimizando…' : 'Otimizar curvas DDSP'}
         </Button>
+      </section>
+
+      {/* Loops & Efeitos na Transição (Loop-Out A / Loop-In B / FX Out / FX In) */}
+      <section className="studio-panel rounded-xl p-4 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-[13px] font-semibold text-fg flex items-center gap-1.5">
+            <Repeat className="w-3.5 h-3.5 text-accent" aria-hidden />
+            Loops & Efeitos na Transição
+          </h3>
+          <span className="text-[11px] text-subtle">Deck A (saindo) e Deck B (entrando)</span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Loop-Out Deck A */}
+          <div className="studio-well rounded-lg p-3 space-y-2 border-l-2 border-l-accent">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-mono-studio font-semibold uppercase text-accent">Loop-Out Deck A</span>
+              {tr.loop_a ? (
+                <button
+                  type="button"
+                  onClick={() => void onUpdateTransition(index, { clear_loop_a: true })}
+                  className="text-[11px] text-subtle hover:text-bad cursor-pointer"
+                >
+                  Desativar
+                </button>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                aria-label="Tamanho do Loop-Out no Deck A"
+                value={tr.loop_a ? String(tr.loop_a.length_beats) : 'off'}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'off') {
+                    void onUpdateTransition(index, { clear_loop_a: true });
+                  } else {
+                    const len = Number(v);
+                    void onUpdateTransition(index, {
+                      loop_a: {
+                        at_beat: tr.loop_a?.at_beat ?? 0,
+                        length_beats: len,
+                        repeats: Math.max(2, Math.round(tr.beats / len)),
+                        mode: tr.loop_a?.mode ?? 'ramp_hpf',
+                        role: 'loop_out',
+                      },
+                    });
+                  }
+                }}
+                className={inputClass}
+              >
+                <option value="off">Desligado</option>
+                <option value="4">Loop 4 batidas</option>
+                <option value="8">Loop 8 batidas</option>
+              </select>
+              <select
+                aria-label="Modo do Loop-Out no Deck A"
+                disabled={!tr.loop_a}
+                value={tr.loop_a?.mode ?? 'ramp_hpf'}
+                onChange={(e) => {
+                  if (!tr.loop_a) return;
+                  void onUpdateTransition(index, {
+                    loop_a: { ...tr.loop_a, mode: e.target.value as LoopMode },
+                  });
+                }}
+                className={`${inputClass} disabled:opacity-40`}
+              >
+                {(Object.keys(LOOP_MODE_LABELS) as LoopMode[]).map((m) => (
+                  <option key={m} value={m}>
+                    {LOOP_MODE_LABELS[m]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Loop-In Deck B */}
+          <div className="studio-well rounded-lg p-3 space-y-2 border-l-2 border-l-deck-b">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-mono-studio font-semibold uppercase text-deck-b">Loop-In Teaser Deck B</span>
+              {tr.loop_b ? (
+                <button
+                  type="button"
+                  onClick={() => void onUpdateTransition(index, { clear_loop_b: true })}
+                  className="text-[11px] text-subtle hover:text-bad cursor-pointer"
+                >
+                  Desativar
+                </button>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                aria-label="Tamanho do Loop-In no Deck B"
+                value={tr.loop_b ? String(tr.loop_b.length_beats) : 'off'}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === 'off') {
+                    void onUpdateTransition(index, { clear_loop_b: true });
+                  } else {
+                    const len = Number(v);
+                    void onUpdateTransition(index, {
+                      loop_b: {
+                        at_beat: tr.loop_b?.at_beat ?? 0,
+                        length_beats: len,
+                        repeats: 2,
+                        mode: tr.loop_b?.mode ?? 'repeat',
+                        role: 'loop_in',
+                      },
+                    });
+                  }
+                }}
+                className={inputClass}
+              >
+                <option value="off">Desligado</option>
+                <option value="4">Teaser 4 batidas</option>
+                <option value="8">Teaser 8 batidas</option>
+              </select>
+              <select
+                aria-label="Modo do Loop-In no Deck B"
+                disabled={!tr.loop_b}
+                value={tr.loop_b?.mode ?? 'repeat'}
+                onChange={(e) => {
+                  if (!tr.loop_b) return;
+                  void onUpdateTransition(index, {
+                    loop_b: { ...tr.loop_b, mode: e.target.value as LoopMode },
+                  });
+                }}
+                className={`${inputClass} disabled:opacity-40`}
+              >
+                {(Object.keys(LOOP_MODE_LABELS) as LoopMode[]).map((m) => (
+                  <option key={m} value={m}>
+                    {LOOP_MODE_LABELS[m]}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* FX Saída Deck A */}
+          <div>
+            <FieldLabel htmlFor={`fx-out-${index}`}>
+              <span className="inline-flex items-center gap-1.5">
+                <Wand2 className="w-3 h-3 text-accent" aria-hidden />
+                Efeito de saída (Deck A)
+              </span>
+            </FieldLabel>
+            <select
+              id={`fx-out-${index}`}
+              value={tr.fx_out?.kind ?? 'none'}
+              onChange={(e) => {
+                const k = e.target.value;
+                if (k === 'none') {
+                  void onUpdateTransition(index, { clear_fx_out: true });
+                } else {
+                  const kind = k as EffectKind;
+                  void onUpdateTransition(index, {
+                    fx_out: {
+                      kind,
+                      at_beat: 0,
+                      duration_beats: Math.min(tr.beats, kind === 'backspin' || kind === 'vinyl_brake' ? 4 : 8),
+                      params: { ...EFFECT_META[kind].defaults },
+                    },
+                  });
+                }
+              }}
+              className={inputClass}
+            >
+              <option value="none">Nenhum efeito na saída</option>
+              {(Object.keys(EFFECT_META) as EffectKind[]).map((k) => (
+                <option key={k} value={k}>
+                  {EFFECT_META[k].title}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* FX Entrada Deck B */}
+          <div>
+            <FieldLabel htmlFor={`fx-in-${index}`}>
+              <span className="inline-flex items-center gap-1.5">
+                <Wand2 className="w-3 h-3 text-deck-b" aria-hidden />
+                Efeito de entrada (Deck B)
+              </span>
+            </FieldLabel>
+            <select
+              id={`fx-in-${index}`}
+              value={tr.fx_in?.kind ?? 'none'}
+              onChange={(e) => {
+                const k = e.target.value;
+                if (k === 'none') {
+                  void onUpdateTransition(index, { clear_fx_in: true });
+                } else {
+                  const kind = k as EffectKind;
+                  void onUpdateTransition(index, {
+                    fx_in: {
+                      kind,
+                      at_beat: 0,
+                      duration_beats: Math.min(tr.beats, kind === 'sub_drop' ? 4 : 8),
+                      params: { ...EFFECT_META[kind].defaults },
+                    },
+                  });
+                }
+              }}
+              className={inputClass}
+            >
+              <option value="none">Nenhum efeito na entrada</option>
+              {(Object.keys(EFFECT_META) as EffectKind[]).map((k) => (
+                <option key={k} value={k}>
+                  {EFFECT_META[k].title}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
       </section>
 
       {/* Avançado: Curvas de automação, Stems, Rampa, Espectrograma */}

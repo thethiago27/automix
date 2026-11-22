@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { EffectSpec, TrackWaveformData } from '../types/studio';
+import type { BeatCut, EffectSpec, LoopSpec, TrackWaveformData } from '../types/studio';
 import { EFFECT_META, SECTION_META, formatTime } from '../utils/music';
 
 interface WaveformCanvasProps {
@@ -7,6 +7,8 @@ interface WaveformCanvasProps {
   cueIn?: number;
   cueOut?: number;
   fxSpecs?: EffectSpec[];
+  loops?: LoopSpec[];
+  cuts?: BeatCut[];
   /** Opcional: janela destacada no FX Lab (em batidas) */
   fxWindow?: { startBeat: number; endBeat: number; color?: string };
   playheadSec: number | null;
@@ -21,6 +23,8 @@ export function WaveformCanvas({
   cueIn,
   cueOut,
   fxSpecs = [],
+  loops = [],
+  cuts = [],
   fxWindow,
   playheadSec,
   height = 178,
@@ -169,6 +173,40 @@ export function WaveformCanvas({
       ctx.font = '600 10px -apple-system, BlinkMacSystemFont, sans-serif';
       ctx.fillStyle = '#ddd6fe';
       ctx.fillText(EFFECT_META[fx.kind]?.title ?? fx.kind, x0 + 4, waveTop + 13);
+    }
+
+    // 4b. Solo Loops (cyan/emerald brackets)
+    for (const lp of loops) {
+      const x0 = secToX(beatToSec(lp.at_beat));
+      const x1 = secToX(beatToSec(lp.at_beat + lp.length_beats));
+      const lw = Math.max(5, x1 - x0);
+      ctx.fillStyle = 'rgba(6, 182, 212, 0.20)';
+      ctx.fillRect(x0, waveTop, lw, waveH);
+      ctx.strokeStyle = '#06b6d4';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(x0 + 0.5, waveTop + 0.5, lw - 1, waveH - 1);
+      ctx.font = '700 9px "SF Mono", ui-monospace, monospace';
+      ctx.fillStyle = '#67e8f9';
+      ctx.fillText(`LOOP ${lp.length_beats}b ×${lp.repeats}`, x0 + 4, waveTop + waveH - 6);
+    }
+
+    // 4c. Internal Beat Cuts (dark hatched skip regions)
+    for (const cut of cuts) {
+      const x0 = secToX(beatToSec(cut.start_beat));
+      const x1 = secToX(beatToSec(cut.end_beat));
+      const cw = Math.max(5, x1 - x0);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+      ctx.fillRect(x0, waveTop, cw, waveH);
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.65)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(x0 + 0.5, waveTop + 0.5, cw - 1, waveH - 1);
+      ctx.setLineDash([]);
+      if (cw > 34) {
+        ctx.font = '700 9px "SF Mono", ui-monospace, monospace';
+        ctx.fillStyle = '#fda4af';
+        ctx.fillText('CORTE', x0 + 4, waveTop + 26);
+      }
     }
 
     // Optional FX Lab active target window
@@ -324,7 +362,7 @@ export function WaveformCanvas({
       ctx.closePath();
       ctx.fill();
     }
-  }, [data, cueIn, cueOut, fxSpecs, fxWindow, playheadSec, hoverSec, duration, beats, canvasWidth]);
+  }, [data, cueIn, cueOut, fxSpecs, loops, cuts, fxWindow, playheadSec, hoverSec, duration, beats, canvasWidth]);
 
   const xToSec = (clientX: number): number => {
     const rect = canvasRef.current?.getBoundingClientRect();

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..domain import BeatGrid, BeatSpectralProfile, Section, SectionLabel
+from ..domain import BeatGrid, BeatSpectralProfile, HighlightSegment, LoopCandidate, Section, SectionLabel
 
 
 def self_similarity_matrix(features: np.ndarray) -> np.ndarray:
@@ -326,3 +326,186 @@ def find_cue_candidates(
         cue_out = [max(grid.downbeat_phase + bpb * 2, grid.snap_to_bar(n - bpb, "floor"))]
 
     return tuple(cue_in), tuple(cue_out)
+
+
+def find_loop_candidates(
+    profile: BeatSpectralProfile,
+    sections: tuple[Section, ...],
+    grid: BeatGrid,
+    max_candidates: int = 8,
+) -> tuple[LoopCandidate, ...]:
+    """Identifica os melhores trechos de 4 ou 8 batidas para loops DJ (groove instrumental, vocal hook e buildup).
+
+    Critérios de engenharia DJ:
+    - Alinhamento estrito ao compasso (`downbeat_phase + k * beats_per_bar`);
+    - Continuidade na costura (energia e croma do fim do loop combinando com o início para virar sem degrau);
+    - Estabilidade rítmica (`percussive_ratio` consistente);
+    - Classificação de papel: `instrumental_groove` (sem voz, ideal para Loop-Out/Loop-In),
+      `vocal_hook` (gancho vocal marcante) ou `buildup_groove` (tensão pré-drop).
+    """
+    n = len(profile)
+    bpb = max(1, grid.beats_per_bar)
+    if n < bpb * 2:
+        return ()
+
+    e_norm = profile.energy_normalized()
+    chroma = profile.chroma  # (12, N)
+    c_norms = np.linalg.norm(chroma, axis=0, keepdims=True) + 1e-8
+    chroma_n = chroma / c_norms
+
+    sec_label: list[str] = ["verse"] * n
+    for sec in sections:
+        for b in range(sec.start_beat, min(n, sec.end_beat)):
+            sec_label[b] = sec.label
+
+    scored: list[LoopCandidate] = []
+    lengths = [bpb, bpb * 2] if n >= bpb * 4 else [bpb]
+
+    for length in lengths:
+        for b in range(grid.downbeat_phase, n - length + 1, bpb):
+            e_win = e_norm[b : b + length]
+            mean_e = float(np.mean(e_win))
+            if mean_e < 0.14:
+                continue
+
+            voc_mean = float(np.mean(profile.vocal_activity[b : b + length]))
+            perc_mean = float(np.mean(profile.percussive_ratio[b : b + length]))
+            rms_std = float(np.std(e_win))
+
+            # Continuidade de costura: quão bem o final do loop emenda no início
+            e_seam = 1.0 - min(1.0, abs(float(e_win[-1]) - float(e_win[0])) * 1.8)
+            c_seam = float(np.clip(np.dot(chroma_n[:, b + length - 1], chroma_n[:, b]), 0.0, 1.0))
+            steadiness = float(np.clip(1.0 - rms_std * 2.2, 0.0, 1.0))
+            seam_quality = 0.45 * e_seam + 0.30 * c_seam + 0.25 * steadiness
+
+            lbl = sec_label[b]
+            if lbl == "buildup":
+                kind = "buildup_groove"
+                score = 0.40 * mean_e + 0.30 * perc_mean + 0.30 * seam_quality
+            elif voc_mean >= 0.35 and mean_e >= 0.42:
+                kind = "vocal_hook"
+                score = 0.40 * voc_mean + 0.35 * mean_e + 0.25 * seam_quality
+            else:
+                kind = "instrumental_groove"
+                lbl_bonus = 0.14 if lbl in ("outro", "intro") else (0.08 if lbl == "drop" else 0.0)
+                len_bonus = 0.05 if length == bpb * 2 else 0.0
+                score = (
+                    0.38 * (1.0 - voc_mean)
+                    + 0.26 * perc_mean
+                    + 0.26 * seam_quality
+                    + 0.10 * min(1.0, mean_e * 1.2)
+                    + lbl_bonus
+                    + len_bonus
+                )
+
+            scored.append(LoopCandidate(
+                start_beat=int(b),
+                length_beats=int(length),
+                kind=kind,  # type: ignore[arg-type]
+                score=float(np.clip(score, 0.0, 1.2)),
+                vocal_mean=voc_mean,
+                energy=mean_e,
+            ))
+
+    scored.sort(key=lambda c: c.score, reverse=True)
+    # Seleciona candidatos diversos sem sobrepor o mesmo compasso
+    chosen: list[LoopCandidate] = []
+    for cand in scored:
+        if any(abs(cand.start_beat - prev.start_beat) < bpb and cand.kind == prev.kind for prev in chosen):
+            continue
+        chosen.append(cand)
+        if len(chosen) >= max_candidates:
+            break
+
+    return tuple(chosen)
+
+
+def find_highlights(
+    profile: BeatSpectralProfile,
+    sections: tuple[Section, ...],
+    grid: BeatGrid,
+    drop_beat: int | None = None,
+    max_highlights: int = 4,
+) -> tuple[HighlightSegment, ...]:
+    """Encontra os trechos mais empolgantes (highlights / Hot Cues) da música para seleção inteligente."""
+    n = len(profile)
+    bpb = max(1, grid.beats_per_bar)
+    if n < bpb * 4:
+        return ()
+
+    e_norm = profile.energy_normalized()
+    low_lin = 10.0 ** (profile.low_db / 20.0)
+    low_norm = low_lin / (float(np.percentile(low_lin, 95)) + 1e-8)
+
+    candidates: list[HighlightSegment] = []
+
+    # 1. Highlight principal ancorado no drop (inclui 8 batidas de buildup antes + 32-48 batidas de drop)
+    if drop_beat is not None:
+        d_bar = grid.snap_to_bar(drop_beat)
+        pre = min(d_bar, bpb * 2)
+        h_start = max(grid.downbeat_phase, d_bar - pre)
+        h_end = min(n, grid.snap_to_bar(min(n, d_bar + bpb * 10), "floor"))
+        if h_end - h_start >= bpb * 4:
+            seg_e = float(np.mean(e_norm[h_start:h_end]))
+            seg_l = float(np.mean(low_norm[d_bar : min(n, d_bar + bpb * 4)]))
+            candidates.append(HighlightSegment(
+                start_beat=int(h_start),
+                end_beat=int(h_end),
+                label="buildup_to_drop",
+                score=float(np.clip(0.55 * seg_e + 0.35 * min(1.0, seg_l) + 0.20, 0.0, 1.2)),
+                energy=seg_e,
+            ))
+
+    # 2. Seções de drop / clímax individuais
+    for sec in sections:
+        if sec.beats < bpb * 3:
+            continue
+        seg_e = float(np.mean(e_norm[sec.start_beat : sec.end_beat]))
+        seg_perc = float(np.mean(profile.percussive_ratio[sec.start_beat : sec.end_beat]))
+        if sec.label == "drop":
+            candidates.append(HighlightSegment(
+                start_beat=sec.start_beat,
+                end_beat=sec.end_beat,
+                label="main_drop",
+                score=float(np.clip(0.65 * seg_e + 0.25 * seg_perc + 0.15, 0.0, 1.2)),
+                energy=seg_e,
+            ))
+        elif sec.label in ("verse", "buildup") and seg_e >= 0.55:
+            candidates.append(HighlightSegment(
+                start_beat=sec.start_beat,
+                end_beat=sec.end_beat,
+                label="peak_chorus" if sec.label == "verse" else "buildup_groove",
+                score=float(np.clip(0.60 * seg_e + 0.30 * seg_perc, 0.0, 1.1)),
+                energy=seg_e,
+            ))
+
+    # 3. Janela deslizante de 32 batidas de maior energia combinada (caso não haja drop explícito)
+    win = min(bpb * 8, max(bpb * 4, n // 2))
+    best_w_score = -1.0
+    best_w_start = grid.downbeat_phase
+    for b in range(grid.downbeat_phase, max(grid.downbeat_phase + 1, n - win + 1), bpb):
+        w_e = float(np.mean(e_norm[b : b + win]))
+        w_p = float(np.mean(profile.percussive_ratio[b : b + win]))
+        sc = 0.70 * w_e + 0.30 * w_p
+        if sc > best_w_score:
+            best_w_score = sc
+            best_w_start = b
+    if best_w_score > 0:
+        candidates.append(HighlightSegment(
+            start_beat=int(best_w_start),
+            end_beat=int(min(n, best_w_start + win)),
+            label="peak_energy",
+            score=float(best_w_score),
+            energy=float(np.mean(e_norm[best_w_start : min(n, best_w_start + win)])),
+        ))
+
+    candidates.sort(key=lambda h: h.score, reverse=True)
+    selected: list[HighlightSegment] = []
+    for cand in candidates:
+        if any(abs(cand.start_beat - prev.start_beat) < bpb * 2 and abs(cand.end_beat - prev.end_beat) < bpb * 2
+               for prev in selected):
+            continue
+        selected.append(cand)
+        if len(selected) >= max_highlights:
+            break
+    return tuple(selected)

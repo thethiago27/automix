@@ -95,7 +95,11 @@ class TrackAudit(pydantic.BaseModel):
     sections: list[dict[str, Any]] = pydantic.Field(default_factory=list)
     cue_in_candidates: list[int] = pydantic.Field(default_factory=list)
     cue_out_candidates: list[int] = pydantic.Field(default_factory=list)
+    loop_candidates: list[dict[str, Any]] = pydantic.Field(default_factory=list)
+    highlights: list[dict[str, Any]] = pydantic.Field(default_factory=list)
     solo_fx: list[dict[str, Any]] = pydantic.Field(default_factory=list)
+    solo_loops: list[dict[str, Any]] = pydantic.Field(default_factory=list)
+    cuts: list[dict[str, Any]] = pydantic.Field(default_factory=list)
     fx_in_solo_bounds: bool = True
 
 
@@ -143,6 +147,8 @@ class TransitionAudit(pydantic.BaseModel):
     max_simultaneous_bass: float
     fx_out: dict[str, Any] | None = None
     fx_in: dict[str, Any] | None = None
+    loop_a: dict[str, Any] | None = None
+    loop_b: dict[str, Any] | None = None
     fx_bounds_ok: bool = True
     score: float
 

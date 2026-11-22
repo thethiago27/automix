@@ -30,7 +30,17 @@ from ..analysis import (
     refine_beat_grid,
     separate_stems,
 )
-from ..domain import AutomationCurves, BeatGrid, MixPlan, TempoRamp, TrackAnalysis, TrackEntry, TransitionSpec
+from ..domain import (
+    AutomationCurves,
+    BeatCut,
+    BeatGrid,
+    LoopSpec,
+    MixPlan,
+    TempoRamp,
+    TrackAnalysis,
+    TrackEntry,
+    TransitionSpec,
+)
 from ..dsp import (
     LR4ThreeBandFilter,
     apply_3band_isolator,
@@ -44,6 +54,7 @@ from ..dsp import (
     measure_lufs,
     measure_true_peak_db,
     normalize_loudness,
+    render_loop_clip,
     take_samples,
     tempo_ramp_source_times,
     time_stretch_constant,
@@ -281,6 +292,95 @@ def assemble_timeline(
     return out, spans
 
 
+def _apply_solo_loops_to_segment(
+    seg: np.ndarray,
+    sr: int,
+    grid: BeatGrid,
+    loops: tuple[LoopSpec, ...] | list[LoopSpec],
+    offset_seconds: float,
+    protect_lead: int = 0,
+    protect_tail: int = 0,
+) -> np.ndarray:
+    """Expande loops solo (`LoopSpec`) dentro de um trecho renderizado, sem cliques e preservando lead/tail."""
+    if not loops:
+        return seg
+    out = ensure_stereo(seg)
+    ordered = sorted(loops, key=lambda lp: lp.at_beat)
+    extra_shift = 0
+    xfade = max(16, int(round(0.008 * sr)))
+
+    for lp in ordered:
+        t0 = grid.time(lp.at_beat) - offset_seconds
+        t1 = grid.time(lp.at_beat + lp.length_beats) - offset_seconds
+        i0 = int(round(t0 * sr)) + extra_shift
+        i1 = int(round(t1 * sr)) + extra_shift
+        n = out.shape[1]
+        if i0 < protect_lead or i1 > n - protect_tail or i1 - i0 < 64:
+            continue
+
+        slice_audio = out[:, i0:i1].copy()
+        looped = render_loop_clip(slice_audio, sr=sr, bpm=grid.bpm, spec=lp)
+        head = out[:, :i0]
+        tail = out[:, i1:]
+
+        f = min(xfade, head.shape[1] // 2, looped.shape[1] // 4, tail.shape[1] // 2)
+        if f > 1:
+            w = _raised_cosine(f)[None, :]
+            looped[:, :f] = slice_audio[:, :f] * (1.0 - w) + looped[:, :f] * w
+            looped[:, -f:] = looped[:, -f:] * (1.0 - w) + slice_audio[:, -f:] * w
+
+        out = np.concatenate([head, looped, tail], axis=1).astype(np.float32)
+        extra_shift += looped.shape[1] - (i1 - i0)
+
+    return out
+
+
+def _stitch_with_xfade(chunks: list[np.ndarray], xfade_samples: int) -> np.ndarray:
+    """Concatena blocos de áudio com crossfade equal-power curto nas emendas (cortes internos no compasso)."""
+    if not chunks:
+        return np.zeros((2, 0), dtype=np.float32)
+    cur = ensure_stereo(chunks[0]).copy()
+    for nxt_raw in chunks[1:]:
+        nxt = ensure_stereo(nxt_raw)
+        ov = min(xfade_samples, cur.shape[1] // 4, nxt.shape[1] // 4)
+        if ov < 4:
+            cur = np.concatenate([cur, nxt], axis=1)
+            continue
+        u = np.linspace(0.0, 1.0, ov, dtype=np.float32)
+        w_out = np.cos(0.5 * np.pi * u)[None, :]
+        w_in = np.sin(0.5 * np.pi * u)[None, :]
+        blended = cur[:, -ov:] * w_out + nxt[:, :ov] * w_in
+        cur = np.concatenate([cur[:, :-ov], blended, nxt[:, ov:]], axis=1)
+    return cur.astype(np.float32)
+
+
+def _render_raw_solo_span(
+    deck: np.ndarray,
+    sr: int,
+    grid: BeatGrid,
+    t0: float,
+    t1: float,
+    crossover: LR4ThreeBandFilter,
+    lead: int = 0,
+    tail: int = 0,
+    fx: tuple | list | None = None,
+    loops: tuple[LoopSpec, ...] | list[LoopSpec] | None = None,
+) -> np.ndarray:
+    warm = int(round(_WARMUP_SECONDS * sr))
+    i0 = int(round(t0 * sr)) - lead
+    i1 = int(round(t1 * sr)) + tail
+    seg = take_samples(deck, i0 - warm, max(0, i1 - i0) + warm)
+    seg = apply_isolator_allpass(seg, crossover)[:, warm:]
+    if fx:
+        seg = apply_track_effects(seg, sr, grid, fx, offset_seconds=i0 / float(sr))
+    if loops:
+        seg = _apply_solo_loops_to_segment(
+            seg, sr, grid, loops, offset_seconds=i0 / float(sr),
+            protect_lead=lead, protect_tail=tail,
+        )
+    return seg
+
+
 def render_solo_part(
     deck: np.ndarray,
     sr: int,
@@ -291,22 +391,76 @@ def render_solo_part(
     lead: int = 0,
     tail: int = 0,
     fx: tuple | list | None = None,
+    loops: tuple[LoopSpec, ...] | list[LoopSpec] | None = None,
+    cuts: tuple[BeatCut, ...] | list[BeatCut] | None = None,
     lead_coherence: float = 1.0,
     tail_coherence: float = 1.0,
 ) -> TimelinePart:
     """Trecho solo `[t0, t1]` (s) do deck + `lead`/`tail` amostras de contexto para as emendas.
 
+    Suporta efeitos sincronizados (`fx`), repetições criativas (`loops`) e saltos internos no compasso (`cuts`).
     Passa pela mesma resposta de fase do isolador em 1.0 (com estado aquecido), garantindo continuidade
     de fase com a transição vizinha.
     """
-    warm = int(round(_WARMUP_SECONDS * sr))
-    i0 = int(round(t0 * sr)) - lead
-    i1 = int(round(t1 * sr)) + tail
-    seg = take_samples(deck, i0 - warm, max(0, i1 - i0) + warm)
-    seg = apply_isolator_allpass(seg, crossover)[:, warm:]
-    if fx:
-        seg = apply_track_effects(seg, sr, grid, fx, offset_seconds=i0 / float(sr))
-    return TimelinePart(audio=seg, lead=lead, tail=tail, lead_coherence=lead_coherence, tail_coherence=tail_coherence)
+    active_cuts: list[BeatCut] = []
+    if cuts:
+        b_lo = grid.beat(t0)
+        b_hi = grid.beat(t1)
+        for c in sorted(cuts, key=lambda x: x.start_beat):
+            if c.start_beat > b_lo + 0.5 and c.end_beat < b_hi - 0.5:
+                active_cuts.append(c)
+
+    if not active_cuts:
+        seg = _render_raw_solo_span(deck, sr, grid, t0, t1, crossover, lead=lead, tail=tail, fx=fx, loops=loops)
+        return TimelinePart(
+            audio=seg, lead=lead, tail=tail, lead_coherence=lead_coherence, tail_coherence=tail_coherence,
+        )
+
+    # Divide `[t0, t1]` em sub-trechos mantidos ao redor de cada corte interno
+    spans: list[tuple[float, float]] = []
+    cur_t = t0
+    for c in active_cuts:
+        cut_t0 = grid.time(c.start_beat)
+        cut_t1 = grid.time(c.end_beat)
+        if cut_t0 > cur_t + 0.05:
+            spans.append((cur_t, cut_t0))
+        cur_t = max(cur_t, cut_t1)
+    if t1 > cur_t + 0.05:
+        spans.append((cur_t, t1))
+
+    if not spans:
+        seg = _render_raw_solo_span(deck, sr, grid, t0, t1, crossover, lead=lead, tail=tail, fx=fx, loops=loops)
+        return TimelinePart(
+            audio=seg, lead=lead, tail=tail, lead_coherence=lead_coherence, tail_coherence=tail_coherence,
+        )
+
+    cut_xf = int(round(0.014 * sr))
+    half_xf_s = (cut_xf / 2.0) / float(sr)
+    rendered_chunks: list[np.ndarray] = []
+    for k, (s0, s1) in enumerate(spans):
+        is_first = k == 0
+        is_last = k == len(spans) - 1
+        # Cada lado do corte inclui meia janela de crossfade para manter o pulso exato no compasso!
+        seg_t0 = s0 if is_first else s0 - half_xf_s
+        seg_t1 = s1 if is_last else s1 + half_xf_s
+        b0, b1 = grid.beat(s0), grid.beat(s1)
+        sub_fx = [f for f in (fx or ()) if f.at_beat >= b0 - 0.25 and f.at_beat + f.duration_beats <= b1 + 0.25]
+        sub_loops = [
+            lp for lp in (loops or ()) if lp.at_beat >= b0 - 0.25 and lp.at_beat + lp.length_beats <= b1 + 0.25
+        ]
+        chunk = _render_raw_solo_span(
+            deck, sr, grid, seg_t0, seg_t1, crossover,
+            lead=lead if is_first else 0,
+            tail=tail if is_last else 0,
+            fx=sub_fx,
+            loops=sub_loops,
+        )
+        rendered_chunks.append(chunk)
+
+    combined = _stitch_with_xfade(rendered_chunks, cut_xf)
+    return TimelinePart(
+        audio=combined, lead=lead, tail=tail, lead_coherence=lead_coherence, tail_coherence=tail_coherence,
+    )
 
 
 def _local_phase_offset(deck: np.ndarray, sr: int, grid: BeatGrid, b0: float, b1: float) -> float:
@@ -496,6 +650,81 @@ def _apply_stem_transition_shaping(
     return seg_a, seg_b
 
 
+def _build_looped_deck_a(
+    audio_a: np.ndarray,
+    grid_a: BeatGrid,
+    start_a: float,
+    beats: float,
+    loop_spec: LoopSpec,
+    sr: int,
+) -> np.ndarray:
+    """Monta uma cópia virtual do Deck A onde `[start_a, start_a + beats + margem]` repete o loop limpo."""
+    src = ensure_stereo(audio_a)
+    s_t0 = grid_a.time(loop_spec.at_beat)
+    s_t1 = grid_a.time(loop_spec.at_beat + loop_spec.length_beats)
+    s_i0 = max(0, int(round(s_t0 * sr)))
+    s_i1 = max(s_i0 + 64, int(round(s_t1 * sr)))
+    loop_slice = take_samples(src, s_i0, s_i1 - s_i0)
+
+    dst_i0 = max(0, int(round(grid_a.time(start_a) * sr)))
+    # Estende além do fim da transição (+8 batidas) para alimentar o pad_after do Rubber Band sem silêncio
+    dst_i1 = int(round(grid_a.time(start_a + beats + 8.0) * sr))
+    needed = max(64, dst_i1 - dst_i0)
+    looped = render_loop_clip(loop_slice, sr=sr, bpm=grid_a.bpm, spec=loop_spec, target_samples=needed)
+
+    out_len = max(src.shape[1], dst_i0 + needed)
+    out = np.zeros((2, out_len), dtype=np.float32)
+    out[:, : src.shape[1]] = src
+
+    xf = min(int(round(0.010 * sr)), dst_i0, needed // 4)
+    orig_head = out[:, dst_i0 : dst_i0 + xf].copy() if xf > 1 else None
+    out[:, dst_i0 : dst_i0 + needed] = looped[:, :needed]
+    if orig_head is not None and xf > 1:
+        w = _raised_cosine(xf)[None, :]
+        out[:, dst_i0 : dst_i0 + xf] = orig_head * (1.0 - w) + out[:, dst_i0 : dst_i0 + xf] * w
+    return out
+
+
+def _build_looped_deck_b(
+    audio_b: np.ndarray,
+    grid_b: BeatGrid,
+    start_b: float,
+    beats: float,
+    loop_spec: LoopSpec,
+    sr: int,
+) -> np.ndarray:
+    """Monta uma cópia virtual do Deck B com Loop-In Teaser no início da transição, liberando em slip no compasso."""
+    src = ensure_stereo(audio_b)
+    s_t0 = grid_b.time(loop_spec.at_beat)
+    s_t1 = grid_b.time(loop_spec.at_beat + loop_spec.length_beats)
+    s_i0 = max(0, int(round(s_t0 * sr)))
+    s_i1 = max(s_i0 + 64, int(round(s_t1 * sr)))
+    loop_slice = take_samples(src, s_i0, s_i1 - s_i0)
+
+    # Libera sempre antes do final da virada para re-travar a fase no áudio real de B
+    max_teaser = max(loop_spec.length_beats, beats - min(4.0, beats * 0.25))
+    teaser_beats = min(float(loop_spec.total_beats), max_teaser)
+    dst_i0 = max(0, int(round(grid_b.time(start_b) * sr)))
+    dst_i1 = int(round(grid_b.time(start_b + teaser_beats) * sr))
+    needed = max(64, dst_i1 - dst_i0)
+    looped = render_loop_clip(loop_slice, sr=sr, bpm=grid_b.bpm, spec=loop_spec, target_samples=needed)
+
+    out = src.copy()
+    if dst_i0 + needed > out.shape[1]:
+        pad = np.zeros((2, dst_i0 + needed - out.shape[1]), dtype=np.float32)
+        out = np.concatenate([out, pad], axis=1)
+
+    xf = min(int(round(0.010 * sr)), needed // 4, max(0, out.shape[1] - (dst_i0 + needed)))
+    orig_tail = out[:, dst_i0 + needed - xf : dst_i0 + needed].copy() if xf > 1 else None
+    out[:, dst_i0 : dst_i0 + needed] = looped[:, :needed]
+    if orig_tail is not None and xf > 1:
+        w = _raised_cosine(xf)[None, :]
+        out[:, dst_i0 + needed - xf : dst_i0 + needed] = (
+            out[:, dst_i0 + needed - xf : dst_i0 + needed] * (1.0 - w) + orig_tail * w
+        )
+    return out
+
+
 def render_transition(
     audio_a: np.ndarray,
     grid_a: BeatGrid,
@@ -509,7 +738,7 @@ def render_transition(
     high_hz: float = 2500.0,
     stem_cache_dir: Path | None = None,
 ) -> RenderedTransition:
-    """Renderiza uma transição completa entre A e B com beatmatching, EQ LR4, SVF e FX.
+    """Renderiza uma transição completa entre A e B com beatmatching, loops, EQ LR4, SVF e FX.
 
     `audio_a`/`audio_b` são decks prontos (`prepare_deck`: tom já transposto) e as grades já devem
     estar regularizadas. A transição começa com A exatamente no andamento original e termina com B
@@ -524,6 +753,18 @@ def render_transition(
     grid_a = grid_a.shifted(_local_phase_offset(audio_a, sr, grid_a, start_a, start_a + beats))
     grid_b = grid_b.shifted(_local_phase_offset(audio_b, sr, grid_b, start_b, start_b + beats))
 
+    # 1b. Loops de transição (Loop-Out no Deck A / Loop-In Teaser no Deck B) construídos antes do warp
+    deck_a_src = (
+        _build_looped_deck_a(audio_a, grid_a, start_a, beats, spec.loop_a, sr)
+        if spec.loop_a is not None
+        else audio_a
+    )
+    deck_b_src = (
+        _build_looped_deck_b(audio_b, grid_b, start_b, beats, spec.loop_b, sr)
+        if spec.loop_b is not None
+        else audio_b
+    )
+
     # 2. Rampa de BPM ancorada no andamento LOCAL real das duas pontas (velocidade 1.0 nas emendas)
     ramp = TempoRamp(
         bpm_start=grid_a.local_bpm(start_a),
@@ -536,8 +777,8 @@ def render_transition(
     warm = int(round(_WARMUP_SECONDS * sr))
 
     # 3. Beatmatching: warp com contexto antes/depois (sem bordas silenciosas do stretcher)
-    a_full = warp_to_tempo_ramp(audio_a, sr, grid_a, start_beat=start_a, ramp=ramp, pad_before=pad, pad_after=pad)
-    b_full = warp_to_tempo_ramp(audio_b, sr, grid_b, start_beat=start_b, ramp=ramp, pad_before=pad, pad_after=pad)
+    a_full = warp_to_tempo_ramp(deck_a_src, sr, grid_a, start_beat=start_a, ramp=ramp, pad_before=pad, pad_after=pad)
+    b_full = warp_to_tempo_ramp(deck_b_src, sr, grid_b, start_beat=start_b, ramp=ramp, pad_before=pad, pad_after=pad)
 
     # 4. Compensa a latência residual do time-stretcher, que varia com a razão de velocidade (ex.: B
     #    entrando a 1.16x chega ~7 ms atrasado em relação a A em 1.0x). Medida com piloto sintético na
@@ -711,6 +952,8 @@ def render_mix(
                     lead=xf if prev_tr is not None else 0,
                     tail=xf if next_tr is not None else 0,
                     fx=entry.fx,
+                    loops=entry.loops,
+                    cuts=entry.cuts,
                     lead_coherence=prev_tr.b_seam_coherence if prev_tr is not None else 1.0,
                     tail_coherence=next_tr.a_seam_coherence if next_tr is not None else 1.0,
                 )

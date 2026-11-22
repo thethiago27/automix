@@ -346,6 +346,36 @@ def test_deterministic_audit_detects_flaws_and_session_fixes_them() -> None:
     assert bad["ok"] is False
     session.plan.validate()
 
+    # 7. Testa novas ferramentas do DJ Inteligente no ReviewSession (loop_out_blend, backspin_cut, solo_loops, cuts)
+    r_loop = session.update_transition(
+        0,
+        style="loop_out_blend",
+        beats=8,
+        loop_a={"at_beat": 48.0, "length_beats": 4.0, "repeats": 2, "mode": "ramp_hpf", "role": "loop_out"},
+        reason="Testar Loop-Out instrumental na transição 0",
+    )
+    assert r_loop["ok"] is True
+    assert session.plan.transitions[0].style == "loop_out_blend"
+    assert session.plan.transitions[0].loop_a is not None
+
+    r_back = session.update_transition(
+        1, style="backspin_cut", beats=8, reason="Testar backspin_cut com fx_out automático",
+    )
+    assert r_back["ok"] is True
+    assert session.plan.transitions[1].fx_out is not None
+    assert session.plan.transitions[1].fx_out.kind == "backspin"
+
+    r_trk_smart = session.update_track_settings(
+        "t1",
+        solo_loops=[{"at_beat": 16.0, "length_beats": 4.0, "repeats": 2, "mode": "repeat", "role": "solo_hook"}],
+        cuts=[{"start_beat": 28, "end_beat": 40, "reason": "pular trecho"}],
+        reason="Adicionar loop solo e corte interno na faixa t1",
+    )
+    assert r_trk_smart["ok"] is True
+    assert len(session.plan.tracks[0].loops) == 1
+    assert len(session.plan.tracks[0].cuts) == 1
+    session.plan.validate()
+
 
 def test_agentic_review_loop_with_tools_and_finalize() -> None:
     plan, analyses = _make_flawed_plan()

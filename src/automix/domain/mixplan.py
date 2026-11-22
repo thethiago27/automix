@@ -21,6 +21,9 @@ TransitionStyle = Literal[
     "stem_vocal_bridge",
     "drop_swap",
     "vinyl_brake_cut",
+    "loop_out_blend",
+    "backspin_cut",
+    "riser_drop_swap",
 ]
 
 TRANSITION_STYLES: tuple[TransitionStyle, ...] = (
@@ -31,6 +34,9 @@ TRANSITION_STYLES: tuple[TransitionStyle, ...] = (
     "stem_vocal_bridge",
     "drop_swap",
     "vinyl_brake_cut",
+    "loop_out_blend",
+    "backspin_cut",
+    "riser_drop_swap",
 )
 
 EffectKind = Literal[
@@ -41,6 +47,14 @@ EffectKind = Literal[
     "vinyl_brake",
     "flanger",
     "eq_kill",
+    "backspin",
+    "trans_gate",
+    "phaser",
+    "noise_riser",
+    "spiral_echo",
+    "bitcrush",
+    "slip_roll",
+    "sub_drop",
 ]
 
 EFFECT_KINDS: tuple[EffectKind, ...] = (
@@ -51,9 +65,29 @@ EFFECT_KINDS: tuple[EffectKind, ...] = (
     "vinyl_brake",
     "flanger",
     "eq_kill",
+    "backspin",
+    "trans_gate",
+    "phaser",
+    "noise_riser",
+    "spiral_echo",
+    "bitcrush",
+    "slip_roll",
+    "sub_drop",
 )
 
 EnergyArc = Literal["warmup_peak_cooldown", "ascending", "club_peak", "chill", "keep_order"]
+
+MixMode = Literal["full", "club", "quick_mix", "festival"]
+MIX_MODES: tuple[MixMode, ...] = ("full", "club", "quick_mix", "festival")
+
+CreativityLevel = Literal["subtle", "club", "festival"]
+CREATIVITY_LEVELS: tuple[CreativityLevel, ...] = ("subtle", "club", "festival")
+
+LoopMode = Literal["repeat", "ramp_hpf", "ramp_lpf", "roll_halving", "echo_fade"]
+LOOP_MODES: tuple[LoopMode, ...] = ("repeat", "ramp_hpf", "ramp_lpf", "roll_halving", "echo_fade")
+
+LoopRole = Literal["solo_hook", "buildup_roll", "loop_out", "loop_in"]
+LOOP_ROLES: tuple[LoopRole, ...] = ("solo_hook", "buildup_roll", "loop_out", "loop_in")
 
 
 @dataclass(frozen=True)
@@ -62,14 +96,114 @@ class MasterConfig:
     target_lufs: float = -14.0
     true_peak_db: float = -1.0
     energy_arc: EnergyArc = "warmup_peak_cooldown"
+    mix_mode: MixMode = "club"
+    creativity: CreativityLevel = "club"
     crossover_low_hz: float = 250.0
     crossover_high_hz: float = 2500.0
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
             raise ValueError("sample_rate precisa ser positivo")
+        if self.mix_mode not in MIX_MODES:
+            raise ValueError(f"mix_mode desconhecido: {self.mix_mode!r} (opções: {', '.join(MIX_MODES)})")
+        if self.creativity not in CREATIVITY_LEVELS:
+            raise ValueError(
+                f"creativity desconhecido: {self.creativity!r} (opções: {', '.join(CREATIVITY_LEVELS)})"
+            )
         if not (20.0 < self.crossover_low_hz < self.crossover_high_hz < self.sample_rate * 0.45):
             raise ValueError("frequências de crossover inválidas")
+
+
+@dataclass(frozen=True)
+class LoopSpec:
+    """Especificação de repetição/loop DJ sincronizada à grade de batidas."""
+
+    at_beat: float
+    length_beats: float
+    repeats: int = 2
+    mode: LoopMode = "repeat"
+    role: LoopRole = "solo_hook"
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.at_beat < 0:
+            raise ValueError("at_beat do loop não pode ser negativo")
+        if self.length_beats <= 0:
+            raise ValueError("length_beats do loop precisa ser maior que zero")
+        if self.repeats < 2:
+            raise ValueError("repeats do loop precisa ser >= 2")
+        if self.mode not in LOOP_MODES:
+            raise ValueError(f"modo de loop desconhecido: {self.mode!r} (opções: {', '.join(LOOP_MODES)})")
+        if self.role not in LOOP_ROLES:
+            raise ValueError(f"papel de loop desconhecido: {self.role!r} (opções: {', '.join(LOOP_ROLES)})")
+
+    @property
+    def extra_beats(self) -> float:
+        """Batidas extras inseridas na linha do tempo por este loop."""
+        return float(self.repeats - 1) * float(self.length_beats)
+
+    @property
+    def total_beats(self) -> float:
+        return float(self.repeats) * float(self.length_beats)
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "at_beat": round(float(self.at_beat), 3),
+            "length_beats": round(float(self.length_beats), 3),
+            "repeats": int(self.repeats),
+            "mode": self.mode,
+            "role": self.role,
+        }
+        if self.params:
+            out["params"] = dict(self.params)
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LoopSpec:
+        return cls(
+            at_beat=float(data["at_beat"]),
+            length_beats=float(data["length_beats"]),
+            repeats=int(data.get("repeats", 2)),
+            mode=data.get("mode", "repeat"),
+            role=data.get("role", "solo_hook"),
+            params=dict(data.get("params", {})),
+        )
+
+
+@dataclass(frozen=True)
+class BeatCut:
+    """Salto interno alinhado ao compasso (pula de `start_beat` direto para `end_beat`)."""
+
+    start_beat: int
+    end_beat: int
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.start_beat < 0:
+            raise ValueError("start_beat do corte não pode ser negativo")
+        if self.end_beat <= self.start_beat:
+            raise ValueError(f"end_beat ({self.end_beat}) precisa ser maior que start_beat ({self.start_beat})")
+
+    @property
+    def skipped_beats(self) -> int:
+        return self.end_beat - self.start_beat
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "start_beat": int(self.start_beat),
+            "end_beat": int(self.end_beat),
+        }
+        if self.reason:
+            out["reason"] = self.reason
+        return out
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BeatCut:
+        return cls(
+            start_beat=int(data["start_beat"]),
+            end_beat=int(data["end_beat"]),
+            reason=str(data.get("reason", "")),
+        )
 
 
 @dataclass(frozen=True)
@@ -260,7 +394,7 @@ class AutomationCurves:
 
 @dataclass(frozen=True)
 class TrackEntry:
-    """Uma faixa posicionada no setlist com seus pontos de entrada/saída em batidas e FX."""
+    """Uma faixa posicionada no setlist com seus pontos de entrada/saída, cortes internos, loops e FX."""
 
     id: str
     file: str
@@ -273,12 +407,34 @@ class TrackEntry:
     pitch_shift_semitones: int = 0
     gain_db: float = 0.0
     fx: tuple[EffectSpec, ...] = ()
+    loops: tuple[LoopSpec, ...] = ()
+    cuts: tuple[BeatCut, ...] = ()
 
     def __post_init__(self) -> None:
         if self.bpm <= 0:
             raise ValueError(f"BPM inválido em {self.id}: {self.bpm}")
         if self.cue_out <= self.cue_in:
             raise ValueError(f"cue_out ({self.cue_out}) precisa ser maior que cue_in ({self.cue_in}) em {self.id}")
+        if self.cuts:
+            ordered = sorted(self.cuts, key=lambda c: c.start_beat)
+            prev_end = self.cue_in
+            for c in ordered:
+                if c.start_beat <= self.cue_in or c.end_beat >= self.cue_out:
+                    raise ValueError(
+                        f"corte [{c.start_beat}..{c.end_beat}] fora de (cue_in={self.cue_in}, cue_out={self.cue_out}) "
+                        f"em {self.id}"
+                    )
+                if c.start_beat < prev_end:
+                    raise ValueError(f"cortes sobrepostos em {self.id}")
+                prev_end = c.end_beat
+
+    @property
+    def effective_beats(self) -> float:
+        """Duração efetiva tocada em batidas considerando cue_in/cue_out, cortes e loops solo."""
+        base = float(self.cue_out - self.cue_in)
+        skipped = sum(float(c.skipped_beats) for c in self.cuts)
+        added = sum(lp.extra_beats for lp in self.loops)
+        return max(1.0, base - skipped + added)
 
 
 @dataclass(frozen=True)
@@ -294,6 +450,8 @@ class TransitionSpec:
     stem_mode: Literal["none", "vocal_duck_a", "vocal_bridge_a", "drum_swap"] = "none"
     fx_out: EffectSpec | None = None
     fx_in: EffectSpec | None = None
+    loop_a: LoopSpec | None = None
+    loop_b: LoopSpec | None = None
     curves: AutomationCurves | None = None
     metrics: dict[str, float] = field(default_factory=dict)
 
@@ -332,3 +490,17 @@ class MixPlan:
                 raise ValueError(f"transição #{idx} ({tr.beats} batidas) excede duração útil de {a.id}")
             if tr.beats > (b.cue_out - b.cue_in):
                 raise ValueError(f"transição #{idx} ({tr.beats} batidas) excede duração útil de {b.id}")
+        # Cortes internos precisam ficar estritamente na zona solo de cada faixa
+        for idx, entry in enumerate(self.tracks):
+            if not entry.cuts:
+                continue
+            tr_in = self.transitions[idx - 1].beats if idx > 0 else 0
+            tr_out = self.transitions[idx].beats if idx < len(self.tracks) - 1 else 0
+            solo_start = entry.cue_in + tr_in
+            solo_end = entry.cue_out - tr_out
+            for c in entry.cuts:
+                if c.start_beat < solo_start or c.end_beat > solo_end:
+                    raise ValueError(
+                        f"corte [{c.start_beat}..{c.end_beat}] em {entry.id} invade zona de transição "
+                        f"(zona solo: [{solo_start}..{solo_end}])"
+                    )

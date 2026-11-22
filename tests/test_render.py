@@ -8,7 +8,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from automix.domain import MasterConfig, MixPlan, TrackEntry, TransitionSpec
+from automix.domain import BeatCut, EffectSpec, LoopSpec, MasterConfig, MixPlan, TrackEntry, TransitionSpec
 from automix.render import TimelinePart, assemble_timeline, render_mix
 
 
@@ -83,3 +83,52 @@ def test_render_mix_transition_is_gapless_and_keeps_the_pulse(tmp_path: Path) ->
     assert len(ioi_ms) > 40
     assert np.all((ioi_ms > 465.0) & (ioi_ms < 495.0)), "intervalo entre kicks fora de 122-128 BPM"
     assert np.max(np.abs(np.diff(ioi_ms))) < 8.0, "salto de pulso (engasgo) entre batidas consecutivas"
+
+
+def test_render_mix_with_cuts_solo_loops_and_transition_loops(tmp_path: Path) -> None:
+    """Renderiza um set com corte interno (BeatCut), loop solo e loop_out/loop_in na transição."""
+    sr = 44100
+    a = _track(tmp_path / "loop_a.wav", 124.0, pad_hz=520.0, seconds=36.0)
+    b = _track(tmp_path / "loop_b.wav", 124.0, pad_hz=680.0, seconds=36.0)
+
+    base_plan = MixPlan(
+        tracks=[
+            TrackEntry(id="a", file=str(a), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56),
+            TrackEntry(id="b", file=str(b), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56),
+        ],
+        transitions=[TransitionSpec(from_id="a", to_id="b", style="bass_swap", beats=8)],
+        master=MasterConfig(),
+    )
+    smart_plan = MixPlan(
+        tracks=[
+            TrackEntry(
+                id="a", file=str(a), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56,
+                cuts=(BeatCut(start_beat=16, end_beat=32, reason="pular trecho"),),
+                loops=(LoopSpec(at_beat=8.0, length_beats=4.0, repeats=2, mode="ramp_hpf", role="solo_hook"),),
+            ),
+            TrackEntry(
+                id="b", file=str(b), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56,
+                fx=(EffectSpec(kind="sub_drop", at_beat=24.0, duration_beats=4.0, params={"level": 0.4}),),
+            ),
+        ],
+        transitions=[
+            TransitionSpec(
+                from_id="a", to_id="b", style="loop_out_blend", beats=8,
+                loop_a=LoopSpec(at_beat=48.0, length_beats=4.0, repeats=2, mode="ramp_hpf", role="loop_out"),
+                loop_b=LoopSpec(at_beat=0.0, length_beats=4.0, repeats=2, mode="repeat", role="loop_in"),
+                fx_out=EffectSpec(kind="noise_riser", at_beat=0.0, duration_beats=4.0, params={"mode": "up"}),
+            ),
+        ],
+        master=MasterConfig(mix_mode="club", creativity="club"),
+    )
+    smart_plan.validate()
+
+    res_base = render_mix(base_plan, stem_cache_dir=None)
+    res_smart = render_mix(smart_plan, stem_cache_dir=None)
+
+    assert np.all(np.isfinite(res_smart.audio))
+    assert res_smart.audio.shape[0] == 2
+    # Corte removeu 16 batidas, loop solo adicionou 4 batidas extra => líquido ~ -12 batidas (~ -5.8s)
+    beat_sec = 60.0 / 124.0
+    delta_sec = (res_smart.audio.shape[1] - res_base.audio.shape[1]) / sr
+    assert abs(delta_sec - (-12.0 * beat_sec)) < 1.2, f"variação de duração inesperada: {delta_sec:.2f}s"

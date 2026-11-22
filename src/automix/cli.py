@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import analyze_track, load_audio
-from .domain import EFFECT_KINDS, EffectSpec
+from .domain import CREATIVITY_LEVELS, EFFECT_KINDS, MIX_MODES, EffectSpec
 from .dsp import apply_track_effects, normalize_loudness, true_peak_limiter
 from .io import load_mixplan, save_analysis, save_mixplan
 from .ml import load_reviewed_transitions, train_policy_net
@@ -102,11 +102,15 @@ def cmd_auto(args: argparse.Namespace) -> int:
     print("Planejando setlist e otimizando transições (ML/DDSP)...")
     opts = PlanOptions(
         energy_arc=args.arc,
+        mix_mode=args.mix_mode,
+        creativity=args.creativity,
         target_lufs=args.lufs,
         transition_beats=args.beats,
         allow_pitch_shift=not args.no_pitch_shift,
         use_stems=args.stems,
         add_track_fx=not args.no_fx,
+        allow_loops=not args.no_loops,
+        allow_cuts=not args.no_cuts,
         ddsp_steps=args.ddsp_steps,
         model_path=args.model,
         base_dir=out_yaml.parent.resolve(),
@@ -306,6 +310,22 @@ def cmd_fx(args: argparse.Namespace) -> int:
         params = {"period_beats": 4.0, "feedback": 0.45, "mix": 0.55}
     elif args.effect == "eq_kill":
         params = {"band": args.band, "gain": 0.0}
+    elif args.effect == "backspin":
+        params = {"speed_end": 5.5, "curve_power": 2.2}
+    elif args.effect == "trans_gate":
+        params = {"subdivision": 0.25, "duty": 0.45, "depth": 0.90}
+    elif args.effect == "phaser":
+        params = {"period_beats": 8.0, "feedback": 0.45, "mix": 0.55}
+    elif args.effect == "noise_riser":
+        params = {"mode": "up", "start_hz": 280.0, "end_hz": 8200.0, "q": 2.6, "level": 0.28}
+    elif args.effect == "spiral_echo":
+        params = {"subdivision": args.subdivision, "feedback": args.feedback, "pitch_ratio": 1.06, "tail_beats": 2.0}
+    elif args.effect == "bitcrush":
+        params = {"bits": 6.0, "downsample": 6, "mix": 0.75, "ramp": True}
+    elif args.effect == "slip_roll":
+        params = {"loop_beats": 0.5, "hpf_start_hz": 120.0, "hpf_end_hz": 1800.0}
+    elif args.effect == "sub_drop":
+        params = {"start_hz": 92.0, "end_hz": 34.0, "level": 0.42, "decay_beats": 2.5}
 
     spec = EffectSpec(kind=args.effect, at_beat=at_beat, duration_beats=float(args.beats), params=params)
     processed = apply_track_effects(audio, sr, ana.grid, (spec,))
@@ -411,13 +431,19 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--arc", default="warmup_peak_cooldown",
                     choices=["warmup_peak_cooldown", "ascending", "club_peak", "chill", "keep_order"],
                     help="curva de energia do set")
+    au.add_argument("--mix-mode", default="club", choices=list(MIX_MODES),
+                    help="seleção de trechos: full, club (padrão), quick_mix ou festival")
+    au.add_argument("--creativity", default="club", choices=list(CREATIVITY_LEVELS),
+                    help="nível de criatividade DJ (FX/loops/cortes): subtle, club (padrão) ou festival")
     au.add_argument("--beats", type=int, help="força duração fixa de transição em batidas (ex.: 16 ou 32)")
     au.add_argument("--lufs", type=float, default=-14.0, help="loudness alvo EBU R128 em LUFS (padrão: -14.0)")
     au.add_argument("--ddsp-steps", type=int, default=120, help="iterações do otimizador DDSP por transição")
     au.add_argument("--model", help="checkpoint .pt treinado da TransitionPolicyNet (opcional)")
     au.add_argument("--stems", action="store_true", help="habilita separação de stems nas transições")
     au.add_argument("--no-pitch-shift", action="store_true", help="desativa pitch-shift harmônico ±1 semitom")
-    au.add_argument("--no-fx", action="store_true", help="não agenda efeitos DJ solo nos risers")
+    au.add_argument("--no-fx", action="store_true", help="não agenda efeitos DJ solo")
+    au.add_argument("--no-loops", action="store_true", help="desativa loops automáticos (Loop-Out / Loop-In / solo)")
+    au.add_argument("--no-cuts", action="store_true", help="desativa cortes internos em trechos parados")
     au.add_argument("--no-neural", action="store_true", help="usa detector de batidas librosa")
     au.add_argument("--reanalyze", action="store_true", help="ignora .analysis.json em cache")
     au.add_argument("--review", action="store_true",

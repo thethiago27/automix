@@ -5,7 +5,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from automix.domain import BeatGrid, BeatSpectralProfile, MusicalKey, TrackAnalysis
+from automix.analysis import find_highlights, find_loop_candidates
+from automix.domain import BeatGrid, BeatSpectralProfile, MusicalKey, Section, TrackAnalysis
 from automix.ml import (
     DifferentiableDJMixer,
     PsychoacousticMixLoss,
@@ -15,7 +16,7 @@ from automix.ml import (
     optimize_transition_ddsp,
     train_policy_net,
 )
-from automix.planner import AutoMixPlanner, PlanOptions, sequence_tracks
+from automix.planner import AutoMixPlanner, PlanOptions, select_internal_cuts, sequence_tracks
 
 
 def _make_track(
@@ -148,3 +149,98 @@ def test_auto_planner_builds_valid_mixplan() -> None:
     assert len(plan.tracks) == 3
     assert len(plan.transitions) == 2
     assert all(tr.curves is not None for tr in plan.transitions)
+
+
+def test_smart_dj_planner_modes_loops_cuts_and_new_styles(tmp_path) -> None:
+    """Valida find_loop_candidates, find_highlights, cortes internos, mix_modes e 10 estilos DDSP/PolicyNet."""
+    # Constrói 3 faixas longas (160 batidas) com intro, drop, breakdown parado no meio e outro instrumental
+    def _long_track(file: str, bpm: float, key: str, base_e: float) -> TrackAnalysis:
+        tr = _make_track(file, bpm, key, base_e, n_beats=160)
+        rms = tr.profile.rms.copy()
+        voc = tr.profile.vocal_activity.copy()
+        perc = tr.profile.percussive_ratio.copy()
+        rms[:24] = base_e * 0.45          # intro
+        rms[24:40] = np.linspace(base_e * 0.5, base_e * 0.95, 16)  # buildup
+        rms[40:76] = base_e * 1.15        # drop 1
+        rms[76:112] = base_e * 0.25       # breakdown longo e parado (36 batidas!)
+        rms[112:140] = base_e * 1.05      # drop 2
+        rms[140:] = base_e * 0.50         # outro instrumental
+        voc[:] = 0.08
+        voc[48:64] = 0.72
+        perc[76:112] = 0.12
+        perc[140:] = 0.78
+
+        prof = BeatSpectralProfile(
+            rms=rms, low_db=tr.profile.low_db, mid_db=tr.profile.mid_db, high_db=tr.profile.high_db,
+            peak=tr.profile.peak, centroid=tr.profile.centroid, flatness=tr.profile.flatness,
+            percussive_ratio=perc, vocal_activity=voc, chroma=tr.profile.chroma, mfcc=tr.profile.mfcc,
+        )
+        secs = (
+            Section(0, 24, "intro", float(np.mean(rms[:24]))),
+            Section(24, 40, "buildup", float(np.mean(rms[24:40]))),
+            Section(40, 76, "drop", float(np.mean(rms[40:76]))),
+            Section(76, 112, "breakdown", float(np.mean(rms[76:112]))),
+            Section(112, 140, "drop", float(np.mean(rms[112:140]))),
+            Section(140, 160, "outro", float(np.mean(rms[140:]))),
+        )
+        loops = find_loop_candidates(prof, secs, tr.grid)
+        hls = find_highlights(prof, secs, tr.grid, drop_beat=40)
+        assert len(loops) > 0
+        assert len(hls) > 0
+        return TrackAnalysis(
+            file=file, grid=tr.grid, duration=tr.duration,
+            key=tr.key, key_confidence=0.9, lufs=-10.0, true_peak_db=-0.5,
+            profile=prof, sections=secs, drop=40, risers=((24, 40),),
+            cue_in_candidates=(0, 8, 16, 24), cue_out_candidates=(140, 148, 156),
+            loop_candidates=loops, highlights=hls, embedding=tr.embedding,
+        )
+
+    t1 = _long_track("long1.wav", 124.0, "8A", 0.55)
+    t2 = _long_track("long2.wav", 126.0, "9A", 0.65)
+    t3 = _long_track("long3.wav", 128.0, "10A", 0.75)
+
+    # Cortes internos devem detectar o breakdown parado [76..112] no modo club
+    cuts = select_internal_cuts(t1, solo_start=8, solo_end=148, mix_mode="club")
+    assert len(cuts) >= 1
+    assert cuts[0].start_beat >= 76 and cuts[0].end_beat <= 112
+
+    # Compara modo full vs quick_mix vs festival
+    plan_full = AutoMixPlanner(
+        PlanOptions(mix_mode="full", creativity="subtle", ddsp_steps=20, allow_cuts=False, allow_loops=False)
+    ).plan([t1, t2, t3])
+    plan_quick = AutoMixPlanner(
+        PlanOptions(mix_mode="quick_mix", creativity="club", ddsp_steps=20)
+    ).plan([t1, t2, t3])
+    plan_fest = AutoMixPlanner(
+        PlanOptions(mix_mode="festival", creativity="festival", ddsp_steps=20)
+    ).plan([t1, t2, t3])
+
+    for p in (plan_full, plan_quick, plan_fest):
+        p.validate()
+
+    # Quick mix deve ser significativamente mais enxuto que Full
+    beats_full = sum(e.effective_beats for e in plan_full.tracks)
+    beats_quick = sum(e.effective_beats for e in plan_quick.tracks)
+    assert beats_quick < beats_full
+
+    # Otimizador DDSP aceita os 3 novos estilos
+    for new_style in ("loop_out_blend", "backspin_cut", "riser_drop_swap"):
+        curves, metrics = optimize_transition_ddsp(
+            t1.profile, t2.profile, cue_out_a=148, cue_in_b=16, n_beats=16,
+            style=new_style, steps=30,  # type: ignore[arg-type]
+        )
+        assert abs(curves.gain_a[0] - 1.0) < 1e-5
+        assert abs(curves.gain_b[-1] - 1.0) < 1e-5
+        assert np.isfinite(metrics["total"])
+        assert np.isfinite(metrics["improvement_pct"])
+
+    # Retrocompatibilidade de checkpoint legado com 7 estilos
+    legacy_net = TransitionPolicyNet(n_styles=7)
+    legacy_path = tmp_path / "legacy_7.pt"
+    legacy_net.save_checkpoint(legacy_path)
+    loaded_legacy = TransitionPolicyNet.load_checkpoint(legacy_path, device="cpu")
+    assert loaded_legacy.n_styles == 7
+    ctx = build_transition_context(t1.profile, t2.profile, 148, 16, 16)
+    st_leg, probs_leg, _ = loaded_legacy.predict(ctx)
+    assert st_leg in probs_leg
+    assert len(probs_leg) == 7

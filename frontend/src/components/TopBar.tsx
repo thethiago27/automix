@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Code2,
   Compass,
+  Disc3,
   ExternalLink,
   FolderGit2,
   FolderOpen,
@@ -48,6 +49,7 @@ const STEPS: { id: StudioStep; label: string }[] = [
 ];
 
 const QUICK_TOOLS: { id: StudioTool; label: string; hint: string; icon: typeof Compass }[] = [
+  { id: 'console', label: 'Mesa DJ', hint: 'Mesa de DJ ao vivo com 2 decks, loops, crossfader e FX', icon: Disc3 },
   { id: 'camelot', label: 'Harmonia', hint: 'Roda de Camelot e músicas compatíveis', icon: Compass },
   { id: 'fxlab', label: 'Efeitos', hint: 'Aplicar efeitos no ritmo de uma música', icon: Wand2 },
 ];

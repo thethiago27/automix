@@ -9,7 +9,9 @@ import yaml
 
 from ..domain import (
     AutomationCurves,
+    BeatCut,
     EffectSpec,
+    LoopSpec,
     MasterConfig,
     MixPlan,
     TrackEntry,
@@ -25,6 +27,8 @@ def dump_mixplan(plan: MixPlan) -> str:
             "target_lufs": round(plan.master.target_lufs, 2),
             "true_peak_db": round(plan.master.true_peak_db, 2),
             "energy_arc": plan.master.energy_arc,
+            "mix_mode": plan.master.mix_mode,
+            "creativity": plan.master.creativity,
             "crossover_low_hz": round(plan.master.crossover_low_hz, 1),
             "crossover_high_hz": round(plan.master.crossover_high_hz, 1),
         },
@@ -50,6 +54,10 @@ def dump_mixplan(plan: MixPlan) -> str:
             item["pitch_shift_semitones"] = int(t.pitch_shift_semitones)
         if abs(t.gain_db) > 1e-4:
             item["gain_db"] = round(float(t.gain_db), 2)
+        if t.cuts:
+            item["cuts"] = [c.to_dict() for c in t.cuts]
+        if t.loops:
+            item["loops"] = [lp.to_dict() for lp in t.loops]
         if t.fx:
             item["fx"] = [fx.to_dict() for fx in t.fx]
         data["tracks"].append(item)
@@ -65,6 +73,10 @@ def dump_mixplan(plan: MixPlan) -> str:
         if tr.use_stems:
             item["use_stems"] = True
             item["stem_mode"] = tr.stem_mode
+        if tr.loop_a:
+            item["loop_a"] = tr.loop_a.to_dict()
+        if tr.loop_b:
+            item["loop_b"] = tr.loop_b.to_dict()
         if tr.fx_out:
             item["fx_out"] = tr.fx_out.to_dict()
         if tr.fx_in:
@@ -75,7 +87,10 @@ def dump_mixplan(plan: MixPlan) -> str:
             item["curves"] = tr.curves.to_dict()
         data["transitions"].append(item)
 
-    header = "# Roteiro AutoMix DJ (editável — ajuste cues, estilos, efeitos ou curvas e rode `automix render`)\n"
+    header = (
+        "# Roteiro AutoMix DJ (editável — ajuste cues, trechos, loops, estilos, FX ou curvas "
+        "e rode `automix render`)\n"
+    )
     return header + yaml.safe_dump(data, sort_keys=False, allow_unicode=True, width=120)
 
 
@@ -98,6 +113,8 @@ def load_mixplan(path: Path | str) -> MixPlan:
         target_lufs=float(m.get("target_lufs", -14.0)),
         true_peak_db=float(m.get("true_peak_db", -1.0)),
         energy_arc=m.get("energy_arc", "warmup_peak_cooldown"),
+        mix_mode=m.get("mix_mode", "club"),
+        creativity=m.get("creativity", "club"),
         crossover_low_hz=float(m.get("crossover_low_hz", 250.0)),
         crossover_high_hz=float(m.get("crossover_high_hz", 2500.0)),
     )
@@ -105,6 +122,8 @@ def load_mixplan(path: Path | str) -> MixPlan:
     tracks: list[TrackEntry] = []
     for item in raw.get("tracks", []):
         fx = tuple(EffectSpec.from_dict(f) for f in item.get("fx", ()))
+        loops = tuple(LoopSpec.from_dict(lp) for lp in item.get("loops", ()))
+        cuts = tuple(BeatCut.from_dict(c) for c in item.get("cuts", ()))
         tracks.append(TrackEntry(
             id=str(item["id"]),
             file=str(item["file"]),
@@ -117,6 +136,8 @@ def load_mixplan(path: Path | str) -> MixPlan:
             pitch_shift_semitones=int(item.get("pitch_shift_semitones", 0)),
             gain_db=float(item.get("gain_db", 0.0)),
             fx=fx,
+            loops=loops,
+            cuts=cuts,
         ))
 
     transitions: list[TransitionSpec] = []
@@ -125,6 +146,8 @@ def load_mixplan(path: Path | str) -> MixPlan:
         curves = AutomationCurves.from_dict(curves_raw) if isinstance(curves_raw, dict) else None
         fx_out = EffectSpec.from_dict(item["fx_out"]) if item.get("fx_out") else None
         fx_in = EffectSpec.from_dict(item["fx_in"]) if item.get("fx_in") else None
+        loop_a = LoopSpec.from_dict(item["loop_a"]) if item.get("loop_a") else None
+        loop_b = LoopSpec.from_dict(item["loop_b"]) if item.get("loop_b") else None
         transitions.append(TransitionSpec(
             from_id=str(item["from"]),
             to_id=str(item["to"]),
@@ -135,6 +158,8 @@ def load_mixplan(path: Path | str) -> MixPlan:
             stem_mode=item.get("stem_mode", "none"),
             fx_out=fx_out,
             fx_in=fx_in,
+            loop_a=loop_a,
+            loop_b=loop_b,
             curves=curves,
             metrics={k: float(v) for k, v in (item.get("metrics") or {}).items()},
         ))

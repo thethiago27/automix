@@ -48,8 +48,10 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
 - **Otimizador DDSP PyTorch**: otimiza continuamente curvas de Fader, EQ Low/Mid/High e Filter minimizando:
   `loudness`, `bass_clash`, `vocal_clash`, `spectral_masking` (ponderado por Tonnetz), `band_balance` e `smoothness`.
 - **Stems (`vocal_duck_a`, `vocal_bridge_a`, `drum_swap`)**: elimina choques vocais mantendo o groove.
+- **Loops & Cortes DJ**: `loop_a` (Loop-Out instrumental na saída de A para viradas sem choque vocal),
+  `loop_b` (Loop-In teaser em B), `solo_loops` (ganchos e roll_halving pré-drop) e `cuts` (saltos no compasso).
 - **Estilos de transição**: {", ".join(TRANSITION_STYLES)}.
-- **Efeitos beat-synced**: {", ".join(EFFECT_KINDS)}.
+- **Efeitos beat-synced (estilo Pioneer DJM-A9)**: {", ".join(EFFECT_KINDS)}.
 
 ### Protocolo rigoroso de revisão (siga nesta ordem)
 1. **Analise a auditoria inicial** fornecida no prompt (score 0..100, issues `critical`/`warning`/`info`,
@@ -235,12 +237,16 @@ def _build_session_tools(
         stem_mode: str | None = None,
         fx_out: dict[str, Any] | None = None,
         fx_in: dict[str, Any] | None = None,
+        loop_a: dict[str, Any] | None = None,
+        loop_b: dict[str, Any] | None = None,
         clear_fx_out: bool = False,
         clear_fx_in: bool = False,
+        clear_loop_a: bool = False,
+        clear_loop_b: bool = False,
         reoptimize_ddsp: bool = True,
         ddsp_steps: int | None = None,
     ) -> dict[str, Any]:
-        """Atualiza estilo, batidas, rampa BPM, stems ou FX de uma transição e re-otimiza as curvas DDSP."""
+        """Atualiza estilo, batidas, rampa, stems, loops (loop_a/loop_b) ou FX da transição e re-otimiza DDSP."""
         return session.update_transition(
             transition_index,
             reason=reason,
@@ -251,8 +257,12 @@ def _build_session_tools(
             stem_mode=stem_mode,
             fx_out=fx_out,
             fx_in=fx_in,
+            loop_a=loop_a,
+            loop_b=loop_b,
             clear_fx_out=clear_fx_out,
             clear_fx_in=clear_fx_in,
+            clear_loop_a=clear_loop_a,
+            clear_loop_b=clear_loop_b,
             reoptimize_ddsp=reoptimize_ddsp,
             ddsp_steps=ddsp_steps,
         )
@@ -267,9 +277,13 @@ def _build_session_tools(
         gain_db: float | None = None,
         solo_fx: list[dict[str, Any]] | None = None,
         clear_solo_fx: bool = False,
+        solo_loops: list[dict[str, Any]] | None = None,
+        clear_loops: bool = False,
+        cuts: list[dict[str, Any]] | None = None,
+        clear_cuts: bool = False,
         reoptimize_adjacent: bool = True,
     ) -> dict[str, Any]:
-        """Ajusta cue_in/cue_out, pitch (-1/0/+1), gain_db ou FX solo da faixa e re-otimiza viradas vizinhas."""
+        """Ajusta cues, pitch (-1/0/+1), gain_db, solo_fx, solo_loops ou cortes internos (cuts) e re-otimiza viradas."""
         return session.update_track_settings(
             track_id,
             reason=reason,
@@ -279,6 +293,10 @@ def _build_session_tools(
             gain_db=gain_db,
             solo_fx=solo_fx,
             clear_solo_fx=clear_solo_fx,
+            solo_loops=solo_loops,
+            clear_loops=clear_loops,
+            cuts=cuts,
+            clear_cuts=clear_cuts,
             reoptimize_adjacent=reoptimize_adjacent,
         )
 

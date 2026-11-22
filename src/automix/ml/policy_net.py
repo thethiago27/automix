@@ -102,15 +102,16 @@ class TransitionPolicyNet(nn.Module):
         ctx: TransitionContext,
         allow_filter: bool = True,
     ) -> tuple[TransitionStyle, dict[TransitionStyle, float], AutomationCurves]:
-        """Executa inferência para uma única transição."""
+        """Executa inferência para uma única transição (retrocompatível com checkpoints de 7 ou 10 estilos)."""
         self.eval()
         device = next(self.parameters()).device
         logits, dec = self.forward(ctx.seq_features.to(device), allow_filter=allow_filter)
         probs = torch.softmax(logits[0], dim=-1).cpu().numpy()
+        active_styles = TRANSITION_STYLES[: self.n_styles]
         prob_map: dict[TransitionStyle, float] = {
-            style: float(probs[i]) for i, style in enumerate(TRANSITION_STYLES)
+            style: float(probs[i]) for i, style in enumerate(active_styles)
         }
-        best_style = TRANSITION_STYLES[int(probs.argmax())]
+        best_style = active_styles[int(probs.argmax())]
         return best_style, prob_map, dec.to_automation_curves(0)
 
     def save_checkpoint(self, path: str | Path, metadata: dict | None = None) -> Path:

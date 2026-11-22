@@ -11,6 +11,82 @@ from .beatgrid import BeatGrid
 from .harmony import MusicalKey
 
 SectionLabel = Literal["intro", "verse", "buildup", "drop", "breakdown", "outro"]
+LoopCandidateKind = Literal["instrumental_groove", "vocal_hook", "buildup_groove"]
+
+
+@dataclass(frozen=True)
+class LoopCandidate:
+    """Trecho candidato para loop DJ (groove instrumental limpo, gancho vocal ou build-up)."""
+
+    start_beat: int
+    length_beats: int
+    kind: LoopCandidateKind
+    score: float
+    vocal_mean: float
+    energy: float
+
+    def __post_init__(self) -> None:
+        if self.length_beats <= 0:
+            raise ValueError("length_beats do candidato de loop precisa ser positivo")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_beat": int(self.start_beat),
+            "length_beats": int(self.length_beats),
+            "kind": self.kind,
+            "score": round(float(self.score), 4),
+            "vocal_mean": round(float(self.vocal_mean), 4),
+            "energy": round(float(self.energy), 4),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LoopCandidate:
+        return cls(
+            start_beat=int(data["start_beat"]),
+            length_beats=int(data["length_beats"]),
+            kind=data.get("kind", "instrumental_groove"),
+            score=float(data.get("score", 0.5)),
+            vocal_mean=float(data.get("vocal_mean", 0.0)),
+            energy=float(data.get("energy", 0.5)),
+        )
+
+
+@dataclass(frozen=True)
+class HighlightSegment:
+    """Melhor trecho tocável da música (ex.: buildup + drop principal, clímax ou refrão)."""
+
+    start_beat: int
+    end_beat: int
+    label: str
+    score: float
+    energy: float
+
+    def __post_init__(self) -> None:
+        if self.end_beat <= self.start_beat:
+            raise ValueError("end_beat do highlight precisa ser maior que start_beat")
+
+    @property
+    def beats(self) -> int:
+        return self.end_beat - self.start_beat
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_beat": int(self.start_beat),
+            "end_beat": int(self.end_beat),
+            "label": self.label,
+            "score": round(float(self.score), 4),
+            "energy": round(float(self.energy), 4),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> HighlightSegment:
+        return cls(
+            start_beat=int(data["start_beat"]),
+            end_beat=int(data["end_beat"]),
+            label=str(data.get("label", "highlight")),
+            score=float(data.get("score", 0.5)),
+            energy=float(data.get("energy", 0.5)),
+        )
 
 
 @dataclass(frozen=True)
@@ -188,6 +264,8 @@ class TrackAnalysis:
     sections: tuple[Section, ...] = ()
     cue_in_candidates: tuple[int, ...] = ()
     cue_out_candidates: tuple[int, ...] = ()
+    loop_candidates: tuple[LoopCandidate, ...] = ()
+    highlights: tuple[HighlightSegment, ...] = ()
     embedding: tuple[float, ...] = field(default_factory=tuple)
 
     @property
@@ -230,6 +308,8 @@ class TrackAnalysis:
             "sections": [s.to_dict() for s in self.sections],
             "cue_in_candidates": list(self.cue_in_candidates),
             "cue_out_candidates": list(self.cue_out_candidates),
+            "loop_candidates": [lc.to_dict() for lc in self.loop_candidates],
+            "highlights": [hl.to_dict() for hl in self.highlights],
             "embedding": [round(float(x), 5) for x in self.embedding],
             "profile": self.profile.to_dict(),
         }
@@ -256,5 +336,7 @@ class TrackAnalysis:
             sections=tuple(Section.from_dict(s) for s in data.get("sections", ())),
             cue_in_candidates=tuple(int(c) for c in data.get("cue_in_candidates", ())),
             cue_out_candidates=tuple(int(c) for c in data.get("cue_out_candidates", ())),
+            loop_candidates=tuple(LoopCandidate.from_dict(lc) for lc in data.get("loop_candidates", ())),
+            highlights=tuple(HighlightSegment.from_dict(hl) for hl in data.get("highlights", ())),
             embedding=tuple(float(x) for x in data.get("embedding", ())),
         )

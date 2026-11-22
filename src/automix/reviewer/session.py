@@ -18,7 +18,9 @@ from ..domain import (
     EFFECT_KINDS,
     TRANSITION_STYLES,
     AutomationCurves,
+    BeatCut,
     EffectSpec,
+    LoopSpec,
     MixPlan,
     MusicalKey,
     RampCurve,
@@ -30,7 +32,7 @@ from ..domain import (
     tonnetz_distance,
 )
 from ..ml import infer_acoustic_style_target, optimize_transition_ddsp
-from ..planner.cue_selector import select_cue_pair
+from ..planner.cue_selector import find_best_loop_out, select_cue_pair
 from ..planner.sequencer import effective_bpm_ratio
 from .audit import _lookup_analysis, audit_mix_plan, audit_rendered_transition
 from .models import MixAudit, ReviewChange
@@ -59,6 +61,22 @@ def _default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: flo
             at_beat=float(max(0.0, beats * 0.5 - brake_len)),
             duration_beats=brake_len,
             params={"curve_power": 2.2},
+        )
+    if style == "backspin_cut":
+        spin_len = float(min(2.0, max(1.0, beats * 0.25)))
+        return EffectSpec(
+            kind="backspin",
+            at_beat=float(max(0.0, beats * 0.5 - spin_len)),
+            duration_beats=spin_len,
+            params={"speed_end": 5.5, "curve_power": 2.2},
+        )
+    if style == "riser_drop_swap":
+        riser_len = float(min(8, max(4, beats // 2)))
+        return EffectSpec(
+            kind="noise_riser",
+            at_beat=float(max(0.0, beats * 0.5 - riser_len)),
+            duration_beats=riser_len,
+            params={"mode": "up", "start_hz": 260.0, "end_hz": 8400.0, "q": 2.6, "level": 0.28},
         )
     if style == "filter_sweep" and camelot_score < 0.75:
         dur = float(min(8, max(2, beats // 2)))
@@ -188,6 +206,8 @@ class ReviewSession:
             stem_mode=tr.stem_mode,
             fx_out=tr.fx_out,
             fx_in=tr.fx_in,
+            loop_a=tr.loop_a,
+            loop_b=tr.loop_b,
             curves=curves,
             metrics=metrics,
         )
@@ -346,8 +366,12 @@ class ReviewSession:
         stem_mode: str | None = None,
         fx_out: dict[str, Any] | None = None,
         fx_in: dict[str, Any] | None = None,
+        loop_a: dict[str, Any] | None = None,
+        loop_b: dict[str, Any] | None = None,
         clear_fx_out: bool = False,
         clear_fx_in: bool = False,
+        clear_loop_a: bool = False,
+        clear_loop_b: bool = False,
         reoptimize_ddsp: bool = True,
         ddsp_steps: int | None = None,
     ) -> dict[str, Any]:
@@ -409,13 +433,14 @@ class ReviewSession:
             except (ValueError, KeyError) as exc:
                 return {"ok": False, "error": f"fx_out inválido: {exc}"}
         elif style is not None and style != old.style:
-            if new_style in ("echo_out", "vinyl_brake_cut", "filter_sweep"):
+            if new_style in ("echo_out", "vinyl_brake_cut", "backspin_cut", "riser_drop_swap", "filter_sweep"):
                 new_fx_out = _default_fx_for_style(new_style, new_beats, old_audit.camelot_score)
-            elif new_style in ("bass_swap", "eq_blend", "drop_swap", "stem_vocal_bridge"):
-                if new_fx_out is not None and new_fx_out.kind in ("vinyl_brake", "echo_out", "reverb_wash"):
+            elif new_style in ("bass_swap", "eq_blend", "drop_swap", "stem_vocal_bridge", "loop_out_blend"):
+                if new_fx_out is not None and new_fx_out.kind in (
+                    "vinyl_brake", "backspin", "echo_out", "spiral_echo", "reverb_wash", "noise_riser",
+                ):
                     new_fx_out = None
         elif new_fx_out is not None and new_fx_out.at_beat + new_fx_out.duration_beats > new_beats:
-            # Reajusta fx_out existente para caber no novo tamanho de batidas
             dur = min(new_fx_out.duration_beats, float(max(2, new_beats // 2)))
             at_b = max(0.0, float(new_beats) - dur)
             new_fx_out = EffectSpec(
@@ -434,6 +459,58 @@ class ReviewSession:
             dur = min(new_fx_in.duration_beats, float(max(2, new_beats // 2)))
             new_fx_in = EffectSpec(kind=new_fx_in.kind, at_beat=0.0, duration_beats=dur, params=dict(new_fx_in.params))
 
+        # Gestão de loop_a / loop_b (Loop-Out Deck A / Loop-In Deck B)
+        new_loop_a = old.loop_a
+        if clear_loop_a:
+            new_loop_a = None
+        elif loop_a is not None:
+            try:
+                new_loop_a = LoopSpec.from_dict({**loop_a, "role": loop_a.get("role", "loop_out")})
+            except (ValueError, KeyError) as exc:
+                return {"ok": False, "error": f"loop_a inválido: {exc}"}
+        elif style == "loop_out_blend" and new_loop_a is None:
+            ana_a = self._analysis_for(ea)
+            if ana_a is not None:
+                new_loop_a = find_best_loop_out(ana_a, ea.cue_out, new_beats)
+            if new_loop_a is None:
+                new_loop_a = LoopSpec(
+                    at_beat=float(max(ea.cue_in, ea.cue_out - new_beats)),
+                    length_beats=float(min(4, new_beats)),
+                    repeats=max(2, new_beats // min(4, new_beats)),
+                    mode="repeat",
+                    role="loop_out",
+                )
+
+        new_loop_b = old.loop_b
+        if clear_loop_b:
+            new_loop_b = None
+        elif loop_b is not None:
+            try:
+                new_loop_b = LoopSpec.from_dict({**loop_b, "role": loop_b.get("role", "loop_in")})
+            except (ValueError, KeyError) as exc:
+                return {"ok": False, "error": f"loop_b inválido: {exc}"}
+
+        # Se `beats` cresceu, remove eventuais cortes internos nas faixas adjacentes que ficaram fora da zona solo
+        for t_idx in (transition_index, transition_index + 1):
+            tk = candidate.tracks[t_idx]
+            if not tk.cuts:
+                continue
+            b_in = new_beats if t_idx == transition_index + 1 else (
+                candidate.transitions[t_idx - 1].beats if t_idx > 0 else 0
+            )
+            b_out = new_beats if t_idx == transition_index else (
+                candidate.transitions[t_idx].beats if t_idx < len(candidate.tracks) - 1 else 0
+            )
+            s_lo, s_hi = tk.cue_in + b_in, tk.cue_out - b_out
+            kept_cuts = tuple(c for c in tk.cuts if c.start_beat >= s_lo and c.end_beat <= s_hi)
+            if kept_cuts != tk.cuts:
+                candidate.tracks[t_idx] = TrackEntry(
+                    id=tk.id, file=tk.file, bpm=tk.bpm, key=tk.key, lufs=tk.lufs,
+                    cue_in=tk.cue_in, cue_out=tk.cue_out, analysis=tk.analysis,
+                    pitch_shift_semitones=tk.pitch_shift_semitones, gain_db=tk.gain_db,
+                    fx=tk.fx, loops=tk.loops, cuts=kept_cuts,
+                )
+
         candidate.transitions[transition_index] = TransitionSpec(
             from_id=old.from_id,
             to_id=old.to_id,
@@ -444,6 +521,8 @@ class ReviewSession:
             stem_mode=new_stem_mode,
             fx_out=new_fx_out,
             fx_in=new_fx_in,
+            loop_a=new_loop_a,
+            loop_b=new_loop_b,
             curves=old.curves,
             metrics=dict(old.metrics),
         )
@@ -473,6 +552,10 @@ class ReviewSession:
             changes_desc.append(f"fx_out={new_fx_out.kind if new_fx_out else 'none'}")
         if new_fx_in != old.fx_in:
             changes_desc.append(f"fx_in={new_fx_in.kind if new_fx_in else 'none'}")
+        if new_loop_a != old.loop_a:
+            changes_desc.append(f"loop_a={f'{new_loop_a.length_beats:g}b' if new_loop_a else 'none'}")
+        if new_loop_b != old.loop_b:
+            changes_desc.append(f"loop_b={f'{new_loop_b.length_beats:g}b' if new_loop_b else 'none'}")
         if not changes_desc and reoptimize_ddsp:
             changes_desc.append(f"re-otimização DDSP ({ddsp_steps or self.ddsp_steps} passos)")
 
@@ -512,6 +595,10 @@ class ReviewSession:
         gain_db: float | None = None,
         solo_fx: list[dict[str, Any]] | None = None,
         clear_solo_fx: bool = False,
+        solo_loops: list[dict[str, Any]] | None = None,
+        clear_loops: bool = False,
+        cuts: list[dict[str, Any]] | None = None,
+        clear_cuts: bool = False,
         reoptimize_adjacent: bool = True,
     ) -> dict[str, Any]:
         try:
@@ -553,7 +640,8 @@ class ReviewSession:
                 candidate.transitions[t_i] = TransitionSpec(
                     from_id=tr.from_id, to_id=tr.to_id, style=tr.style, beats=clamped,
                     tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
-                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=dict(tr.metrics),
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, loop_a=tr.loop_a, loop_b=tr.loop_b,
+                    curves=tr.curves, metrics=dict(tr.metrics),
                 )
 
         tr_in_b = candidate.transitions[idx - 1].beats if idx > 0 else 0
@@ -576,25 +664,64 @@ class ReviewSession:
                 parsed.append(spec)
             new_fx = tuple(parsed)
         else:
-            # Filtra automaticamente FX antigos que saíram da zona solo caso cues tenham mudado
             new_fx = tuple(
                 f for f in old.fx
                 if f.at_beat >= solo_start - 0.5 and f.at_beat + f.duration_beats <= solo_end + 0.5
             )
 
-        candidate.tracks[idx] = TrackEntry(
-            id=old.id,
-            file=old.file,
-            bpm=old.bpm,
-            key=old.key,
-            lufs=old.lufs,
-            cue_in=new_cue_in,
-            cue_out=new_cue_out,
-            analysis=old.analysis,
-            pitch_shift_semitones=new_pitch,
-            gain_db=new_gain,
-            fx=new_fx,
-        )
+        if clear_loops:
+            new_loops: tuple[LoopSpec, ...] = ()
+        elif solo_loops is not None:
+            parsed_lp: list[LoopSpec] = []
+            for raw_lp in solo_loops:
+                try:
+                    lp = LoopSpec.from_dict(raw_lp)
+                    if lp.at_beat < solo_start - 0.5 or lp.at_beat + lp.length_beats > solo_end + 0.5:
+                        raise ValueError(f"loop fora da zona solo [{solo_start}..{solo_end}]")
+                except (ValueError, KeyError) as exc:
+                    return {"ok": False, "error": f"solo_loops inválido para {track_id}: {exc}"}
+                parsed_lp.append(lp)
+            new_loops = tuple(parsed_lp)
+        else:
+            new_loops = tuple(
+                lp for lp in old.loops
+                if lp.at_beat >= solo_start - 0.5 and lp.at_beat + lp.length_beats <= solo_end + 0.5
+            )
+
+        if clear_cuts:
+            new_cuts: tuple[BeatCut, ...] = ()
+        elif cuts is not None:
+            parsed_cuts: list[BeatCut] = []
+            for raw_c in cuts:
+                try:
+                    bc = BeatCut.from_dict(raw_c)
+                    if bc.start_beat < solo_start or bc.end_beat > solo_end:
+                        raise ValueError(f"corte fora da zona solo [{solo_start}..{solo_end}]")
+                except (ValueError, KeyError) as exc:
+                    return {"ok": False, "error": f"cuts inválido para {track_id}: {exc}"}
+                parsed_cuts.append(bc)
+            new_cuts = tuple(sorted(parsed_cuts, key=lambda c: c.start_beat))
+        else:
+            new_cuts = tuple(c for c in old.cuts if c.start_beat >= solo_start and c.end_beat <= solo_end)
+
+        try:
+            candidate.tracks[idx] = TrackEntry(
+                id=old.id,
+                file=old.file,
+                bpm=old.bpm,
+                key=old.key,
+                lufs=old.lufs,
+                cue_in=new_cue_in,
+                cue_out=new_cue_out,
+                analysis=old.analysis,
+                pitch_shift_semitones=new_pitch,
+                gain_db=new_gain,
+                fx=new_fx,
+                loops=new_loops,
+                cuts=new_cuts,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
 
         if reoptimize_adjacent:
             for t_i in adj_indices:
@@ -619,6 +746,10 @@ class ReviewSession:
             parts.append(f"gain {old.gain_db:+.1f}→{new_gain:+.1f}dB")
         if new_fx != old.fx:
             parts.append(f"solo_fx={len(new_fx)}")
+        if new_loops != old.loops:
+            parts.append(f"loops={len(new_loops)}")
+        if new_cuts != old.cuts:
+            parts.append(f"cuts={len(new_cuts)}")
         summary = f"Faixa {track_id}: " + (", ".join(parts) if parts else "ajustes validados")
 
         return self._commit(
@@ -686,7 +817,8 @@ class ReviewSession:
                 new_transitions.append(TransitionSpec(
                     from_id=a.id, to_id=b.id, style=tr.style, beats=beats,
                     tempo_ramp=tr.tempo_ramp, use_stems=tr.use_stems, stem_mode=tr.stem_mode,
-                    fx_out=tr.fx_out, fx_in=tr.fx_in, curves=tr.curves, metrics=dict(tr.metrics),
+                    fx_out=tr.fx_out, fx_in=tr.fx_in, loop_a=tr.loop_a, loop_b=tr.loop_b,
+                    curves=tr.curves, metrics=dict(tr.metrics),
                 ))
             else:
                 changed_indices.append(i)
@@ -699,7 +831,8 @@ class ReviewSession:
                     reordered[i + 1] = TrackEntry(
                         id=b.id, file=b.file, bpm=b.bpm, key=b.key, lufs=b.lufs,
                         cue_in=b.cue_in, cue_out=b.cue_out, analysis=b.analysis,
-                        pitch_shift_semitones=hm.pitch_shift, gain_db=b.gain_db, fx=b.fx,
+                        pitch_shift_semitones=hm.pitch_shift, gain_db=b.gain_db,
+                        fx=b.fx, loops=b.loops, cuts=b.cuts,
                     )
                     b = reordered[i + 1]
 

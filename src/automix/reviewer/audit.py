@@ -155,15 +155,20 @@ def audit_mix_plan(
 
         solo_start = entry.cue_in + tr_in_beats
         solo_end = entry.cue_out - tr_out_beats
-        solo_beats = max(0, solo_end - solo_start)
-        playable_beats = max(0, entry.cue_out - entry.cue_in)
+        skipped_beats = sum(c.skipped_beats for c in entry.cuts)
+        loop_extra_beats = sum(lp.extra_beats for lp in entry.loops)
+        solo_beats = max(0, int(round((solo_end - solo_start) - skipped_beats + loop_extra_beats)))
+        playable_beats = max(0, int(round(entry.effective_beats)))
 
         if ana is not None:
             grid = ana.grid
             total_beats = len(grid)
             bpb = grid.beats_per_bar
             phase = grid.downbeat_phase
-            playable_sec = max(0.0, grid.time(entry.cue_out) - grid.time(entry.cue_in))
+            base_sec = max(0.0, grid.time(entry.cue_out) - grid.time(entry.cue_in))
+            cut_sec = sum(max(0.0, grid.time(c.end_beat) - grid.time(c.start_beat)) for c in entry.cuts)
+            loop_sec = sum(lp.extra_beats * grid.period for lp in entry.loops)
+            playable_sec = max(0.0, base_sec - cut_sec + loop_sec)
             mean_e = float(ana.mean_energy)
             voc_d = float(ana.vocal_density)
             drop = ana.drop
@@ -171,6 +176,8 @@ def audit_mix_plan(
             sections = _sections_with_stats(ana)
             c_in_cands = list(ana.cue_in_candidates[:6])
             c_out_cands = list(ana.cue_out_candidates[:6])
+            loop_cands = [lc.to_dict() for lc in ana.loop_candidates[:6]]
+            highlights = [hl.to_dict() for hl in ana.highlights[:4]]
         else:
             total_beats = max(entry.cue_out + 4, 32)
             bpb = 4
@@ -183,6 +190,8 @@ def audit_mix_plan(
             sections = []
             c_in_cands = []
             c_out_cands = []
+            loop_cands = []
+            highlights = []
 
         total_playable_sec += playable_sec
         energies.append(mean_e)
@@ -195,7 +204,7 @@ def audit_mix_plan(
         cue_in_sec = _section_at_beat(ana, entry.cue_in)
         cue_out_sec = _section_at_beat(ana, max(0, entry.cue_out - 1))
 
-        # Checa FX solo dentro da zona solo
+        # Checa FX solo e loops solo dentro da zona solo
         fx_ok = True
         for fx in entry.fx:
             fx_end = fx.at_beat + fx.duration_beats
@@ -210,6 +219,20 @@ def audit_mix_plan(
                         f"invade zona de transição (solo útil: [{solo_start}..{solo_end}])."
                     ),
                     suggestion="Reposicione ou remova o FX solo para ficar estritamente dentro da zona solo.",
+                ))
+        for lp in entry.loops:
+            lp_end = lp.at_beat + lp.length_beats
+            if lp.at_beat < solo_start - 0.5 or lp_end > solo_end + 0.5:
+                fx_ok = False
+                issues.append(AuditIssue(
+                    severity="warning",
+                    target=f"track:{entry.id}",
+                    code="LOOP_OUT_OF_BOUNDS",
+                    message=(
+                        f"Loop solo em {entry.id} [{lp.at_beat:.1f}..{lp_end:.1f}] "
+                        f"invade zona de transição (solo útil: [{solo_start}..{solo_end}])."
+                    ),
+                    suggestion="Mova o loop para dentro da zona solo ou use loop_a/loop_b na transição.",
                 ))
 
         if not cue_in_aligned and idx > 0:
@@ -291,7 +314,11 @@ def audit_mix_plan(
             sections=sections,
             cue_in_candidates=c_in_cands,
             cue_out_candidates=c_out_cands,
+            loop_candidates=loop_cands,
+            highlights=highlights,
             solo_fx=[fx.to_dict() for fx in entry.fx],
+            solo_loops=[lp.to_dict() for lp in entry.loops],
+            cuts=[c.to_dict() for c in entry.cuts],
             fx_in_solo_bounds=fx_ok,
         ))
 
@@ -437,19 +464,27 @@ def audit_mix_plan(
             ))
 
         has_vocal_stems = tr.use_stems and tr.stem_mode in ("vocal_duck_a", "vocal_bridge_a")
-        effective_vocal_risk = voc_overlap * (0.30 if has_vocal_stems else 1.0)
-        if (effective_vocal_risk > 0.18 or ddsp_voc > 0.10) and not has_vocal_stems:
+        # Um Loop-Out instrumental em Deck A evita choque vocal na saída de A!
+        has_clean_loop_a = False
+        if tr.loop_a is not None and ana_a is not None:
+            la0 = max(0, int(round(tr.loop_a.at_beat)))
+            la1 = min(len(ana_a.profile), max(la0 + 1, int(round(tr.loop_a.at_beat + tr.loop_a.length_beats))))
+            if float(np.mean(ana_a.profile.vocal_activity[la0:la1])) < 0.25:
+                has_clean_loop_a = True
+        vocal_mitigation = 0.30 if has_vocal_stems else (0.42 if has_clean_loop_a else 1.0)
+        effective_vocal_risk = voc_overlap * vocal_mitigation
+        if (effective_vocal_risk > 0.18 or ddsp_voc > 0.10) and not has_vocal_stems and not has_clean_loop_a:
             issues.append(AuditIssue(
                 severity="critical" if effective_vocal_risk > 0.30 else "warning",
                 target=target_tag,
                 code="VOCAL_CLASH_HIGH",
                 message=(
                     f"Choque vocal na transição #{idx} ({ea.id}->{eb.id}): "
-                    f"vocal_overlap={voc_overlap:.2f} (A={voc_a_mean:.2f}, B={voc_b_mean:.2f}) sem stems vocais."
+                    f"vocal_overlap={voc_overlap:.2f} (A={voc_a_mean:.2f}, B={voc_b_mean:.2f}) sem stems ou Loop-Out."
                 ),
                 suggestion=(
-                    "Ative use_stems=True com stem_mode='vocal_duck_a' (ou 'vocal_bridge_a' se B for instrumental), "
-                    "ou mova cue_out/cue_in para trechos sem vocal."
+                    "Ative use_stems=True com stem_mode='vocal_duck_a'/'vocal_bridge_a', "
+                    "use estilo 'loop_out_blend' com loop_a instrumental, ou mova cue_out/cue_in."
                 ),
             ))
 
@@ -526,15 +561,18 @@ def audit_mix_plan(
                 suggestion="Re-otimize DDSP ou ajuste estilo/cues para manter pressão sonora constante na pista.",
             ))
 
-        if tr.style == "echo_out" and (tr.fx_out is None or tr.fx_out.kind != "echo_out"):
+        style_fx_mismatch = False
+        if tr.style == "echo_out" and (tr.fx_out is None or tr.fx_out.kind not in ("echo_out", "spiral_echo")):
+            style_fx_mismatch = True
             issues.append(AuditIssue(
                 severity="warning",
                 target=target_tag,
                 code="STYLE_FX_MISMATCH",
-                message=f"Transição #{idx} tem estilo 'echo_out', mas não tem fx_out do tipo 'echo_out'.",
-                suggestion="Adicione fx_out='echo_out' nos últimos compassos da transição.",
+                message=f"Transição #{idx} tem estilo 'echo_out', mas não tem fx_out 'echo_out'/'spiral_echo'.",
+                suggestion="Adicione fx_out='echo_out' ou 'spiral_echo' nos últimos compassos da transição.",
             ))
         elif tr.style == "vinyl_brake_cut" and (tr.fx_out is None or tr.fx_out.kind != "vinyl_brake"):
+            style_fx_mismatch = True
             issues.append(AuditIssue(
                 severity="warning",
                 target=target_tag,
@@ -542,7 +580,40 @@ def audit_mix_plan(
                 message=f"Transição #{idx} tem estilo 'vinyl_brake_cut', mas não tem fx_out 'vinyl_brake'.",
                 suggestion="Adicione fx_out='vinyl_brake' ou mude o estilo da transição.",
             ))
+        elif tr.style == "backspin_cut" and (tr.fx_out is None or tr.fx_out.kind != "backspin"):
+            style_fx_mismatch = True
+            issues.append(AuditIssue(
+                severity="warning",
+                target=target_tag,
+                code="STYLE_FX_MISMATCH",
+                message=f"Transição #{idx} tem estilo 'backspin_cut', mas não tem fx_out 'backspin'.",
+                suggestion="Adicione fx_out='backspin' ou troque o estilo da transição.",
+            ))
+        elif tr.style == "riser_drop_swap" and (
+            tr.fx_out is None or tr.fx_out.kind not in ("noise_riser", "beat_repeat", "slip_roll", "filter_sweep")
+        ):
+            style_fx_mismatch = True
+            issues.append(AuditIssue(
+                severity="warning",
+                target=target_tag,
+                code="STYLE_FX_MISMATCH",
+                message=(
+                    f"Transição #{idx} tem estilo 'riser_drop_swap', mas não tem fx_out de subida "
+                    "(noise_riser/beat_repeat)."
+                ),
+                suggestion="Adicione fx_out='noise_riser' ou 'beat_repeat' antes do corte para o drop.",
+            ))
+        elif tr.style == "loop_out_blend" and tr.loop_a is None and tr.loop_b is None:
+            style_fx_mismatch = True
+            issues.append(AuditIssue(
+                severity="warning",
+                target=target_tag,
+                code="STYLE_FX_MISMATCH",
+                message=f"Transição #{idx} tem estilo 'loop_out_blend', mas não tem loop_a nem loop_b configurado.",
+                suggestion="Configure loop_a (groove instrumental de 4 ou 8 batidas em A) ou mude para 'bass_swap'.",
+            ))
         elif tr.style == "stem_vocal_bridge" and not tr.use_stems:
+            style_fx_mismatch = True
             issues.append(AuditIssue(
                 severity="warning",
                 target=target_tag,
@@ -556,21 +627,25 @@ def audit_mix_plan(
         # loudness/DDSP quality (20), FX/bounds hygiene (5)
         harm_part = 25.0 * float(np.clip(hm_cur.score, 0.0, 1.0))
         # Se a transição tem estilo defensivo/curto para choque harmônico, recupera parte do score
-        defensive_styles = ("echo_out", "vinyl_brake_cut", "filter_sweep", "drop_swap")
+        defensive_styles = (
+            "echo_out", "vinyl_brake_cut", "backspin_cut", "filter_sweep", "drop_swap", "riser_drop_swap",
+        )
         if hm_cur.score < 0.65 and tr.beats <= 8 and tr.style in defensive_styles:
             harm_part = min(23.0, harm_part + 6.5)
 
         bpm_part = 15.0 * bpm_compat
         if bpm_diff_pct > 0.8 and tr.tempo_ramp == "constant":
             bpm_part *= 0.65
-        elif bpm_diff_pct > 8.0 and tr.beats <= 8 and tr.style in ("echo_out", "vinyl_brake_cut", "drop_swap"):
+        elif bpm_diff_pct > 8.0 and tr.beats <= 8 and tr.style in (
+            "echo_out", "vinyl_brake_cut", "backspin_cut", "drop_swap", "riser_drop_swap",
+        ):
             bpm_part = min(14.0, bpm_part + 4.0)
 
         bass_part = 20.0 * float(np.clip(1.0 - ddsp_bass / 0.22, 0.0, 1.0))
         if max_sim_bass > 0.38:
             bass_part *= 0.75
 
-        voc_pen = max(effective_vocal_risk * 1.4, ddsp_voc * 3.0)
+        voc_pen = max(effective_vocal_risk * 1.4, ddsp_voc * (1.2 if has_clean_loop_a else 3.0))
         voc_part = 15.0 * float(np.clip(1.0 - voc_pen, 0.0, 1.0))
 
         imp_norm = float(np.clip((ddsp_imp + 5.0) / 35.0, 0.0, 1.0))
@@ -580,11 +655,7 @@ def audit_mix_plan(
         hygiene_part = 5.0
         if not fx_bounds_ok or not has_curves:
             hygiene_part -= 2.5
-        if (
-            (tr.style == "echo_out" and (tr.fx_out is None or tr.fx_out.kind != "echo_out"))
-            or (tr.style == "vinyl_brake_cut" and (tr.fx_out is None or tr.fx_out.kind != "vinyl_brake"))
-            or (tr.style == "stem_vocal_bridge" and not tr.use_stems)
-        ):
+        if style_fx_mismatch:
             hygiene_part -= 2.5
 
         raw_score = harm_part + bpm_part + bass_part + voc_part + ddsp_part + max(0.0, hygiene_part)
@@ -636,6 +707,8 @@ def audit_mix_plan(
             max_simultaneous_bass=round(max_sim_bass, 3),
             fx_out=tr.fx_out.to_dict() if tr.fx_out else None,
             fx_in=tr.fx_in.to_dict() if tr.fx_in else None,
+            loop_a=tr.loop_a.to_dict() if tr.loop_a else None,
+            loop_b=tr.loop_b.to_dict() if tr.loop_b else None,
             fx_bounds_ok=fx_bounds_ok,
             score=round(t_score, 1),
         ))

@@ -1,4 +1,4 @@
-"""AutoMixPlanner: constrói o `MixPlan` completo integrando grafo de setlist, cue points, ML e DDSP."""
+"""AutoMixPlanner: constrói o `MixPlan` inteligente com seleção de trechos, loops, FX criativos, ML e DDSP."""
 
 from __future__ import annotations
 
@@ -9,14 +9,19 @@ from pathlib import Path
 import numpy as np
 
 from ..domain import (
+    BeatCut,
+    CreativityLevel,
     EffectSpec,
     EnergyArc,
+    LoopSpec,
     MasterConfig,
+    MixMode,
     MixPlan,
     RampCurve,
     TrackAnalysis,
     TrackEntry,
     TransitionSpec,
+    TransitionStyle,
     harmonic_compatibility,
 )
 from ..ml import (
@@ -25,13 +30,15 @@ from ..ml import (
     infer_acoustic_style_target,
     optimize_transition_ddsp,
 )
-from .cue_selector import select_cue_pair
+from .cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair, select_internal_cuts
 from .sequencer import effective_bpm_ratio, sequence_tracks
 
 
 @dataclass
 class PlanOptions:
     energy_arc: EnergyArc = "warmup_peak_cooldown"
+    mix_mode: MixMode = "club"
+    creativity: CreativityLevel = "club"
     target_lufs: float = -14.0
     true_peak_db: float = -1.0
     sample_rate: int = 44100
@@ -39,6 +46,8 @@ class PlanOptions:
     allow_pitch_shift: bool = True
     use_stems: bool = False
     add_track_fx: bool = True
+    allow_loops: bool = True
+    allow_cuts: bool = True
     ddsp_steps: int = 120
     model_path: str | Path | None = None
     base_dir: Path | None = None
@@ -53,60 +62,155 @@ def _rel_path(path: str, base_dir: Path | None) -> str:
         return Path(path).as_posix()
 
 
-def _schedule_solo_fx(
+def _in_cut(at_beat: float, end_beat: float, cuts: tuple[BeatCut, ...]) -> bool:
+    return any(not (end_beat <= c.start_beat or at_beat >= c.end_beat) for c in cuts)
+
+
+def _schedule_solo_fx_and_loops(
     track: TrackAnalysis,
     solo_start: int,
     solo_end: int,
-) -> tuple[EffectSpec, ...]:
-    """Agenda efeitos DJ musicais de bom gosto na parte solo da faixa (ex.: build-up antes do drop).
+    *,
+    track_index: int,
+    creativity: CreativityLevel,
+    add_fx: bool,
+    allow_loops: bool,
+    cuts: tuple[BeatCut, ...] = (),
+) -> tuple[tuple[EffectSpec, ...], tuple[LoopSpec, ...]]:
+    """Agenda efeitos DJ e repetições musicais de bom gosto na parte solo da faixa.
 
-    Inspirado diretamente no `AutoPlanner` do `reelbeat`, que usa os `risers` da análise espectral
-    para acelerar e explodir exatamente no impacto!
+    Equilibrado no modo `club`: varia entre `noise_riser`, `beat_repeat`, `slip_roll`, `filter_sweep`,
+    `sub_drop` no impacto do drop, `phaser`/`trans_gate` em breakdowns e loops criativos pontuais,
+    sem poluir todas as faixas ao mesmo tempo.
     """
     fx: list[EffectSpec] = []
+    loops: list[LoopSpec] = []
     if solo_end - solo_start < 16:
-        return ()
+        return (), ()
 
-    # Prioriza o riser que antecede o drop principal ou um grande impacto
+    # 1. Build-up antes do drop principal ou riser forte
     chosen_riser: tuple[int, int] | None = None
     for r0, h in track.risers:
-        if r0 >= solo_start + 8 and h <= solo_end - 8:
+        if r0 >= solo_start + 4 and h <= solo_end - 4 and not _in_cut(r0, h, cuts):
             if track.drop is not None and abs(h - track.drop) <= 4:
                 chosen_riser = (r0, h)
                 break
             if chosen_riser is None:
                 chosen_riser = (r0, h)
 
-    if chosen_riser is not None:
+    if chosen_riser is not None and add_fx:
         r0, h = chosen_riser
         dur = max(2, min(4, h - r0))
         start_b = h - dur
-        # Build-up estilo DJ: beat_repeat progressivo ou filter_sweep HPF antes do impacto
         perc = float(np.mean(track.profile.percussive_ratio[start_b:h]))
-        if perc >= 0.38:
-            fx.append(EffectSpec(
-                kind="beat_repeat",
-                at_beat=float(start_b),
-                duration_beats=float(dur),
-                params={
-                    "divisions": [0.5, 0.25, 0.125],
-                    "hpf_start_hz": 160.0,
-                    "hpf_end_hz": 2400.0,
-                },
-            ))
-        else:
+
+        if creativity == "subtle":
             fx.append(EffectSpec(
                 kind="filter_sweep",
                 at_beat=float(start_b),
                 duration_beats=float(dur),
-                params={"mode": "hp", "start_hz": 60.0, "end_hz": 1800.0, "q": 1.35},
+                params={"mode": "hp", "start_hz": 70.0, "end_hz": 1800.0, "q": 1.3},
+            ))
+        else:
+            # Alterna efeitos de build-up entre faixas para variedade orgânica de DJ ao vivo
+            choice = track_index % 4
+            if choice == 0 and perc >= 0.36:
+                fx.append(EffectSpec(
+                    kind="beat_repeat",
+                    at_beat=float(start_b),
+                    duration_beats=float(dur),
+                    params={"divisions": [0.5, 0.25, 0.125], "hpf_start_hz": 160.0, "hpf_end_hz": 2400.0},
+                ))
+            elif choice == 1:
+                fx.append(EffectSpec(
+                    kind="noise_riser",
+                    at_beat=float(max(solo_start + 2, h - min(8, max(4, h - solo_start - 2)))),
+                    duration_beats=float(min(8, max(4, h - solo_start - 2))),
+                    params={"mode": "up", "start_hz": 260.0, "end_hz": 7800.0, "q": 2.4, "level": 0.24},
+                ))
+            elif choice == 2 and perc >= 0.34:
+                fx.append(EffectSpec(
+                    kind="slip_roll",
+                    at_beat=float(start_b),
+                    duration_beats=float(dur),
+                    params={"loop_beats": 0.5, "hpf_start_hz": 140.0, "hpf_end_hz": 2000.0},
+                ))
+            else:
+                fx.append(EffectSpec(
+                    kind="filter_sweep",
+                    at_beat=float(start_b),
+                    duration_beats=float(dur),
+                    params={"mode": "hp", "start_hz": 65.0, "end_hz": 2100.0, "q": 1.45},
+                ))
+
+        # Impacto 808 Sub Drop no downbeat do drop (em festival ou faixas pares do club)
+        if (
+            track.drop is not None
+            and solo_start + 4 <= track.drop <= solo_end - 4
+            and not _in_cut(track.drop, track.drop + 2, cuts)
+            and (creativity == "festival" or (creativity == "club" and track_index % 2 == 1))
+        ):
+            fx.append(EffectSpec(
+                kind="sub_drop",
+                at_beat=float(track.drop),
+                duration_beats=2.0,
+                params={"start_hz": 90.0, "end_hz": 36.0, "level": 0.32, "decay_beats": 2.0},
             ))
 
-    return tuple(fx)
+    # 2. Textura criativa em breakdown (Phaser ou Trance Gate) se houver breakdown limpo no solo
+    if add_fx and creativity != "subtle":
+        for sec in track.sections:
+            if sec.label != "breakdown" or sec.beats < 8:
+                continue
+            b0 = max(solo_start + 4, sec.start_beat)
+            b1 = min(solo_end - 4, sec.end_beat)
+            if b1 - b0 < 8 or _in_cut(b0, b0 + 8, cuts):
+                continue
+            if any(not (b0 + 8 <= f.at_beat or b0 >= f.at_beat + f.duration_beats) for f in fx):
+                continue
+            if creativity == "festival" or track_index % 2 == 0:
+                fx.append(EffectSpec(
+                    kind="trans_gate" if creativity == "festival" else "phaser",
+                    at_beat=float(b0),
+                    duration_beats=8.0,
+                    params=(
+                        {"subdivision": 0.25, "duty": 0.45, "depth": 0.72, "pattern": [1, 0, 1, 1, 0, 1, 0, 1]}
+                        if creativity == "festival"
+                        else {"period_beats": 8.0, "feedback": 0.42, "mix": 0.48}
+                    ),
+                ))
+            break
+
+    # 3. Loop criativo solo (ex.: gancho pré-drop ou repetição de frase) — comedido no modo club!
+    if allow_loops and creativity != "subtle" and (solo_end - solo_start) >= 32:
+        should_loop = creativity == "festival" or (track_index % 2 == 0)
+        if should_loop:
+            for lc in track.loop_candidates:
+                if lc.kind not in ("buildup_groove", "vocal_hook"):
+                    continue
+                if lc.start_beat < solo_start + 4 or lc.start_beat + lc.length_beats > solo_end - 8:
+                    continue
+                if _in_cut(lc.start_beat, lc.start_beat + lc.length_beats, cuts):
+                    continue
+                # Não sobrepõe FX já agendado no mesmo compasso
+                lp_end = lc.start_beat + lc.length_beats
+                if any(not (lp_end <= f.at_beat or lc.start_beat >= f.at_beat + f.duration_beats) for f in fx):
+                    continue
+                lp_len = float(min(4, lc.length_beats))
+                loops.append(LoopSpec(
+                    at_beat=float(lc.start_beat),
+                    length_beats=lp_len,
+                    repeats=2,
+                    mode="roll_halving" if lc.kind == "buildup_groove" else "repeat",
+                    role="buildup_roll" if lc.kind == "buildup_groove" else "solo_hook",
+                ))
+                break
+
+    return tuple(fx), tuple(loops)
 
 
 class AutoMixPlanner:
-    """Planejador automático de sets DJ com sequenciamento em grafo + ML/DDSP."""
+    """Planejador automático inteligente de sets DJ com trechos, loops, FX, grafo e ML/DDSP."""
 
     def __init__(self, options: PlanOptions | None = None):
         self.opt = options or PlanOptions()
@@ -128,7 +232,10 @@ class AutoMixPlanner:
             allow_pitch_shift=self.opt.allow_pitch_shift,
         )
         notes: list[str] = [
-            f"Setlist otimizado ({len(ordered)} faixas, arco={self.opt.energy_arc}).",
+            (
+                f"Setlist otimizado ({len(ordered)} faixas, arco={self.opt.energy_arc}, "
+                f"modo={self.opt.mix_mode}, criatividade={self.opt.creativity})."
+            ),
         ]
         if self._policy_net is not None:
             notes.append(f"Estilo e inicialização guiados por TransitionPolicyNet ({self.opt.model_path}).")
@@ -142,8 +249,14 @@ class AutoMixPlanner:
         pitch_shifts = [0] * n
         transitions: list[TransitionSpec] = []
 
-        # Garante que a última faixa vá até o final natural
+        # Na primeira faixa em quick_mix/festival, já entra no melhor trecho
+        if self.opt.mix_mode in ("quick_mix", "festival") and len(ordered[0].profile) >= 80 and ordered[0].highlights:
+            cue_ins[0] = ordered[0].grid.snap_to_bar(max(0, ordered[0].highlights[0].start_beat))
+
+        # Garante que a última faixa vá até o final natural (ou fim do highlight em quick_mix/festival)
         cue_outs[-1] = max(cue_ins[-1] + 8, len(ordered[-1].profile) - 1)
+
+        recent_styles: list[TransitionStyle] = []
 
         for i in range(n - 1):
             a = ordered[i]
@@ -161,10 +274,14 @@ class AutoMixPlanner:
                 camelot_score=hm.score,
                 min_cue_in_a=cue_ins[i],
                 requested_beats=self.opt.transition_beats,
+                mix_mode=self.opt.mix_mode,
             )
             cue_outs[i] = cue_dec.cue_out_a
             cue_ins[i + 1] = cue_dec.cue_in_b
             n_beats = cue_dec.transition_beats
+
+            # Verifica se há um bom candidato de Loop-Out na faixa A
+            loop_out_cand = find_best_loop_out(a, cue_outs[i], n_beats) if self.opt.allow_loops else None
 
             # Predição do estilo de transição (Rede Neural se disponível, senão modelo acústico)
             init_curves = None
@@ -182,7 +299,26 @@ class AutoMixPlanner:
             else:
                 style = infer_acoustic_style_target(
                     a.bpm, b.bpm, hm.score, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
+                    has_loop_out=loop_out_cand is not None,
                 )
+                # Variedade estilística inteligente (no modo club/festival evita 3 viradas seguidas idênticas!)
+                if (
+                    self.opt.creativity != "subtle"
+                    and len(recent_styles) >= 2
+                    and recent_styles[-1] == style
+                    and recent_styles[-2] == style
+                ):
+                    if style == "bass_swap":
+                        if loop_out_cand is not None:
+                            style = "loop_out_blend"
+                        elif cue_dec.energy_jump > 0.08:
+                            style = "riser_drop_swap"
+                        else:
+                            style = "filter_sweep"
+                    elif style == "eq_blend":
+                        style = "filter_sweep" if hm.score >= 0.7 else "echo_out"
+
+            recent_styles.append(style)
 
             # Otimização DDSP por gradiente sobre os espectros reais da janela de transição
             curves, ddsp_metrics = optimize_transition_ddsp(
@@ -202,18 +338,24 @@ class AutoMixPlanner:
             bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
             ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
 
-            # Efeitos de saída/entrada coerentes com o estilo escolhido
+            # Efeitos e Loops de saída/entrada coerentes com o estilo escolhido
             fx_out: EffectSpec | None = None
             fx_in: EffectSpec | None = None
+            loop_a: LoopSpec | None = None
+            loop_b: LoopSpec | None = None
             use_stems = self.opt.use_stems or (style == "stem_vocal_bridge" and cue_dec.vocal_overlap > 0.25)
             stem_mode: str = "none"
 
             if style == "echo_out":
                 fx_out = EffectSpec(
-                    kind="echo_out",
+                    kind="spiral_echo" if self.opt.creativity == "festival" else "echo_out",
                     at_beat=float(max(0, n_beats - min(8, n_beats // 2))),
                     duration_beats=float(min(8, n_beats // 2)),
-                    params={"subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75, "dry_fade_start": 0.25},
+                    params=(
+                        {"subdivision": 0.5, "feedback": 0.58, "wet_mix": 0.72, "pitch_ratio": 1.05}
+                        if self.opt.creativity == "festival"
+                        else {"subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75, "dry_fade_start": 0.25}
+                    ),
                 )
             elif style == "vinyl_brake_cut":
                 brake_len = min(2.0, n_beats * 0.25)
@@ -223,6 +365,33 @@ class AutoMixPlanner:
                     duration_beats=float(brake_len),
                     params={"curve_power": 2.2},
                 )
+            elif style == "backspin_cut":
+                spin_len = min(2.0, max(1.0, n_beats * 0.25))
+                fx_out = EffectSpec(
+                    kind="backspin",
+                    at_beat=float(max(0.0, n_beats * 0.5 - spin_len)),
+                    duration_beats=float(spin_len),
+                    params={"speed_end": 5.5, "curve_power": 2.2},
+                )
+            elif style == "riser_drop_swap":
+                riser_len = float(min(8, max(4, n_beats // 2)))
+                fx_out = EffectSpec(
+                    kind="noise_riser",
+                    at_beat=float(max(0.0, n_beats * 0.5 - riser_len)),
+                    duration_beats=riser_len,
+                    params={"mode": "up", "start_hz": 260.0, "end_hz": 8400.0, "q": 2.6, "level": 0.28},
+                )
+                if self.opt.creativity != "subtle" and n_beats >= 8:
+                    fx_in = EffectSpec(
+                        kind="sub_drop",
+                        at_beat=float(n_beats // 2),
+                        duration_beats=min(2.0, float(n_beats - n_beats // 2)),
+                        params={"start_hz": 90.0, "end_hz": 35.0, "level": 0.34, "decay_beats": 2.0},
+                    )
+            elif style == "loop_out_blend":
+                loop_a = loop_out_cand or find_best_loop_out(a, cue_outs[i], n_beats)
+                if self.opt.creativity != "subtle" and n_beats >= 12 and self.opt.allow_loops:
+                    loop_b = find_best_loop_in(b, cue_ins[i + 1], n_beats)
             elif style == "filter_sweep" and hm.score < 0.75:
                 fx_out = EffectSpec(
                     kind="reverb_wash",
@@ -248,6 +417,8 @@ class AutoMixPlanner:
                 stem_mode=stem_mode,  # type: ignore[arg-type]
                 fx_out=fx_out,
                 fx_in=fx_in,
+                loop_a=loop_a,
+                loop_b=loop_b,
                 curves=curves,
                 metrics={
                     "camelot_compat": hm.score,
@@ -256,25 +427,49 @@ class AutoMixPlanner:
                     "ddsp_loss": ddsp_metrics["total"],
                     "ddsp_bass_clash": ddsp_metrics["bass_clash"],
                     "ddsp_improvement_pct": ddsp_metrics["improvement_pct"],
-                    # 1.0 = estilo escolhido pela TransitionPolicyNet; 0.0 = regra fixa. A revisão por IA usa
-                    # isso para não devolver à rede, como exemplo de treino, uma escolha da própria rede.
+                    # 1.0 = estilo escolhido pela TransitionPolicyNet; 0.0 = regra fixa.
                     "style_from_model": 1.0 if self._policy_net is not None else 0.0,
                 },
             ))
 
+            extra_tags: list[str] = []
+            if loop_a:
+                extra_tags.append(f"Loop-Out {loop_a.length_beats:g}b")
+            if loop_b:
+                extra_tags.append(f"Loop-In {loop_b.length_beats:g}b")
+            if fx_out:
+                extra_tags.append(f"FX:{fx_out.kind}")
+            tag_str = f" [{' · '.join(extra_tags)}]" if extra_tags else ""
             notes.append(
-                f"{t_id_a}->{t_id_b}: {style} ({n_beats} batidas, {a.bpm:.1f}->{b.bpm:.1f} BPM, "
+                f"{t_id_a}->{t_id_b}: {style}{tag_str} ({n_beats} batidas, {a.bpm:.1f}->{b.bpm:.1f} BPM, "
                 f"{eff_key_a.camelot}->{b.key.transpose(pitch_shifts[i + 1]).camelot} [{hm.relation}], "
                 f"DDSP {ddsp_metrics['improvement_pct']:+.1f}% vs equal-power)."
             )
 
-        # Constrói TrackEntry com efeitos solo (risers/build-ups)
+        # Constrói TrackEntry com cortes internos, loops criativos e efeitos solo
         entries: list[TrackEntry] = []
         for i, trk in enumerate(ordered):
             t_id = f"t{i + 1}"
             solo_start = cue_ins[i] + (transitions[i - 1].beats if i > 0 else 0)
             solo_end = cue_outs[i] - (transitions[i].beats if i < n - 1 else 0)
-            solo_fx = _schedule_solo_fx(trk, solo_start, solo_end) if self.opt.add_track_fx else ()
+
+            cuts: tuple[BeatCut, ...] = (
+                select_internal_cuts(
+                    trk, solo_start, solo_end, mix_mode=self.opt.mix_mode, creativity=self.opt.creativity,
+                )
+                if self.opt.allow_cuts
+                else ()
+            )
+            solo_fx, solo_loops = _schedule_solo_fx_and_loops(
+                trk,
+                solo_start,
+                solo_end,
+                track_index=i,
+                creativity=self.opt.creativity,
+                add_fx=self.opt.add_track_fx,
+                allow_loops=self.opt.allow_loops,
+                cuts=cuts,
+            )
 
             ana_ref = None
             if analysis_paths and trk.file in analysis_paths:
@@ -291,6 +486,8 @@ class AutoMixPlanner:
                 analysis=ana_ref,
                 pitch_shift_semitones=pitch_shifts[i],
                 fx=solo_fx,
+                loops=solo_loops,
+                cuts=cuts,
             ))
 
         master = MasterConfig(
@@ -298,6 +495,8 @@ class AutoMixPlanner:
             target_lufs=self.opt.target_lufs,
             true_peak_db=self.opt.true_peak_db,
             energy_arc=self.opt.energy_arc,
+            mix_mode=self.opt.mix_mode,
+            creativity=self.opt.creativity,
         )
         plan = MixPlan(tracks=entries, transitions=transitions, master=master, notes=notes)
         plan.validate()

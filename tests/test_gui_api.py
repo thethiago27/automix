@@ -30,7 +30,11 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     # 1. Health & SPA index
     r = client.get("/api/health")
     assert r.status_code == 200
-    assert r.json()["status"] == "ok"
+    health = r.json()
+    assert health["status"] == "ok"
+    assert "loop_out_blend" in health["styles"]
+    assert "backspin" in health["effects"]
+    assert "club" in health["mix_modes"]
 
     spa = client.get("/")
     assert spa.status_code == 200
@@ -59,11 +63,15 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert audio_r.status_code in (200, 206)
     assert len(audio_r.content) > 0
 
-    # 4. Planejar AutoMix AI com DDSP
+    # 4. Planejar AutoMix AI com DDSP + modos inteligentes
     plan_res = client.post(
         "/api/plan/auto",
         json={
             "energy_arc": "warmup_peak_cooldown",
+            "mix_mode": "club",
+            "creativity": "club",
+            "allow_loops": True,
+            "allow_cuts": True,
             "target_lufs": -14.0,
             "allow_pitch_shift": True,
             "use_stems": False,
@@ -80,14 +88,37 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert len(plan["tracks"]) == 4
     assert len(plan["transitions"]) == 3
 
-    # 5. Editar transição + recalcular métricas em tempo real
+    # 5. Editar transição (incluindo loop_a/fx_out) + recalcular métricas em tempo real
     upd_tr = client.put(
         "/api/plan/transitions/0",
-        json={"style": "filter_sweep", "beats": 16, "template": "bass_swap"},
+        json={
+            "style": "loop_out_blend",
+            "beats": 16,
+            "template": "bass_swap",
+            "loop_a": {"at_beat": 0.0, "length_beats": 4.0, "repeats": 4, "mode": "ramp_hpf", "role": "loop_out"},
+        },
     )
     assert upd_tr.status_code == 200
-    assert upd_tr.json()["plan"]["transitions"][0]["style"] == "filter_sweep"
-    assert "ddsp_loss" in upd_tr.json()["plan"]["transitions"][0]["metrics"]
+    tr0_data = upd_tr.json()["plan"]["transitions"][0]
+    assert tr0_data["style"] == "loop_out_blend"
+    assert tr0_data["loop_a"] is not None
+    assert "ddsp_loss" in tr0_data["metrics"]
+
+    # 5b. Testar limpeza de loop_a + estilo backspin_cut coerente
+    upd_tr2 = client.put(
+        "/api/plan/transitions/0",
+        json={"style": "backspin_cut", "clear_loop_a": True},
+    )
+    assert upd_tr2.status_code == 200
+    assert upd_tr2.json()["plan"]["transitions"][0]["loop_a"] is None
+    assert upd_tr2.json()["plan"]["transitions"][0]["fx_out"]["kind"] == "backspin"
+
+    # Restaura filter_sweep para seguir o fluxo
+    upd_tr3 = client.put(
+        "/api/plan/transitions/0",
+        json={"style": "filter_sweep", "beats": 16, "clear_fx_out": True},
+    )
+    assert upd_tr3.status_code == 200
 
     # 6. Otimizar transição isolada via PyTorch DDSP
     opt_tr = client.post("/api/plan/transitions/0/optimize", json={"steps": 30, "style": "bass_swap"})
@@ -117,15 +148,15 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     yaml_res = client.put("/api/plan/yaml", json={"yaml_text": yaml_text})
     assert yaml_res.status_code == 200
 
-    # 10. FX Lab preview + anexar ao MixPlan
+    # 10. FX Lab preview (incluindo novo efeito trans_gate) + anexar ao MixPlan
     fx_res = client.post(
         "/api/fx/preview",
         json={
             "track_id": tid,
-            "kind": "beat_repeat",
+            "kind": "trans_gate",
             "at_beat": 16,
             "duration_beats": 4,
-            "params": {"divisions": [0.5, 0.25, 0.125]},
+            "params": {"subdivision": 0.25, "duty": 0.45, "depth": 0.9},
         },
     )
     assert fx_res.status_code == 200

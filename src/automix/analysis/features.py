@@ -15,7 +15,13 @@ from ..dsp.mastering import measure_lufs, measure_true_peak_db
 from ..dsp.stretch import ensure_stereo
 from .beats import detect_beats_and_downbeats
 from .stems import separate_stems
-from .structure import detect_events, find_cue_candidates, segment_structure
+from .structure import (
+    detect_events,
+    find_cue_candidates,
+    find_highlights,
+    find_loop_candidates,
+    segment_structure,
+)
 
 # Perfis tonais (Sha'ath + Krumhansl-Schmuckler + Temperley) para máxima robustez em EDM/Pop/MPB
 _SHAATH_MAJ = np.array([6.6, 2.0, 3.5, 2.3, 4.6, 4.0, 2.5, 5.2, 2.4, 3.7, 2.3, 3.4], dtype=np.float64)
@@ -288,6 +294,8 @@ def analyze_track(
     hits, risers, drop = detect_events(profile)
     sections = segment_structure(profile, grid, drop_beat=drop)
     cue_in, cue_out = find_cue_candidates(profile, sections, grid)
+    loop_cands = find_loop_candidates(profile, sections, grid)
+    highlights = find_highlights(profile, sections, grid, drop_beat=drop)
     emb = compute_timbre_embedding(profile)
 
     return TrackAnalysis(
@@ -305,5 +313,7 @@ def analyze_track(
         sections=sections,
         cue_in_candidates=cue_in,
         cue_out_candidates=cue_out,
+        loop_candidates=loop_cands,
+        highlights=highlights,
         embedding=emb,
     )

@@ -188,6 +188,8 @@ class TrackRecord:
             "sections": [s.to_dict() for s in a.sections],
             "cue_in_candidates": list(a.cue_in_candidates[:5]),
             "cue_out_candidates": list(a.cue_out_candidates[:5]),
+            "loop_candidates": [lc.to_dict() for lc in a.loop_candidates[:6]],
+            "highlights": [hl.to_dict() for hl in a.highlights[:4]],
             "risers": [list(r) for r in a.risers],
             "hits": list(a.hits[:24]),
             "has_waveform": self.waveform is not None,
@@ -643,10 +645,13 @@ class StudioState:
             rec = self.find_track_by_path(t.file, base_dir=self.plan_base_dir)
             if rec is not None:
                 grid = rec.analysis.grid
-                total_play += max(0.0, grid.time(t.cue_out) - grid.time(t.cue_in))
+                base_s = max(0.0, grid.time(t.cue_out) - grid.time(t.cue_in))
+                cut_s = sum(max(0.0, grid.time(c.end_beat) - grid.time(c.start_beat)) for c in t.cuts)
+                loop_s = sum(lp.extra_beats * grid.period for lp in t.loops)
+                total_play += max(0.0, base_s - cut_s + loop_s)
             else:
                 beat_sec = 60.0 / max(1.0, t.bpm)
-                total_play += max(0.0, (t.cue_out - t.cue_in) * beat_sec)
+                total_play += max(0.0, t.effective_beats * beat_sec)
         total_tr = 0.0
         for tr in plan.transitions:
             ta, tb = by_id.get(tr.from_id), by_id.get(tr.to_id)

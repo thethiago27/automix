@@ -9,6 +9,8 @@ import {
   Loader2,
   Pause,
   Play,
+  Repeat,
+  Scissors,
   ShieldCheck,
   Wand2,
 } from 'lucide-react';
@@ -24,7 +26,7 @@ import type {
   TransitionStyle,
 } from '../types/studio';
 import { issuesFor, LEVEL_TEXT_CLASS, worstLevel } from '../utils/audit';
-import { camelotStyle, energyArcTitle, formatTime, TRANSITION_STYLE_META } from '../utils/music';
+import { camelotStyle, energyArcTitle, formatTime, MIX_MODES, TRANSITION_STYLE_META } from '../utils/music';
 import { TrackDetail } from './TrackDetail';
 import { TransitionDetail } from './TransitionDetail';
 import { Button, CamelotBadge, EmptyState, IconButton, PlayingBars } from './ui';
@@ -50,6 +52,8 @@ interface MixViewProps {
   onOptimize: (idx: number, steps: number, style?: TransitionStyle) => Promise<void>;
   onAudition: (idx: number) => Promise<TransitionAudition | null>;
   onOpenFxForTrack: (trackId: string) => void;
+  onOpenConsoleWithTransition: (idx: number) => void;
+  onOpenConsoleWithTrack: (trackId: string) => void;
   onOpenReview: () => void;
   onGoToExport: () => void;
   onGoToLibrary: () => void;
@@ -76,6 +80,8 @@ export function MixView({
   onOptimize,
   onAudition,
   onOpenFxForTrack,
+  onOpenConsoleWithTransition,
+  onOpenConsoleWithTrack,
   onOpenReview,
   onGoToExport,
   onGoToLibrary,
@@ -165,6 +171,7 @@ export function MixView({
         playheadU={playheadU}
         onAudition={() => void audition(sel.index)}
         onPause={onPause}
+        onOpenConsole={() => onOpenConsoleWithTransition(sel.index)}
         onUpdateTransition={onUpdateTransition}
         onOptimize={onOptimize}
       />
@@ -191,6 +198,7 @@ export function MixView({
         onPause={onPause}
         onUpdatePlanTrack={onUpdatePlanTrack}
         onOpenFx={summary ? () => onOpenFxForTrack(summary.track_id) : null}
+        onOpenConsole={summary ? () => onOpenConsoleWithTrack(summary.track_id) : null}
       />
     );
   }
@@ -206,6 +214,11 @@ export function MixView({
               <p className="text-xs font-mono-studio text-muted mt-0.5">
                 {plan.tracks.length} faixas · {formatTime(plan.estimated_duration_sec)} ·{' '}
                 <span className="font-sans text-subtle">{energyArcTitle(plan.master.energy_arc)}</span>
+                {plan.master.mix_mode && (
+                  <span className="ml-1.5 px-1.5 py-0.5 rounded bg-well border border-line text-[10px] text-accent">
+                    {MIX_MODES.find((m) => m.value === plan.master.mix_mode)?.short ?? plan.master.mix_mode}
+                  </span>
+                )}
               </p>
             </div>
 
@@ -418,6 +431,18 @@ export function MixView({
                             <span className="inline-flex items-center gap-0.5 text-fx" title={`${entry.fx.length} efeito(s)`}>
                               <Wand2 className="w-2.5 h-2.5" aria-hidden />
                               {entry.fx.length}
+                            </span>
+                          )}
+                          {(entry.loops?.length ?? 0) > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-accent" title={`${entry.loops!.length} loop(s)`}>
+                              <Repeat className="w-2.5 h-2.5" aria-hidden />
+                              {entry.loops!.length}
+                            </span>
+                          )}
+                          {(entry.cuts?.length ?? 0) > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-deck-b" title={`${entry.cuts!.length} corte(s)`}>
+                              <Scissors className="w-2.5 h-2.5" aria-hidden />
+                              {entry.cuts!.length}
                             </span>
                           )}
                         </span>
