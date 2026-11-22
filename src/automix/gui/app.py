@@ -15,8 +15,9 @@ from typing import Any
 
 import uvicorn
 
+from ..cancellation import OperationCancelled, raise_if_cancelled
 from .server import STATIC_DIR, create_app
-from .state import StudioState
+from .state import Job, StudioState
 
 
 def _find_free_port(host: str = "127.0.0.1") -> int:
@@ -182,11 +183,12 @@ def launch_gui(
     )
     app = create_app(state)
 
-    # Pré-carrega plano, faixas pendentes do projeto ou músicas passadas via CLI em background
-    def _preload() -> None:
+    # Pré-carrega plano, faixas pendentes do projeto ou músicas passadas via CLI em tarefa gerenciada
+    def _preload_job(job: Job) -> dict[str, Any]:
         changed = False
         pending: list[Path] = list(state.pending_analysis_paths)
         if plan_path:
+            raise_if_cancelled(job.should_cancel)
             p = Path(plan_path).expanduser().resolve()
             if p.exists():
                 from ..io import load_mixplan, save_mixplan
@@ -194,23 +196,27 @@ def launch_gui(
 
                 try:
                     loaded = load_mixplan(p)
-                    if is_within(p, state.workspace_dir):
-                        state.plan = loaded
-                        state.plan_path = p
-                        state.plan_base_dir = p.parent.resolve()
-                    else:
-                        rebased = rebase_mixplan_paths(loaded, p.parent.resolve(), state.workspace_dir)
-                        dest = state.workspace_dir / "mix.yaml"
-                        save_mixplan(rebased, dest)
-                        state.plan = rebased
-                        state.plan_path = dest
-                        state.plan_base_dir = state.workspace_dir
-                    changed = True
-                    for entry in state.plan.tracks:
-                        ep = Path(entry.file).expanduser()
-                        rp = ep.resolve() if ep.is_absolute() else (state.plan_base_dir / ep).resolve()
-                        if rp.exists() and state.find_track_by_path(str(rp)) is None and rp not in pending:
-                            pending.append(rp)
+                    with state._lock:
+                        raise_if_cancelled(job.should_cancel)
+                        if is_within(p, state.workspace_dir):
+                            state.plan = loaded
+                            state.plan_path = p
+                            state.plan_base_dir = p.parent.resolve()
+                        else:
+                            rebased = rebase_mixplan_paths(loaded, p.parent.resolve(), state.workspace_dir)
+                            dest = state.workspace_dir / "mix.yaml"
+                            save_mixplan(rebased, dest)
+                            state.plan = rebased
+                            state.plan_path = dest
+                            state.plan_base_dir = state.workspace_dir
+                        changed = True
+                        for entry in state.plan.tracks:
+                            ep = Path(entry.file).expanduser()
+                            rp = ep.resolve() if ep.is_absolute() else (state.plan_base_dir / ep).resolve()
+                            if rp.exists() and state.find_track_by_path(str(rp)) is None and rp not in pending:
+                                pending.append(rp)
+                except OperationCancelled:
+                    raise
                 except Exception as exc:
                     print(f"Aviso: falha ao carregar {p}: {exc}", file=sys.stderr)
         if resolved_inputs:
@@ -223,26 +229,44 @@ def launch_gui(
             except Exception as exc:
                 print(f"Aviso: falha ao coletar músicas: {exc}", file=sys.stderr)
 
+        analyzed = 0
         if pending:
             from ..render import analyze_or_load
             from .state import compute_rgb_waveform
 
             try:
-                for p in pending:
+                for idx, p in enumerate(pending):
+                    if job.should_cancel():
+                        if changed:
+                            state.save_project()
+                        raise_if_cancelled(job.should_cancel)
+                    state.jobs.update(
+                        job,
+                        progress=idx / max(1, len(pending)) * 0.92,
+                        message=f"Analisando música {idx + 1} de {len(pending)}: {p.name}…",
+                    )
                     ana, jpath = analyze_or_load(p, cache_json=True, prefer_neural_beats=False)
+                    if job.should_cancel():
+                        if changed:
+                            state.save_project()
+                        raise_if_cancelled(job.should_cancel)
                     rec = state.upsert_track(p, ana, jpath)
                     if rec.waveform is None:
                         state.set_track_waveform(rec, compute_rgb_waveform(p, n_bins=420))
                     changed = True
+                    analyzed += 1
                 state.pending_analysis_paths = []
+            except OperationCancelled:
+                raise
             except Exception as exc:
                 print(f"Aviso: falha ao pré-carregar músicas: {exc}", file=sys.stderr)
 
         if changed:
             state.save_project()
+        return {"analyzed": analyzed}
 
     if plan_path or resolved_inputs or state.pending_analysis_paths:
-        threading.Thread(target=_preload, name="automix-preload", daemon=True).start()
+        state.jobs.submit("analyze", _preload_job)
 
     config = uvicorn.Config(
         app,

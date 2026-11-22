@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Ear, Play } from 'lucide-react';
 import type { AbTestClip, AbTestData, AbVoteResult, ListeningScore } from '../types/studio';
 import { Button } from './ui';
@@ -8,6 +8,7 @@ type Choice = Slot | 'same';
 
 interface AbTestPanelProps {
   index: number;
+  resetKey?: string;
   hasModel: boolean;
   isBusy: boolean;
   onRun: (idx: number) => Promise<AbTestData | null>;
@@ -27,12 +28,18 @@ function scoreText(score: ListeningScore | null) {
  * sorteia qual é A e qual é B, e só revela depois do voto. É a forma de decidir se o modelo vale a pena:
  * a concordância com a revisão da IA não serve, porque a IA segue as regras do próprio sistema.
  */
-export function AbTestPanel({ index, hasModel, isBusy, onRun, onPlay, onVote }: AbTestPanelProps) {
+export function AbTestPanel({ index, resetKey, hasModel, isBusy, onRun, onPlay, onVote }: AbTestPanelProps) {
   const [test, setTest] = useState<AbTestData | null>(null);
   const [result, setResult] = useState<AbVoteResult | null>(null);
   const [heard, setHeard] = useState<Record<Slot, boolean>>({ a: false, b: false });
   const [preparing, setPreparing] = useState(false);
   const [voting, setVoting] = useState(false);
+
+  useEffect(() => {
+    setTest(null);
+    setResult(null);
+    setHeard({ a: false, b: false });
+  }, [resetKey]);
 
   const prepare = async () => {
     setPreparing(true);

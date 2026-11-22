@@ -19,6 +19,7 @@ import type {
   MixAuditData,
   MixPlanData,
   MixSelection,
+  PendingReviewData,
   ReviewReportData,
   TrackSummary,
   TrackWaveformData,
@@ -36,6 +37,7 @@ interface MixViewProps {
   tracks: TrackSummary[];
   audit: MixAuditData | null;
   lastReview: ReviewReportData | null;
+  pendingReview?: PendingReviewData | null;
   llmHealth?: LlmReviewHealth;
   selection: MixSelection;
   onSelect: (sel: MixSelection) => void;
@@ -65,6 +67,7 @@ export function MixView({
   tracks,
   audit,
   lastReview,
+  pendingReview,
   llmHealth,
   selection,
   onSelect,
@@ -253,6 +256,18 @@ export function MixView({
                   )}
                 </div>
               </div>
+            )}
+
+            {pendingReview && (
+              <button
+                type="button"
+                onClick={onOpenReview}
+                className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-warn/15 border border-warn/40 text-warn hover:bg-warn/25 transition-colors cursor-pointer font-medium"
+                title="A revisão por IA terminou depois que o mix mudou; escolha se aplica ou mantém suas alterações"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" aria-hidden />
+                Revisão pendente · decidir
+              </button>
             )}
 
             {lastReview && (

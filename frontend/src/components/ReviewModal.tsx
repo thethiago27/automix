@@ -144,6 +144,25 @@ export function ReviewModal({
               ) : (
                 <p className="text-xs text-muted">O mix voltou a ficar igual ao que a IA revisou: dá para usar a revisão sem perder nada.</p>
               )}
+              {pendingReview.review.summary && (
+                <p className="text-xs text-muted leading-relaxed">{pendingReview.review.summary}</p>
+              )}
+              {pendingReview.review.changes.length > 0 && (
+                <div>
+                  <p className="text-xs text-muted mb-1">
+                    O que a revisão da IA alteraria ({pendingReview.review.changes.length}{' '}
+                    {pendingReview.review.changes.length === 1 ? 'mudança' : 'mudanças'}):
+                  </p>
+                  <ol className="space-y-1.5 text-xs max-h-36 overflow-y-auto pr-1">
+                    {pendingReview.review.changes.map((ch) => (
+                      <li key={ch.step}>
+                        <span className="text-fg">{ch.summary}</span>
+                        {ch.reason && <span className="block text-[11px] text-subtle">{ch.reason}</span>}
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              )}
               <div className="flex flex-wrap gap-2">
                 <Button
                   size="sm"

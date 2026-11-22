@@ -26,6 +26,19 @@ from .models import ReviewChange, ReviewResult, style_flag_for
 DEFAULT_MIN_TRANSITION_SCORE = 70.0
 
 
+def _first_style_before(changes: list[ReviewChange], pair: tuple[str, str]) -> str | None:
+    """Estilo original antes da primeira troca registrada em `changes` para `pair` (útil em pares novos)."""
+    for ch in changes:
+        if (
+            ch.pair is not None
+            and tuple(ch.pair) == pair
+            and ch.style_before is not None
+            and ch.style_before != ch.style_after
+        ):
+            return ch.style_before
+    return None
+
+
 def _style_change_flags(
     changes: list[ReviewChange],
     pair: tuple[str, str],
@@ -80,7 +93,21 @@ def reviewed_transitions_from_result(
             continue
 
         ea, eb = tracks[tr.from_id], tracks[tr.to_id]
-        flags, style_flag = _style_change_flags(result.changes, pair, tr.style)
+        if init_tr is not None:
+            orig_style: str | None = init_tr.style
+            if tr.style == orig_style:
+                flags, style_flag = (), None
+            else:
+                flags, style_flag = _style_change_flags(result.changes, pair, tr.style)
+        else:
+            first_before = _first_style_before(result.changes, pair)
+            if first_before is not None and first_before != tr.style:
+                orig_style = first_before
+                flags, style_flag = _style_change_flags(result.changes, pair, tr.style)
+            else:
+                orig_style = None
+                flags, style_flag = (), None
+
         ka = MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones)
         kb = MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones)
         hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
@@ -97,7 +124,7 @@ def reviewed_transitions_from_result(
             bpm_b=float(eb.bpm),
             camelot_score=round(float(hm.score), 4),
             style=tr.style,
-            original_style=init_tr.style if init_tr is not None else None,
+            original_style=orig_style,
             original_from_model=from_model,
             use_stems=bool(tr.use_stems),
             stem_mode=str(tr.stem_mode),

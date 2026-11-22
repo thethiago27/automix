@@ -566,3 +566,126 @@ def test_review_records_which_audit_flag_motivated_each_style_swap() -> None:
     first = examples[0]
     assert "HARMONIC_CLASH" in first.audit_flags and first.style_flag == "HARMONIC_CLASH"
     assert first.label_origin == "forced"
+
+
+def test_rule_val_excludes_reviewed_pairs_and_single_pair_skips_selection() -> None:
+    library = _library()
+    a, b, _, _ = library
+    all_groups = list(itertools.combinations_with_replacement(library, 2))
+    assert len(all_groups) == 10
+    # Todos os grupos (incluindo autopares) nas revisadas -> nenhum grupo elegível fora para rule_val
+    all_reviewed = [
+        _example(x.file, y.file, style="bass_swap", original_style="eq_blend", flags_recorded=True)
+        for x, y in all_groups
+    ]
+    _, report = train_policy_net(
+        library, epochs=2, n_pairs=36, batch_size=8, device="cpu", reviewed_examples=all_reviewed,
+    )
+    assert report.rule_val_examples == 0 and report.rule_val_pairs == 0 and report.val_loss is None
+
+    # `_split_by_group` mantém `exclude_groups` só no treino (nunca em `val`), ou devolve val=[] sem elegíveis
+    all_pairs = list(itertools.combinations(library, 2))
+    samples = _grouped({pair_group_key(x.file, y.file): 3 for x, y in all_pairs})
+    excl = frozenset(pair_group_key(x.file, y.file) for x, y in all_pairs[:3])
+    tr, va = _split_by_group(samples, 0.25, random.Random(1), exclude_groups=excl)
+    assert tr and va and not (excl & {s.group for s in va}) and excl <= {s.group for s in tr}
+    assert _split_by_group(samples, 0.25, random.Random(1), exclude_groups=frozenset(s.group for s in samples)) == (
+        samples, [],
+    )
+
+    # Com apenas 1 par revisado não há CV nem escolha de época na validação das revisadas
+    one_pair = [
+        _example(a.file, b.file, cue_out_a=56, style="bass_swap", original_style="eq_blend", flags_recorded=True),
+        _example(b.file, a.file, cue_out_a=52, style="echo_out", original_style="eq_blend", flags_recorded=True),
+    ]
+    _, one_rep = train_policy_net(
+        library, epochs=3, n_pairs=24, batch_size=8, device="cpu", reviewed_examples=one_pair,
+    )
+    assert one_rep.reviewed_examples == 2 and one_rep.reviewed_val_pairs == 0
+    assert one_rep.epoch_selection == "none" and one_rep.best_epoch is None and one_rep.selection_curve == []
+
+
+def test_rule_val_populates_selection_curve_and_early_stopping_patience() -> None:
+    library = _library()
+    _, report = train_policy_net(
+        library, epochs=8, n_pairs=36, batch_size=8, lr=0.0, device="cpu", patience=2,
+    )
+    assert report.epoch_selection == "rule_val"
+    assert report.max_epochs == 8 and report.best_epoch == 1 and report.epochs == 1
+    assert len(report.selection_curve) == 3  # época 1 melhor; épocas 2 e 3 sem melhora disparam patience=2
+
+
+def test_revert_by_second_swap_clears_flag_and_reorder_pair_tracks_original_style() -> None:
+    from automix.domain import AutomationCurves, MasterConfig, MixPlan, TrackEntry, TransitionSpec
+    from automix.reviewer import ReviewResult, ReviewSession
+
+    specs = [("t1", 124.0, "8A"), ("t2", 124.0, "9A"), ("t3", 124.0, "8A")]
+    analyses = {
+        tid: _make_synthetic_analysis(f"/clean/{tid}.wav", bpm=bpm, key_str=key, vocal_level=0.05)
+        for tid, bpm, key in specs
+    }
+    entries = [
+        TrackEntry(id=tid, file=analyses[tid].file, bpm=bpm, key=key, lufs=-14.0, cue_in=0, cue_out=56)
+        for tid, bpm, key in specs
+    ]
+    plan = MixPlan(
+        tracks=entries,
+        transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="bass_swap", beats=16, tempo_ramp="s_curve",
+                curves=AutomationCurves.bass_swap_template(33),
+            ),
+            TransitionSpec(
+                from_id="t2", to_id="t3", style="bass_swap", beats=16, tempo_ramp="s_curve",
+                curves=AutomationCurves.bass_swap_template(33),
+            ),
+        ],
+        master=MasterConfig(),
+    )
+
+    s1 = ReviewSession(plan, analyses, ddsp_steps=10)
+    assert s1.update_transition(0, reason="troca temporária", style="echo_out", reoptimize_ddsp=False)["ok"]
+    assert s1.update_transition(0, reason="desfaz sem revert", style="bass_swap", reoptimize_ddsp=False)["ok"]
+    res1 = ReviewResult(
+        plan=s1.plan, model_id="fake", verdict="approved", summary="ok", highlights=[],
+        remaining_recommendations=[], score_before=s1.initial_audit.overall_score,
+        score_after=s1.current_audit.overall_score, audit_before=s1.initial_audit,
+        audit_after=s1.current_audit, changes=list(s1.changes), turns_used=1, usage={},
+        notes_added=[], initial_plan=s1.initial_plan,
+    )
+    exs1 = reviewed_transitions_from_result(res1)
+    assert exs1[0].style == "bass_swap" and exs1[0].original_style == "bass_swap"
+    assert exs1[0].style_changed is False and exs1[0].label_origin == "unchanged"
+    assert exs1[0].style_flag is None and exs1[0].audit_flags == ()
+    assert (
+        _example(
+            "/a", "/b", style="bass_swap", original_style="bass_swap",
+            flags_recorded=True, audit_flags=("BASS_CLASH_HIGH",), style_flag="BASS_CLASH_HIGH",
+        ).label_origin == "unchanged"
+    )
+
+    s2 = ReviewSession(plan, analyses, ddsp_steps=10)
+    assert s2.reorder_setlist(["t1", "t3", "t2"], reason="reordena")["ok"]
+    style_after_reorder = s2.plan.transitions[0].style
+    free_target = "filter_sweep" if style_after_reorder != "filter_sweep" else "echo_out"
+    assert s2.update_transition(0, reason="ajuste no par novo", style=free_target, reoptimize_ddsp=False)["ok"]
+    res2 = ReviewResult(
+        plan=s2.plan, model_id="fake", verdict="improved", summary="ok", highlights=[],
+        remaining_recommendations=[], score_before=s2.initial_audit.overall_score,
+        score_after=s2.current_audit.overall_score, audit_before=s2.initial_audit,
+        audit_after=s2.current_audit, changes=list(s2.changes), turns_used=1, usage={},
+        notes_added=[], initial_plan=s2.initial_plan,
+    )
+    exs2 = reviewed_transitions_from_result(res2)
+    pair_02 = next(ex for ex in exs2 if ex.file_b.endswith("t3.wav"))
+    assert pair_02.original_style == style_after_reorder and pair_02.style == free_target
+    assert pair_02.style_changed is True and pair_02.label_origin == "free"
+
+
+def test_transition_stretch_cost_split_exercises_both_ishizaki_slopes() -> None:
+    full = transition_stretch_cost(120.0, 132.0, split=False)
+    split_cost = transition_stretch_cost(120.0, 132.0, split=True)
+    assert abs(full - 0.10) < 1e-9
+    assert 0.0 < split_cost < full
+    assert abs(split_cost - transition_stretch_cost(132.0, 120.0, split=True)) < 1e-9
+    assert abs(split_cost - 0.042325) < 1e-4

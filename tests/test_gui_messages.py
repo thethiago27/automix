@@ -215,5 +215,9 @@ def test_describe_plan_changes_is_keyed_by_track_and_pair() -> None:
         base, tracks=[dataclasses.replace(base.tracks[0], file="/lib/outra.wav"), base.tracks[1]],
     )
     assert messages.describe_plan_changes(base, same_ids) == [messages.MIX_REPLACED]
-    for text in changes:
+    # Mudança só nas anotações (notes) ainda gera descrição não vazia e sem jargão
+    notes_edited = dataclasses.replace(base, notes=["Ajuste manual"])
+    notes_changes = messages.describe_plan_changes(base, notes_edited)
+    assert notes_changes == ["As anotações do mix mudaram."]
+    for text in [*changes, *notes_changes, messages.OTHER_PLAN_CHANGES]:
         _assert_plain(text)

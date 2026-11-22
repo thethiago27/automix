@@ -35,6 +35,7 @@ tópico 3):
 from __future__ import annotations
 
 import copy
+import math
 import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -80,16 +81,28 @@ def stretch_discomfort(factor: float) -> float:
     return ISHIZAKI_SLOWDOWN_SLOPE * (1.0 / f - 1.0)
 
 
-def transition_stretch_cost(bpm_a: float, bpm_b: float) -> float:
-    """Pior desconforto por faixa na virada, como o motor de render estica hoje.
+def transition_stretch_cost(bpm_a: float, bpm_b: float, *, split: bool = False) -> float:
+    """Desconforto de estiramento na virada segundo Ishizaki et al. (ISMIR 2009).
 
-    A rampa de andamento vai do BPM de A ao de B (`render/engine.py`): A termina tocando na razão
-    `bpm_b / bpm_a` e B começa na razão `bpm_a / bpm_b`. Uma das duas sempre desacelera pela razão
-    inteira, e é essa (b = 1,0 > a = 0,765) que define o custo.
+    - `split=False` (padrão, como o motor de render atual faz): a rampa vai de `bpm_a` a `bpm_b`,
+      então A termina em `bpm_b / bpm_a` e B começa em `bpm_a / bpm_b`. Uma das duas sempre
+      desacelera pela razão inteira e domina o `max()`, reduzindo-se a `max(a/b, b/a) - 1`.
+    - `split=True` (ajuste dividido entre as duas faixas, Ishizaki §5.3.1): encontra o BPM
+      intermediário que iguala o desconforto de aceleração da mais lenta (`0.765 * (m/lo - 1)`)
+      com o de desaceleração da mais rápida (`1.0 * (hi/m - 1)`), exercitando ambos os pesos.
     """
     a = max(1e-6, float(bpm_a))
     b = max(1e-6, float(bpm_b))
-    return max(stretch_discomfort(b / a), stretch_discomfort(a / b))
+    if not split:
+        return max(stretch_discomfort(b / a), stretch_discomfort(a / b))
+    lo, hi = min(a, b), max(a, b)
+    if abs(hi - lo) < 1e-9:
+        return 0.0
+    quad_a = ISHIZAKI_SPEEDUP_SLOPE / lo
+    quad_b = ISHIZAKI_SLOWDOWN_SLOPE - ISHIZAKI_SPEEDUP_SLOPE
+    quad_c = ISHIZAKI_SLOWDOWN_SLOPE * hi
+    mid = (-quad_b + math.sqrt(quad_b * quad_b + 4.0 * quad_a * quad_c)) / (2.0 * quad_a)
+    return max(stretch_discomfort(mid / lo), stretch_discomfort(mid / hi))
 
 
 # Limites PROVISÓRIOS, sem fonte primária: são os antigos 9% / 12% / 16% de diferença de BPM relidos como
@@ -145,12 +158,15 @@ def rule_style_for_window(
     *,
     bpm_a: float,
     bpm_b: float,
+    allow_loops: bool = True,
 ) -> TransitionStyle:
     """Estilo que a regra fixa do planner escolhe para esta janela, sem rede treinada.
 
     Usa as mesmas medidas de `select_cue_pair` + `AutoMixPlanner` (choque vocal na janela, energia
-    normalizada pela faixa inteira, proporção percussiva), para que "a regra" do treino e da
-    comparação seja exatamente a que roda ao criar um mix sem modelo.
+    normalizada pela faixa inteira, proporção percussiva e disponibilidade de loop instrumental na saída),
+    para que "a regra" do treino e da comparação seja a que escolhe o estilo daquela transição. (A regra
+    de variedade para 3 `bass_swap` consecutivos do `AutoMixPlanner` atua no nível do setlist, não na
+    janela isolada.)
     """
     pa = a.profile.slice_beats(cue_out_a - n_beats, cue_out_a)
     pb = b.profile.slice_beats(cue_in_b, cue_in_b + n_beats)
@@ -163,7 +179,13 @@ def rule_style_for_window(
     eb_win = eb_full[cue_in_b : min(len(eb_full), cue_in_b + n_beats)]
     e_jump = (float(np.mean(eb_win)) if len(eb_win) else 0.0) - (float(np.mean(ea_win)) if len(ea_win) else 0.0)
 
-    return infer_acoustic_style_target(bpm_a, bpm_b, voc_ov, perc_avg, e_jump)
+    has_loop_out = False
+    if voc_ov > 0.30 and allow_loops:
+        from ..planner.cue_selector import find_best_loop_out
+
+        has_loop_out = find_best_loop_out(a, cue_out_a, n_beats) is not None
+
+    return infer_acoustic_style_target(bpm_a, bpm_b, voc_ov, perc_avg, e_jump, has_loop_out=has_loop_out)
 
 
 # --- Estatística ---
@@ -304,23 +326,28 @@ def _split_by_group(
     samples: list[_Sample],
     fraction: float,
     rng: random.Random,
+    *,
+    exclude_groups: frozenset[str] = frozenset(),
 ) -> tuple[list[_Sample], list[_Sample]]:
     """Separa ~`fraction` dos exemplos da regra para validação, por par de músicas inteiro.
 
     Os pares da regra são sorteados com reposição: separar exemplo por exemplo deixaria o mesmo par
-    dos dois lados. Sem pelo menos 2 pares, não há validação.
+    dos dois lados. Sem pelo menos 2 pares (ou sem pares elegíveis fora de `exclude_groups`), não há
+    validação. Pares em `exclude_groups` ficam sempre no treino, evitando vazamento quando entram como
+    exemplos revisados no treino final.
     """
     groups: dict[str, list[_Sample]] = {}
     for s in samples:
         groups.setdefault(s.group, []).append(s)
-    if fraction <= 0.0 or len(groups) < 2:
+    eligible = [k for k in sorted(groups) if k not in exclude_groups]
+    if fraction <= 0.0 or len(groups) < 2 or not eligible:
         return list(samples), []
-    keys = sorted(groups)
-    rng.shuffle(keys)
+    rng.shuffle(eligible)
     target = max(1, int(round(len(samples) * fraction)))
+    candidates = eligible[:-1] if len(eligible) == len(groups) else eligible
     val_keys: list[str] = []
     n_val = 0
-    for k in keys[:-1]:  # pelo menos um par fica no treino
+    for k in candidates:
         if n_val >= target:
             break
         val_keys.append(k)
@@ -431,8 +458,8 @@ def _forward_batch(
     batch: list[_Sample],
     dev: torch.device,
     class_weight: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Perda por exemplo `(B,)`, logits de estilo, rótulos e pesos dos exemplos.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Perda total `(B,)`, perda de estilo `(B,)`, logits de estilo, rótulos e pesos dos exemplos.
 
     Com `class_weight`, o termo de classe de cada exemplo é multiplicado por `class_weight[y]`
     (`reduction="none"`: o PyTorch não renormaliza; ver `balanced_class_weights`).
@@ -447,7 +474,7 @@ def _forward_batch(
     # Cada exemplo usa os pesos psicoacústicos do seu estilo, como na otimização DDSP do planner
     mix_loss = loss_fn.weighted_per_sample(terms, weight_table[labels])
     cls_loss = F.cross_entropy(style_logits, labels, weight=class_weight, reduction="none")
-    return mix_loss + _CLS_WEIGHT * cls_loss, style_logits, labels, weights
+    return mix_loss + _CLS_WEIGHT * cls_loss, cls_loss, style_logits, labels, weights
 
 
 @torch.no_grad()
@@ -459,19 +486,23 @@ def _predict(
     samples: Sequence[_Sample],
     dev: torch.device,
     batch_size: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """`(perda por exemplo, estilo previsto)` sem atualizar a rede (perda sem peso por classe)."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`(perda total, perda de estilo, estilo previsto)` sem atualizar a rede (sem peso por classe)."""
     model.eval()
     losses: list[np.ndarray] = []
+    cls_losses: list[np.ndarray] = []
     preds: list[np.ndarray] = []
     items = list(samples)
     for i in range(0, len(items), batch_size):
-        per_loss, logits, _, _ = _forward_batch(model, mixer, loss_fn, weight_table, items[i : i + batch_size], dev)
+        per_loss, cls_loss, logits, _, _ = _forward_batch(
+            model, mixer, loss_fn, weight_table, items[i : i + batch_size], dev,
+        )
         losses.append(per_loss.detach().cpu().numpy())
+        cls_losses.append(cls_loss.detach().cpu().numpy())
         preds.append(logits.argmax(dim=-1).cpu().numpy())
     if not losses:
-        return np.zeros(0), np.zeros(0, dtype=np.int64)
-    return np.concatenate(losses), np.concatenate(preds)
+        return np.zeros(0), np.zeros(0), np.zeros(0, dtype=np.int64)
+    return np.concatenate(losses), np.concatenate(cls_losses), np.concatenate(preds)
 
 
 def _evaluate(
@@ -484,7 +515,7 @@ def _evaluate(
     batch_size: int,
 ) -> tuple[float, float]:
     """`(perda média, acerto de estilo)` sem atualizar a rede."""
-    losses, preds = _predict(model, mixer, loss_fn, weight_table, samples, dev, batch_size)
+    losses, _, preds = _predict(model, mixer, loss_fn, weight_table, samples, dev, batch_size)
     if losses.size == 0:
         return 0.0, 0.0
     labels = np.asarray([s.label for s in samples])
@@ -511,10 +542,10 @@ def _train_run(
     dev: torch.device,
     seed: int,
     parts: tuple[DifferentiableDJMixer, PsychoacousticMixLoss, torch.Tensor],
-    after_epoch: Callable[[int, TransitionPolicyNet, float, float], None] | None = None,
+    after_epoch: Callable[[int, TransitionPolicyNet, float, float], bool | None] | None = None,
     should_cancel: CancelCheck | None = None,
 ) -> _RunResult:
-    """Treina um modelo novo por `stop_at` rodadas de um agendamento cosseno de `schedule_epochs`."""
+    """Treina um modelo novo por até `stop_at` rodadas de um agendamento cosseno de `schedule_epochs`."""
     mixer, loss_fn, weight_table = parts
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -537,7 +568,7 @@ def _train_run(
         for i in range(0, len(items), batch_size):
             batch = items[i : i + batch_size]
             opt.zero_grad()
-            per_loss, style_logits, labels, weights = _forward_batch(
+            per_loss, _, style_logits, labels, weights = _forward_batch(
                 model, mixer, loss_fn, weight_table, batch, dev, class_weight=class_weight,
             )
             loss = (per_loss * weights).sum() / weights.sum()
@@ -554,8 +585,8 @@ def _train_run(
         if ep == 0:
             initial_loss = avg_loss
         final_loss, final_acc = avg_loss, acc
-        if after_epoch is not None:
-            after_epoch(ep + 1, model, avg_loss, acc)
+        if after_epoch is not None and after_epoch(ep + 1, model, avg_loss, acc):
+            break
     return _RunResult(model, class_weight, initial_loss, final_loss, final_acc)
 
 
@@ -649,6 +680,7 @@ def train_policy_net(
     reviewed_weight: float = 4.0,
     val_fraction: float = 0.2,
     include_flag_forced: bool = False,
+    patience: int | None = 8,
     on_fold_epoch: Callable[[int, int, int, int, float], None] | None = None,
     should_cancel: CancelCheck | None = None,
 ) -> tuple[TransitionPolicyNet, TrainReport]:
@@ -657,6 +689,7 @@ def train_policy_net(
     `reviewed_examples`: transições revisadas pela IA (ver `load_reviewed_transitions`). Faixas que não
     estão em `analyses` são carregadas do `.analysis.json` guardado no exemplo, quando existe.
     `include_flag_forced`: usa também as trocas de estilo forçadas por bandeira da auditoria.
+    `patience`: quantas rodadas sem melhora esperar na parada antecipada sem revisadas (`None` desativa).
     `on_epoch(rodada, total, perda, acerto)`: progresso do treino do modelo salvo.
     `on_fold_epoch(dobra, n_dobras, rodada, total, perda_validação)`: progresso da validação cruzada.
     `should_cancel`: conferido entre rodadas (levanta `OperationCancelled`).
@@ -668,15 +701,17 @@ def train_policy_net(
         dev = torch.device(device)
     epochs = max(1, int(epochs))
 
-    rng = random.Random(seed)
-    rule_samples = _sample_training_pairs(analyses, n_samples=n_pairs, n_points=n_points, seed=seed)
-    rule_train, rule_val = _split_by_group(rule_samples, val_fraction, rng)
-
     all_pairs, reviewed_skipped = pair_with_analyses(list(reviewed_examples or ()), analyses)
     origins = [ex.label_origin for ex, _, _ in all_pairs]
     n_forced = origins.count("forced")
     pairs = [p for p in all_pairs if include_flag_forced or p[0].label_origin != "forced"]
     reviewed = _reviewed_samples(pairs, n_points=n_points, weight=reviewed_weight)
+
+    rule_samples = _sample_training_pairs(analyses, n_samples=n_pairs, n_points=n_points, seed=seed)
+    reviewed_groups = frozenset(s.group for s in reviewed)
+    rule_train, rule_val = _split_by_group(
+        rule_samples, val_fraction, random.Random(seed), exclude_groups=reviewed_groups,
+    )
 
     parts = (
         DifferentiableDJMixer().to(dev),
@@ -704,7 +739,7 @@ def train_policy_net(
     )
 
     # 1. Avaliação das revisadas por par de músicas (cada dobra é um treino completo e independente)
-    scheme, folds = _reviewed_folds(reviewed, val_fraction, rng)
+    scheme, folds = _reviewed_folds(reviewed, val_fraction, random.Random(seed))
     stop_at = epochs
     if folds:
         curves = np.zeros((len(folds), epochs), dtype=np.float64)
@@ -715,11 +750,12 @@ def train_policy_net(
 
             def _after(ep: int, model: TransitionPolicyNet, _loss: float, _acc: float, *, k=k, fold=fold,
                        preds_k=preds_k) -> None:
-                losses, preds = _predict(model, mixer, loss_fn, weight_table, fold.val, dev, batch_size)
-                curves[k, ep - 1] = float(losses.mean())
+                _, cls_losses, preds = _predict(model, mixer, loss_fn, weight_table, fold.val, dev, batch_size)
+                val_cls = float(cls_losses.mean())
+                curves[k, ep - 1] = val_cls
                 preds_k.append(preds)
                 if on_fold_epoch is not None:
-                    on_fold_epoch(k + 1, len(folds), ep, epochs, float(losses.mean()))
+                    on_fold_epoch(k + 1, len(folds), ep, epochs, val_cls)
 
             _train_run(
                 fold_train, schedule_epochs=epochs, stop_at=epochs, seed=seed, after_epoch=_after,
@@ -728,7 +764,7 @@ def train_policy_net(
             fold_preds.append(preds_k)
 
         mean_curve = curves.mean(axis=0)
-        best = int(np.argmin(mean_curve))  # primeira rodada com a menor perda média
+        best = int(np.argmin(mean_curve))  # primeira rodada com a menor perda média de estilo
         stop_at = best + 1
         report.epoch_selection = "reviewed"
         report.best_epoch = stop_at
@@ -754,7 +790,8 @@ def train_policy_net(
         report.notes.append(
             f"Acordo com a revisão medido em {n_val} transição(ões) de {report.reviewed_val_pairs} par(es) de "
             f"músicas, cada par fora do treino da sua dobra ({scheme}, {len(folds)} dobra(s)). Com tão poucos "
-            "exemplos o intervalo de confiança é largo: leia como indicação, não como decisão."
+            "exemplos o intervalo de confiança é largo e o número de rodadas também foi escolhido nessas dobras "
+            "(pode haver leve viés otimista): leia como indicação, não como decisão."
         )
     elif reviewed:
         report.notes.append(
@@ -768,18 +805,27 @@ def train_policy_net(
 
     # 2. Modelo salvo: todos os dados (regra de treino + todas as revisadas)
     final_set = rule_train + reviewed
-    best_state: dict[str, object] = {"loss": float("inf"), "state": None, "epoch": 0}
-    use_rule_val = not folds and bool(rule_val)
+    best_state: dict[str, object] = {"loss": float("inf"), "state": None, "epoch": 0, "no_improve": 0}
+    use_rule_val = not reviewed and bool(rule_val)
+    selection_curve: list[float] = []
 
-    def _after_final(ep: int, model: TransitionPolicyNet, loss: float, acc: float) -> None:
+    def _after_final(ep: int, model: TransitionPolicyNet, loss: float, acc: float) -> bool:
+        stop_early = False
         if use_rule_val:
             v_loss, _ = _evaluate(model, mixer, loss_fn, weight_table, rule_val, dev, batch_size)
-            if v_loss < float(best_state["loss"]):  # type: ignore[arg-type]
+            selection_curve.append(round(float(v_loss), 6))
+            if v_loss < float(best_state["loss"]) - 1e-4:  # type: ignore[arg-type]
                 best_state.update(
-                    loss=v_loss, state=copy.deepcopy(model.state_dict()), epoch=ep, train_loss=loss, train_acc=acc,
+                    loss=v_loss, state=copy.deepcopy(model.state_dict()), epoch=ep,
+                    train_loss=loss, train_acc=acc, no_improve=0,
                 )
+            else:
+                best_state["no_improve"] = int(best_state["no_improve"]) + 1  # type: ignore[arg-type]
+            if patience is not None and int(best_state["no_improve"]) >= patience:  # type: ignore[arg-type]
+                stop_early = True
         if on_epoch is not None:
             on_epoch(ep, stop_at, loss, acc)
+        return stop_early
 
     run = _train_run(
         final_set, schedule_epochs=epochs, stop_at=stop_at, seed=seed, after_epoch=_after_final,
@@ -797,6 +843,7 @@ def train_policy_net(
         report.best_epoch = report.epochs = int(best_state["epoch"])  # type: ignore[arg-type]
         report.final_loss = float(best_state["train_loss"])  # type: ignore[arg-type]
         report.style_accuracy = float(best_state["train_acc"])  # type: ignore[arg-type]
+        report.selection_curve = selection_curve
     present = {s.label for s in final_set}
     report.class_weights = {
         TRANSITION_STYLES[i]: round(float(run.class_weight[i].item()), 4) for i in sorted(present)

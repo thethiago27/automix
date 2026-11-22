@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from ..cancellation import CancelCheck
+from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
 from ..domain import (
     EFFECT_KINDS,
     TRANSITION_STYLES,
@@ -46,7 +46,7 @@ def _clone_plan(plan: MixPlan) -> MixPlan:
     return copy.deepcopy(plan)
 
 
-def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: float) -> EffectSpec | None:
+def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: float = 1.0) -> EffectSpec | None:
     if style == "echo_out":
         dur = float(min(8, max(2, beats // 2)))
         return EffectSpec(
@@ -78,14 +78,6 @@ def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: floa
             at_beat=float(max(0.0, beats * 0.5 - riser_len)),
             duration_beats=riser_len,
             params={"mode": "up", "start_hz": 260.0, "end_hz": 8400.0, "q": 2.6, "level": 0.28},
-        )
-    if style == "filter_sweep" and camelot_score < 0.75:
-        dur = float(min(8, max(2, beats // 2)))
-        return EffectSpec(
-            kind="reverb_wash",
-            at_beat=float(max(0.0, beats - dur)),
-            duration_beats=dur,
-            params={"room_size": 0.82, "wet_start": 0.05, "wet_end": 0.60, "dry_end": 0.25},
         )
     return None
 
@@ -573,9 +565,9 @@ class ReviewSession:
 
         summary = f"Transição #{transition_index} ({ea.id}→{eb.id}): " + ", ".join(changes_desc)
         # Problemas abertos nesta transição (e os do setlist inteiro) ANTES da mudança: o que pode tê-la motivado
-        open_codes = [
+        open_codes = list(dict.fromkeys(
             i.code for i in self.current_audit.issues if i.target in (f"transition:{transition_index}", "setlist")
-        ]
+        ))
         return self._commit(
             candidate,
             tool="update_transition",
@@ -916,6 +908,7 @@ class ReviewSession:
         )
 
     def audit_transition_audio(self, transition_index: int) -> dict[str, Any]:
+        raise_if_cancelled(self.should_cancel)
         if not self.allow_audio_audit:
             return {"ok": False, "error": "Auditoria de áudio físico está desabilitada (allow_audio_audit=False)."}
         if not (0 <= transition_index < len(self.plan.transitions)):
@@ -928,7 +921,10 @@ class ReviewSession:
                 base_dir=self.base_dir,
                 stem_cache_dir=self.stem_cache_dir,
             )
+            raise_if_cancelled(self.should_cancel)
             return {"ok": True, **aud.model_dump()}
+        except OperationCancelled:
+            raise
         except Exception as exc:
             return {
                 "ok": False,

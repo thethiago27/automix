@@ -188,6 +188,7 @@ def job_cancelled(kind: str, extra: Mapping[str, Any] | None = None) -> str:
 
 
 MIX_REPLACED = "O mix foi trocado por outro (as músicas não são mais as mesmas)."
+OTHER_PLAN_CHANGES = "Outros detalhes do mix mudaram."
 
 
 def _track_label(index: int, file: str) -> str:
@@ -257,6 +258,8 @@ def describe_plan_changes(base: MixPlan, current: MixPlan, *, limit: int = 12) -
 
     if base.master != current.master:
         out.append("Os ajustes finais do mix (volume-alvo, pico) mudaram.")
+    if base.notes != current.notes:
+        out.append("As anotações do mix mudaram.")
     if len(out) > limit:
         rest = len(out) - (limit - 1)
         out = out[: limit - 1] + [f"E mais {plural(rest, 'mudança', 'mudanças')}."]

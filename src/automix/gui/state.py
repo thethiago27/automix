@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from ..analysis import load_audio
-from ..cancellation import OperationCancelled
+from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
 from ..domain import MixPlan, TempoRamp, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
@@ -157,6 +157,26 @@ class JobManager:
                 job.message = job_cancelling(job.kind)
                 job.logs.append("Cancelamento pedido: a tarefa para no próximo ponto seguro.")
             return job
+
+    def cancel_snapshot(self, job_id: str) -> tuple[bool, dict[str, Any]] | None:
+        """Pede o cancelamento e lê o estado sob o mesmo lock, evitando falso 409."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.status not in ("queued", "running"):
+                return False, job.to_dict()
+            if not job.cancel_event.is_set():
+                job.cancel_event.set()
+                job.message = job_cancelling(job.kind)
+                job.logs.append("Cancelamento pedido: a tarefa para no próximo ponto seguro.")
+            return True, job.to_dict()
+
+    def get_dict(self, job_id: str) -> dict[str, Any] | None:
+        """Retorna um snapshot serializado da tarefa sob o lock."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return None if job is None else job.to_dict()
 
     def shutdown(self, timeout: float = 10.0) -> None:
         """Pede o cancelamento de todas as tarefas e espera até `timeout` segundos por elas."""
@@ -504,7 +524,7 @@ def _synthesize_electronic_track(
     return stereo
 
 
-def generate_demo_tracks(out_dir: Path) -> list[Path]:
+def generate_demo_tracks(out_dir: Path, *, should_cancel: CancelCheck | None = None) -> list[Path]:
     """Cria um pack de 4 faixas eletrônicas harmônicas prontas para testar todo o AutoMix Studio."""
     out_dir.mkdir(parents=True, exist_ok=True)
     specs = [
@@ -515,6 +535,7 @@ def generate_demo_tracks(out_dir: Path) -> list[Path]:
     ]
     paths: list[Path] = []
     for fname, bpm, root, beats, energy, bright, vocal, seed in specs:
+        raise_if_cancelled(should_cancel)
         dest = out_dir / fname
         if not dest.exists():
             audio = _synthesize_electronic_track(
@@ -742,14 +763,15 @@ class StudioState:
     def listening_summary(self, model_path: str | None = None) -> dict[str, Any]:
         """Placar dos testes de escuta: todos e, com `model_path`, só os desse modelo."""
         records: list[dict[str, Any]] = []
-        if self.listening_tests_path.exists():
-            for line in self.listening_tests_path.read_text(encoding="utf-8").splitlines():
-                try:
-                    raw = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(raw, dict) and raw.get("winner") in ("rule", "net", "tie"):
-                    records.append(raw)
+        with self._lock:
+            if self.listening_tests_path.exists():
+                for line in self.listening_tests_path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        raw = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(raw, dict) and raw.get("winner") in ("rule", "net", "tie"):
+                        records.append(raw)
 
         def _count(items: list[dict[str, Any]]) -> dict[str, int]:
             winners = [r["winner"] for r in items]
@@ -889,6 +911,7 @@ class StudioState:
             "created_at": pending.get("created_at"),
             "plan_file": plan_file.relative_to(proj_dir).as_posix(),
             "base_plan_file": base_file.relative_to(proj_dir).as_posix(),
+            "training_examples": list(pending.get("training_examples") or []),
         }
 
     def _hydrate_pending_review(self, raw: Any, proj_dir: Path) -> dict[str, Any] | None:
@@ -899,6 +922,12 @@ class StudioState:
             base_plan = load_mixplan(proj_dir / str(raw["base_plan_file"]))
         except Exception:
             return None
+        raw_examples = raw.get("training_examples")
+        training_examples = (
+            [dict(ex) for ex in raw_examples if isinstance(ex, dict)]
+            if isinstance(raw_examples, list)
+            else []
+        )
         # Depois de reabrir, a versão em que a revisão começou não existe mais: aplicar exige confirmação
         return {
             "review": dict(raw["review"]),
@@ -906,6 +935,7 @@ class StudioState:
             "base_plan": base_plan,
             "base_version": None,
             "created_at": raw.get("created_at"),
+            "training_examples": training_examples,
             "persisted": True,
         }
 

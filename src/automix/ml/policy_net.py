@@ -8,6 +8,8 @@ Recebe os espectros alinhados por batida das faixas A e B (48 canais por passo t
 
 from __future__ import annotations
 
+import os
+import uuid
 from pathlib import Path
 
 import torch
@@ -124,7 +126,14 @@ class TransitionPolicyNet(nn.Module):
             "state_dict": self.state_dict(),
             "metadata": metadata or {},
         }
-        torch.save(payload, dest)
+        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            torch.save(payload, tmp)
+            os.replace(tmp, dest)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
         return dest
 
     @classmethod

@@ -313,3 +313,231 @@ def test_cancel_between_llm_turns_stops_the_real_agent_without_extra_calls() -> 
             options=ReviewOptions(ddsp_steps=30, max_turns=6, allow_audio_audit=False),
         )
     assert len(prov._calls) == 1
+
+
+def test_cancel_snapshot_is_atomic_and_consistent(tmp_path: Path, gated: _GatedReview) -> None:
+    """`cancel_snapshot` sob lock evita falso 409 enquanto a tarefa ainda está ativa."""
+    jm = JobManager()
+    try:
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _worker(job: Any) -> dict[str, int]:
+            entered.set()
+            assert release.wait(10)
+            raise_if_cancelled(job.should_cancel)
+            return {"ok": 1}
+
+        job = jm.submit("review", _worker)
+        assert entered.wait(10)
+        res = jm.cancel_snapshot(job.id)
+        assert res is not None
+        cancelled_now, snap = res
+        assert cancelled_now is True and snap["cancel_requested"] is True
+        release.set()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            cur = jm.get_dict(job.id)
+            if cur and cur["status"] in ("done", "error", "cancelled"):
+                break
+            time.sleep(0.01)
+        res2 = jm.cancel_snapshot(job.id)
+        assert res2 is not None and res2[0] is False and res2[1]["status"] == "cancelled"
+    finally:
+        jm.shutdown(timeout=5.0)
+
+    state, client = _studio(tmp_path)
+    job_id = client.post("/api/plan/review", json={}).json()["job_id"]
+    assert gated.started.wait(10)
+    r = client.post(f"/api/jobs/{job_id}/cancel")
+    assert r.status_code == 200 and r.json()["cancel_requested"] is True
+    gated.release.set()
+    done = _wait_job(client, job_id)
+    assert done["status"] == "cancelled"
+    assert state.plan.transitions[0].style == "bass_swap"
+
+
+def test_pending_review_cleared_and_training_examples_deferred(tmp_path: Path, gated: _GatedReview) -> None:
+    """Exemplos da revisão em conflito só vão para o JSONL se o usuário aplicar; descartar/trocar limpa."""
+    from automix.io import save_mixplan
+    from automix.ml import load_reviewed_transitions
+
+    state, client = _studio(tmp_path)
+
+    def _trigger_conflict() -> None:
+        gated.started.clear()
+        gated.release.clear()
+        jid = client.post("/api/plan/review", json={}).json()["job_id"]
+        assert gated.started.wait(10)
+        assert client.put("/api/plan/transitions/1", json={"beats": 8}).status_code == 200
+        gated.release.set()
+        assert _wait_job(client, jid)["result"]["conflict"] is True
+
+    # 1. Em conflito: pending_review existe, mas dataset de treino segue vazio; descartar mantém vazio
+    _trigger_conflict()
+    assert state.pending_review is not None
+    assert load_reviewed_transitions(state.reviewed_dataset_path) == []
+    assert client.post("/api/plan/review/pending/discard").status_code == 200
+    assert state.pending_review is None
+    assert load_reviewed_transitions(state.reviewed_dataset_path) == []
+
+    # 2. Aplicar pendência grava os exemplos adiados no dataset e limpa pending_review
+    _trigger_conflict()
+    assert load_reviewed_transitions(state.reviewed_dataset_path) == []
+    assert client.post("/api/plan/review/pending/apply", json={"overwrite": True}).status_code == 200
+    assert state.pending_review is None
+    assert len(load_reviewed_transitions(state.reviewed_dataset_path)) >= 1
+
+    # 3. Carregar plano externo (/api/plan/load) limpa pending_review
+    _trigger_conflict()
+    assert state.pending_review is not None
+    ext = tmp_path / "ext.yaml"
+    save_mixplan(state.plan, ext)
+    assert client.post("/api/plan/load", json={"path": str(ext)}).status_code == 200
+    assert state.pending_review is None
+
+    # 4. Criar mix automático (/api/plan/auto) limpa pending_review
+    _trigger_conflict()
+    assert state.pending_review is not None
+    auto_jid = client.post("/api/plan/auto", json={"ddsp_steps": 10}).json()["job_id"]
+    assert _wait_job(client, auto_jid)["status"] == "done"
+    assert state.pending_review is None
+
+    # 5. Revisão limpa (sem conflito) também garante pending_review == None
+    state.pending_review = {"stale": True}
+    gated.started.clear()
+    gated.release.clear()
+    clean_jid = client.post("/api/plan/review", json={}).json()["job_id"]
+    assert gated.started.wait(10)
+    gated.release.set()
+    assert _wait_job(client, clean_jid)["result"]["conflict"] is False
+    assert state.pending_review is None
+
+
+def test_pending_review_conflict_with_notes_only_yaml_edit(tmp_path: Path, gated: _GatedReview) -> None:
+    """Editar só `notes` via YAML gera descrição não vazia de mudança e permite aplicar com overwrite."""
+    from automix.io import save_mixplan
+
+    state, client = _studio(tmp_path)
+    job_id = client.post("/api/plan/review", json={}).json()["job_id"]
+    assert gated.started.wait(10)
+
+    edited = MixPlan(
+        tracks=list(state.plan.tracks), transitions=list(state.plan.transitions),
+        master=state.plan.master, notes=["Anotação feita pelo DJ durante a revisão"],
+    )
+    tmp_yaml = tmp_path / "edited.yaml"
+    save_mixplan(edited, tmp_yaml)
+    assert client.put("/api/plan/yaml", json={"yaml_text": tmp_yaml.read_text(encoding="utf-8")}).status_code == 200
+
+    gated.release.set()
+    done = _wait_job(client, job_id)
+    assert done["status"] == "done" and done["result"]["conflict"] is True
+    assert "As anotações do mix mudaram." in done["result"]["user_changes"]
+
+    no_force = client.post("/api/plan/review/pending/apply", json={})
+    assert no_force.status_code == 409
+    assert "As anotações do mix mudaram." in no_force.json()["detail"]["user_changes"]
+
+    forced = client.post("/api/plan/review/pending/apply", json={"overwrite": True})
+    assert forced.status_code == 200
+    assert state.plan.transitions[0].style == "echo_out"
+    assert state.pending_review is None
+
+
+def test_cancel_training_does_not_save_checkpoint_or_overwrite_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, client = _studio(tmp_path)
+    prior_history = [{"epoch": 1, "loss": 0.85, "accuracy": 40.0}]
+    prior_report = {"epochs": 1}
+    state.train_history = list(prior_history)
+    state.last_train = dict(prior_report)
+    state.save_training_state()
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _fake_train(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        assert release.wait(10)
+        raise_if_cancelled(kwargs.get("should_cancel"))
+        raise AssertionError("esperava OperationCancelled")
+
+    monkeypatch.setattr(server_mod, "train_policy_net", _fake_train)
+    r = client.post("/api/train", json={"output_name": "cancelled_model.pt", "epochs": 6, "n_pairs": 16})
+    assert r.status_code == 200
+    job_id = r.json()["job_id"]
+    assert started.wait(10)
+    assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
+    release.set()
+
+    done = _wait_job(client, job_id)
+    assert done["status"] == "cancelled"
+    assert not (state.models_dir / "cancelled_model.pt").exists()
+    assert state.train_history == prior_history
+    assert state.last_train == prior_report
+
+
+def test_render_with_master_change_returns_updated_plan_and_etag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state, client = _studio(tmp_path)
+    old_etag = client.get("/api/plan").headers["ETag"]
+
+    def _cancelled_render(*args: Any, **kwargs: Any) -> Any:
+        raise OperationCancelled()
+
+    monkeypatch.setattr(server_mod, "render_mix", _cancelled_render)
+    r = client.post(
+        "/api/render",
+        json={"format": "wav", "include_preview": False, "target_lufs": -11.0},
+        headers={"If-Match": old_etag},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert "plan" in body
+    assert body["plan"]["master"]["target_lufs"] == -11.0
+    assert body["plan"]["etag"] != old_etag and body["plan"]["etag"] == state.plan_etag()
+    assert _wait_job(client, body["job_id"])["status"] == "cancelled"
+
+
+def test_audition_does_not_overwrite_cache_after_concurrent_plan_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_render import _track
+
+    state = StudioState(workspace_dir=tmp_path / "ws")
+    entries: list[TrackEntry] = []
+    for name in ("a", "b"):
+        wav = _track(tmp_path / f"{name}.wav", 124.0, pad_hz=600.0 if name == "a" else 760.0, seconds=36.0)
+        ana = _make_synthetic_analysis(str(wav), bpm=124.0, key_str="8A")
+        state.upsert_track(wav, ana)
+        entries.append(TrackEntry(id=name, file=str(wav), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56))
+    plan = MixPlan(
+        tracks=entries,
+        transitions=[
+            TransitionSpec(from_id="a", to_id="b", style="bass_swap", beats=8, tempo_ramp="s_curve",
+                           curves=AutomationCurves.bass_swap_template(33)),
+        ],
+        master=MasterConfig(),
+    )
+    plan.validate()
+    state.plan = plan
+    state.plan_base_dir = tmp_path
+    client = TestClient(create_app(state))
+
+    real_render_transition = server_mod.render_transition
+
+    def _concurrent_render_transition(*args: Any, **kwargs: Any) -> Any:
+        res = real_render_transition(*args, **kwargs)
+        state.plan = MixPlan(
+            tracks=list(state.plan.tracks), transitions=list(state.plan.transitions),
+            master=state.plan.master, notes=["mudou durante audição"],
+        )
+        return res
+
+    monkeypatch.setattr(server_mod, "render_transition", _concurrent_render_transition)
+    r = client.post("/api/plan/transitions/0/audition")
+    assert r.status_code == 200
+    assert 0 not in state.transition_auditions

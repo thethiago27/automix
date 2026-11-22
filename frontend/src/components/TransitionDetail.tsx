@@ -300,6 +300,7 @@ export function TransitionDetail({
       {abTest && (
         <AbTestPanel
           index={index}
+          resetKey={`${tr.from_id}-${tr.to_id}-${tr.beats}-${tr.style}`}
           hasModel={abTest.hasModel}
           isBusy={abTest.isBusy}
           onRun={abTest.onRun}

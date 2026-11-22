@@ -299,6 +299,9 @@ export default function App() {
           pushToast(finalJob.error ?? 'Erro no processamento', 'err');
         } else if (finalJob.status === 'cancelled') {
           pushToast(finalJob.message || 'Tarefa cancelada', 'ok');
+        } else if ((finalJob.result as { conflict?: boolean } | null)?.conflict) {
+          pushToast(finalJob.message || 'O mix mudou durante a revisão', 'err');
+          onDone?.(finalJob);
         } else {
           pushToast(finalJob.message || 'Concluído', 'ok');
           onDone?.(finalJob);
@@ -597,9 +600,12 @@ export default function App() {
   const handleCreateMix = async (opts: CreateMixOptions) => {
     try {
       const { job_id } = await api.createAutoPlan(opts);
-      void trackJob(job_id, () => {
+      void trackJob(job_id, (doneJob) => {
         setMixSelection({ kind: 'transition', index: 0 });
         setTab('mix');
+        if ((doneJob.result as { conflict?: boolean } | null)?.conflict) {
+          setReviewOpen(true);
+        }
       });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Erro ao criar o mix', 'err');
@@ -759,8 +765,9 @@ export default function App() {
 
   const handleRenderMix = async (opts: { format: string; output_path: string | null; include_preview: boolean }) => {
     try {
-      const { job_id } = await api.renderMix(opts);
-      void trackJob(job_id);
+      const res = await api.renderMix(opts);
+      if (res.plan) setPlan(res.plan);
+      void trackJob(res.job_id);
     } catch (err) {
       handlePlanError(err, 'Erro ao exportar o mix');
     }
@@ -1013,6 +1020,7 @@ export default function App() {
                 tracks={tracks}
                 audit={audit}
                 lastReview={lastReview}
+                pendingReview={pendingReview}
                 llmHealth={health?.llm_review}
                 selection={mixSelection}
                 onSelect={selectInMix}

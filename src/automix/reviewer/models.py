@@ -279,6 +279,7 @@ class ReviewOptions:
     user_instructions: str | None = None
     language: str = "pt-BR"
     base_dir: Path | None = None
+    turn_timeout: float = 120.0
 
 
 @dataclass

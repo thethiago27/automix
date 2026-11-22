@@ -86,7 +86,9 @@ export function TrainerView({
 
   const lossPoints = history.map((pt, i) => `${xAt(i).toFixed(1)},${(padT + ((maxLoss - pt.loss) / lossSpan) * ph).toFixed(1)}`).join(' ');
   const accPoints = history.map((pt, i) => `${xAt(i).toFixed(1)},${(padT + ((100 - pt.accuracy) / 100) * ph).toFixed(1)}`).join(' ');
-  const latest = history[history.length - 1] ?? null;
+  const bestEpoch = !isTraining ? lastTrain?.best_epoch ?? null : null;
+  const selectedIdx = bestEpoch !== null && bestEpoch >= 1 && bestEpoch <= history.length ? bestEpoch - 1 : history.length - 1;
+  const latest = selectedIdx >= 0 ? history[selectedIdx] ?? null : null;
 
   return (
     <div className="h-full overflow-y-auto">
@@ -240,6 +242,17 @@ export function TrainerView({
                   {[0, 0.25, 0.5, 0.75, 1].map((t) => (
                     <line key={t} x1={padL} x2={padL + pw} y1={padT + t * ph} y2={padT + t * ph} stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
                   ))}
+                  {bestEpoch !== null && selectedIdx >= 0 && selectedIdx < history.length - 1 && (
+                    <line
+                      x1={xAt(selectedIdx)}
+                      x2={xAt(selectedIdx)}
+                      y1={padT}
+                      y2={padT + ph}
+                      stroke="#f59e0b"
+                      strokeDasharray="4 3"
+                      strokeWidth="1.5"
+                    />
+                  )}
                   <polyline fill="none" stroke="#a78bfa" strokeWidth="2" strokeLinejoin="round" points={lossPoints} />
                   <polyline fill="none" stroke="#34d399" strokeWidth="2" strokeLinejoin="round" points={accPoints} />
                   <text x={padL - 6} y={padT + 8} textAnchor="end" fill="#7f889a" fontSize="10">{maxLoss.toFixed(2)}</text>
@@ -300,8 +313,9 @@ export function TrainerView({
                       </p>
                     )}
                     <p className="text-[13px] text-fg max-w-[60ch]">
-                      Com poucas revisões a margem é larga e a IA segue as regras do próprio sistema, então esse número
-                      é só uma indicação. Para decidir se usa o modelo, compare às cegas na tela de cada transição.
+                      Com poucas revisões a margem é larga, a IA segue as regras do próprio sistema e o ponto de parada foi
+                      escolhido nesses mesmos grupos (o que deixa essa taxa um pouco otimista). Para decidir se usa o
+                      modelo, compare às cegas na tela de cada transição.
                     </p>
                   </>
                 ) : lastTrain.reviewed_examples > 0 ? (

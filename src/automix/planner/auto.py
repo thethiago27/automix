@@ -397,13 +397,6 @@ class AutoMixPlanner:
                 loop_a = loop_out_cand or find_best_loop_out(a, cue_outs[i], n_beats)
                 if self.opt.creativity != "subtle" and n_beats >= 12 and self.opt.allow_loops:
                     loop_b = find_best_loop_in(b, cue_ins[i + 1], n_beats)
-            elif style == "filter_sweep" and hm.score < 0.75:
-                fx_out = EffectSpec(
-                    kind="reverb_wash",
-                    at_beat=float(max(0, n_beats - min(8, n_beats // 2))),
-                    duration_beats=float(min(8, n_beats // 2)),
-                    params={"room_size": 0.82, "wet_start": 0.05, "wet_end": 0.60, "dry_end": 0.25},
-                )
             elif style == "stem_vocal_bridge":
                 vb_mean = float(np.mean(b.profile.slice_beats(cue_ins[i + 1], cue_ins[i + 1] + n_beats).vocal_activity))
                 stem_mode = "vocal_bridge_a" if vb_mean < 0.20 else "vocal_duck_a"

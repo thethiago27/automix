@@ -353,7 +353,7 @@ export const api = {
     target_lufs?: number;
     true_peak_db?: number;
   }) =>
-    request<{ job_id: string }>('/api/render', {
+    request<{ job_id: string; plan?: MixPlanData }>('/api/render', {
       method: 'POST',
       ifMatch: true,
       body: JSON.stringify(payload),

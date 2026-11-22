@@ -387,6 +387,7 @@ export interface TrainReportData {
   max_epochs?: number;
   best_epoch?: number | null;
   epoch_selection?: 'reviewed' | 'rule_val' | 'none';
+  selection_curve?: number[];
   initial_loss: number;
   final_loss: number;
   style_accuracy: number;

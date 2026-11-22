@@ -22,7 +22,7 @@ from typing import Any
 import ai
 from ai.types import usage as ai_usage
 
-from ..cancellation import CancelCheck, raise_if_cancelled
+from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
 from ..domain import EFFECT_KINDS, TRANSITION_STYLES, MixPlan, TrackAnalysis
 from ..render import render_diagnostic_sheet, render_mix
 from .audit import load_plan_analyses
@@ -167,30 +167,36 @@ class _MixReviewerAgent(ai.Agent):
         tools: list[ai.AgentTool],
         max_turns: int,
         should_stop: Callable[[], bool],
+        turn_timeout: float = 120.0,
     ) -> None:
         super().__init__(tools=tools)
         self.max_turns = max(1, int(max_turns))
         self.should_stop = should_stop
+        self.turn_timeout = max(0.01, float(turn_timeout))
         self.turns_used = 0
 
     async def loop(self, context: ai.Context) -> AsyncGenerator[ai.events.AgentEvent]:
         while context.keep_running() and self.turns_used < self.max_turns and not self.should_stop():
             self.turns_used += 1
-            async with (
-                ai.stream(context=context) as stream,
-                ai.ToolRunner() as tr,
-                ai.util.merge(stream, tr.events()) as events,
-            ):
-                async for event in events:
-                    yield event
-                    if isinstance(event, ai.events.ToolEnd):
-                        tool = self.resolve(event.tool_call)
-                        tr.schedule(tool)
+            async with asyncio.timeout(self.turn_timeout):
+                async with (
+                    ai.stream(context=context) as stream,
+                    ai.ToolRunner() as tr,
+                    ai.util.merge(stream, tr.events()) as events,
+                ):
+                    async for event in events:
+                        yield event
+                        if isinstance(event, ai.events.ToolEnd) and not self.should_stop():
+                            tool = self.resolve(event.tool_call)
+                            tr.schedule(tool)
+                        if self.should_stop():
+                            tr.discard_all()
+                            break
 
-                context.add(stream.message)
-                context.add(tr.get_tool_message())
-                if self.should_stop():
-                    break
+                    context.add(stream.message)
+                    context.add(tr.get_tool_message())
+                    if self.should_stop():
+                        break
 
 
 def _build_session_tools(
@@ -500,6 +506,7 @@ async def review_mix_plan_async(
         tools=tools,
         max_turns=opt.max_turns,
         should_stop=lambda: verdict_box["verdict"] is not None or bool(should_cancel and should_cancel()),
+        turn_timeout=opt.turn_timeout,
     )
 
     _log(f"Iniciando revisão agêntica com {model_id} via Vercel AI Gateway...")
@@ -557,14 +564,21 @@ async def review_mix_plan_async(
                         f"Observação final do revisor: {last_assistant_text or '(nenhuma)'}"
                     ),
                 ]
-                msg = await ai.generate(resolved_model, synth_messages, output_type=LLMReviewVerdict)
+                msg = await asyncio.wait_for(
+                    ai.generate(resolved_model, synth_messages, output_type=LLMReviewVerdict),
+                    timeout=opt.turn_timeout,
+                )
                 verdict_obj = msg.get_output(LLMReviewVerdict)
                 if msg.usage is not None:
                     usage_dict["input_tokens"] += int(msg.usage.input_tokens)
                     usage_dict["output_tokens"] += int(msg.usage.output_tokens)
                     usage_dict["total_tokens"] = usage_dict["input_tokens"] + usage_dict["output_tokens"]
+            except OperationCancelled:
+                raise
             except Exception:
                 verdict_obj = _infer_fallback_verdict(session, last_assistant_text)
+
+    raise_if_cancelled(should_cancel)
 
     # 6. Valida plano final e anexa notas da revisão ao MixPlan
     final_plan = session.plan

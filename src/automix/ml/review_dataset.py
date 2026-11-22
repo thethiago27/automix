@@ -78,10 +78,10 @@ class ReviewedTransition:
     @property
     def label_origin(self) -> LabelOrigin:
         """De onde vem o rótulo: estilo mantido, troca forçada por bandeira, troca livre ou desconhecida."""
-        if self.style_flag:
-            return "forced"
         if not self.style_changed:
             return "unchanged"
+        if self.style_flag:
+            return "forced"
         return "free" if self.flags_recorded else "unknown"
 
     @property

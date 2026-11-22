@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..domain import BeatCut, CreativityLevel, LoopSpec, MixMode, TrackAnalysis, tonnetz_distance
-from .sequencer import effective_bpm_ratio
+from ..ml.trainer import STRETCH_COST_BACKSPIN, STRETCH_COST_SHORT, transition_stretch_cost
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,7 @@ class CuePairDecision:
 def choose_transition_length(
     a: TrackAnalysis,
     b: TrackAnalysis,
-    camelot_score: float,
+    camelot_score: float = 1.0,
     requested_beats: int | None = None,
     mix_mode: MixMode = "club",
 ) -> int:
@@ -38,24 +38,23 @@ def choose_transition_length(
         snapped = max(4, int(round(requested_beats / bpb)) * bpb)
         return min(snapped, max_beats)
 
-    bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
-    perc_avg = 0.5 * (float(np.mean(a.profile.percussive_ratio)) + float(np.mean(b.profile.percussive_ratio)))
+    cost = transition_stretch_cost(a.bpm, b.bpm)
 
     # Quick-mix / Festival: viradas mais ágeis e dinâmicas (8 ou 16 batidas)
     if mix_mode in ("quick_mix", "festival"):
-        if bpm_diff > 0.10 or camelot_score < 0.55:
+        if cost > STRETCH_COST_SHORT:
             target = 8
-        elif bpm_diff <= 0.05 and camelot_score >= 0.85 and max_beats >= 16:
+        elif cost <= 0.05 and max_beats >= 16:
             target = 16
         else:
             target = 8
         return min(target, max_beats)
 
-    # Mudança brusca de BPM ou choque harmônico -> transição curta e decisiva (8 batidas)
-    if bpm_diff > 0.12 or camelot_score < 0.50:
+    # Mudança brusca de andamento -> transição curta e decisiva (8 batidas)
+    if cost > STRETCH_COST_BACKSPIN:
         target = 8
-    # Música eletrônica com batida forte e boa harmonia -> mix longo de frase completa (32 ou 16 batidas)
-    elif bpm_diff <= 0.05 and camelot_score >= 0.85 and perc_avg >= 0.42 and max_beats >= 32:
+    # Andamento próximo -> mix longo de frase completa (32 ou 16 batidas)
+    elif cost <= 0.05 and max_beats >= 32:
         target = 32 if mix_mode == "full" else 16
     else:
         target = 16
