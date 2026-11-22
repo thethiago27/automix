@@ -1,9 +1,10 @@
-"""Estado central, gerenciador de jobs assíncronos, cache de waveforms RGB e gerador de set demo."""
+"""Estado central, workspace de projetos persistentes, gerenciador de jobs, waveforms RGB e set demo."""
 
 from __future__ import annotations
 
 import hashlib
 import math
+import shutil
 import threading
 import time
 import uuid
@@ -15,14 +16,39 @@ from typing import Any
 import numpy as np
 
 from ..analysis import load_audio
-from ..domain import MixPlan, TrackAnalysis
+from ..domain import MixPlan, TempoRamp, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
+from ..io import load_analysis, load_mixplan, save_analysis, save_mixplan
 from ..ml import load_reviewed_transitions
 from ..render import save_audio
 from .messages import job_failure
+from .projects import (
+    PROJECT_MANIFEST,
+    PROJECT_SCHEMA_VERSION,
+    STUDIO_REGISTRY,
+    TRAINING_STATE_FILE,
+    ProjectRef,
+    analysis_cache_path,
+    atomic_write_json,
+    build_artifact_url,
+    default_studio_root,
+    ensure_project_dirs,
+    extract_artifact_rel_path,
+    from_stored_path,
+    inspect_project_summary,
+    is_within,
+    load_waveform_cache,
+    migrate_legacy_gui_dir,
+    read_json_safe,
+    rebase_mixplan_paths,
+    save_waveform_cache,
+    slugify_project_name,
+    to_stored_path,
+)
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aiff", ".aif"}
+_UNSET: Any = object()
 
 
 @dataclass
@@ -112,6 +138,10 @@ class JobManager:
     def get(self, job_id: str) -> Job | None:
         with self._lock:
             return self._jobs.get(job_id)
+
+    def has_running(self) -> bool:
+        with self._lock:
+            return any(j.status in ("queued", "running") for j in self._jobs.values())
 
     def list_recent(self, limit: int = 12) -> list[dict[str, Any]]:
         with self._lock:
@@ -447,32 +477,151 @@ def generate_demo_tracks(out_dir: Path) -> list[Path]:
 
 
 class StudioState:
-    """Estado em memória do AutoMix Studio (thread-safe)."""
+    """Estado central do AutoMix Studio com suporte completo a projetos persistentes (thread-safe)."""
 
-    def __init__(self, workspace_dir: Path | None = None) -> None:
+    def __init__(self, workspace_dir: Path | None = None, project: str | Path | None = None) -> None:
         self._lock = threading.RLock()
-        self.workspace_dir = (workspace_dir or (Path.cwd() / ".automix-gui")).resolve()
-        self.workspace_dir.mkdir(parents=True, exist_ok=True)
-        for sub in ("uploads", "renders", "previews", "fx", "models", "demo_tracks", "training"):
-            (self.workspace_dir / sub).mkdir(parents=True, exist_ok=True)
-        # Transições aprovadas nas revisões por IA, usadas como exemplos no treino do modelo
-        self.reviewed_dataset_path = self.workspace_dir / "training" / "reviewed_transitions.jsonl"
+        self._explicit_workspace = workspace_dir is not None
+        self.studio_root = (
+            Path(workspace_dir).expanduser().resolve() if workspace_dir is not None else default_studio_root()
+        )
+        self.studio_root.mkdir(parents=True, exist_ok=True)
+
+        self.projects_dir = self.studio_root / "projects"
+        self.models_dir = self.studio_root / "models"
+        self.stem_cache_dir = self.studio_root / "stems"
+        self.training_dir = self.studio_root / "training"
+        for d in (self.projects_dir, self.models_dir, self.stem_cache_dir, self.training_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        self.registry_path = self.studio_root / STUDIO_REGISTRY
+        self.training_state_path = self.training_dir / TRAINING_STATE_FILE
+        # Transições aprovadas nas revisões por IA, compartilhadas entre projetos
+        self.reviewed_dataset_path = self.training_dir / "reviewed_transitions.jsonl"
 
         self.jobs = JobManager()
+        self._projects: dict[str, ProjectRef] = {}
+        self._active_project_id: str | None = None
+
+        # Estado em memória do projeto ativo
         self._tracks: dict[str, TrackRecord] = {}
         self._path_to_id: dict[str, str] = {}
         self._allowed_files: set[Path] = set()
-
         self.plan: MixPlan | None = None
         self.plan_path: Path | None = None
-        self.plan_base_dir: Path = self.workspace_dir
-
+        self.plan_base_dir: Path = self.studio_root
         self.last_render: dict[str, Any] | None = None
         self.last_review: dict[str, Any] | None = None
         self.transition_auditions: dict[int, dict[str, Any]] = {}
         self.fx_preview: dict[str, Any] | None = None
+        self.active_model_path: str | None = None
+        self.ui_state: dict[str, Any] = {}
+        self.missing_files: list[str] = []
+        self.pending_analysis_paths: list[Path] = []
+
+        # Estado global de treino (compartilhado entre projetos)
         self.train_history: list[dict[str, Any]] = []
         self.last_train: dict[str, Any] | None = None
+
+        self._load_training_state()
+        had_registry = self.registry_path.exists()
+        self._load_registry()
+
+        # Primeira abertura com workspace padrão: importa sessão legada de `.automix-gui/` se existir
+        if not had_registry and not self._projects and not self._explicit_workspace:
+            migrated = migrate_legacy_gui_dir(self.studio_root, Path.cwd() / ".automix-gui", AUDIO_EXTS)
+            if migrated is not None:
+                self._projects[migrated.id] = migrated
+                self._active_project_id = migrated.id
+                self._save_registry()
+
+        # Abre o projeto pedido via CLI, ou reabre o último ativo, ou cria um projeto inicial
+        if project is not None:
+            _, pending = self.open_or_create_project_target(project)
+            self.pending_analysis_paths = pending
+        elif self._active_project_id and self._active_project_id in self._projects:
+            ref = self._projects[self._active_project_id]
+            if ref.path.exists() and ref.path.is_dir():
+                self.pending_analysis_paths = self.open_project(ref.id)
+            else:
+                self._open_fallback_or_create()
+        else:
+            self._open_fallback_or_create()
+
+    @property
+    def active_project(self) -> ProjectRef:
+        with self._lock:
+            assert self._active_project_id is not None
+            return self._projects[self._active_project_id]
+
+    @property
+    def workspace_dir(self) -> Path:
+        """Diretório do projeto ativo (onde ficam uploads, mix.yaml, renders, previews, fx)."""
+        return self.active_project.path
+
+    def has_active_jobs(self) -> bool:
+        return self.jobs.has_running()
+
+    def _open_fallback_or_create(self) -> None:
+        existing = [
+            ref for ref in sorted(self._projects.values(), key=lambda r: r.last_opened_at, reverse=True)
+            if ref.path.exists() and ref.path.is_dir()
+        ]
+        if existing:
+            self.pending_analysis_paths = self.open_project(existing[0].id)
+        else:
+            self.create_project("Projeto 1", switch=True)
+            self.pending_analysis_paths = []
+
+    # --- Registro global (`studio.json`) e treino global ---
+
+    def _load_registry(self) -> None:
+        raw = read_json_safe(self.registry_path)
+        if not raw:
+            return
+        self._projects.clear()
+        for item in raw.get("projects", []):
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            ref = ProjectRef.from_dict(item, projects_dir=self.projects_dir)
+            self._projects[ref.id] = ref
+        active_id = raw.get("active_project_id")
+        self._active_project_id = str(active_id) if isinstance(active_id, str) and active_id in self._projects else None
+
+    def _save_registry(self) -> None:
+        with self._lock:
+            data = {
+                "schema_version": PROJECT_SCHEMA_VERSION,
+                "active_project_id": self._active_project_id,
+                "projects": [
+                    ref.to_dict()
+                    for ref in sorted(self._projects.values(), key=lambda r: r.last_opened_at, reverse=True)
+                ],
+            }
+            atomic_write_json(self.registry_path, data)
+
+    def _load_training_state(self) -> None:
+        raw = read_json_safe(self.training_state_path)
+        if not raw:
+            return
+        hist = raw.get("train_history")
+        if isinstance(hist, list):
+            self.train_history = [p for p in hist if isinstance(p, dict)]
+        last = raw.get("last_train")
+        if isinstance(last, dict):
+            ckpt = last.get("checkpoint_path")
+            if not ckpt or Path(str(ckpt)).exists():
+                self.last_train = last
+
+    def save_training_state(self) -> None:
+        with self._lock:
+            atomic_write_json(
+                self.training_state_path,
+                {
+                    "train_history": list(self.train_history),
+                    "last_train": self.last_train,
+                },
+            )
 
     def training_data_summary(self) -> dict[str, int]:
         """Quantas transições revisadas pela IA estão guardadas para o treino (e quantas mudaram de estilo)."""
@@ -481,6 +630,820 @@ class StudioState:
             "reviewed_transitions": len(examples),
             "style_changed": sum(1 for ex in examples if ex.style_changed),
         }
+
+    # --- Persistência e ciclo de vida dos Projetos ---
+
+    def _estimate_plan_duration(self) -> float | None:
+        plan = self.plan
+        if plan is None:
+            return None
+        by_id = {t.id: t for t in plan.tracks}
+        total_play = 0.0
+        for t in plan.tracks:
+            rec = self.find_track_by_path(t.file, base_dir=self.plan_base_dir)
+            if rec is not None:
+                grid = rec.analysis.grid
+                total_play += max(0.0, grid.time(t.cue_out) - grid.time(t.cue_in))
+            else:
+                beat_sec = 60.0 / max(1.0, t.bpm)
+                total_play += max(0.0, (t.cue_out - t.cue_in) * beat_sec)
+        total_tr = 0.0
+        for tr in plan.transitions:
+            ta, tb = by_id.get(tr.from_id), by_id.get(tr.to_id)
+            if ta and tb:
+                total_tr += TempoRamp(
+                    bpm_start=ta.bpm, bpm_end=tb.bpm, beats=float(tr.beats), curve=tr.tempo_ramp,
+                ).duration
+        return round(max(0.0, total_play - total_tr), 2)
+
+    def _build_project_stats(self) -> dict[str, Any]:
+        review_score: float | None = None
+        if isinstance(self.last_review, dict) and isinstance(self.last_review.get("score_after"), (int, float)):
+            review_score = round(float(self.last_review["score_after"]), 1)
+        return {
+            "track_count": len(self._tracks),
+            "has_plan": self.plan is not None,
+            "transition_count": len(self.plan.transitions) if self.plan else 0,
+            "estimated_duration_sec": self._estimate_plan_duration(),
+            "has_render": self.last_render is not None,
+            "review_score": review_score,
+        }
+
+    def save_project(self, *, touch_updated: bool = True) -> None:
+        """Persiste o estado completo do projeto ativo em `<projeto>/project.json`."""
+        with self._lock:
+            if not self._active_project_id or self._active_project_id not in self._projects:
+                return
+            ref = self._projects[self._active_project_id]
+            proj_dir = ref.path
+            ensure_project_dirs(proj_dir)
+
+            tracks_payload: list[dict[str, Any]] = []
+            for rec in self._tracks.values():
+                abs_p, rel_p = to_stored_path(rec.path, proj_dir)
+                ana_abs: str | None = None
+                ana_rel: str | None = None
+                if rec.analysis_json is not None:
+                    ana_abs, ana_rel = to_stored_path(rec.analysis_json, proj_dir)
+                # Garante cópia de fallback da análise no cache interno do projeto
+                cached_ana = analysis_cache_path(proj_dir, rec.track_id)
+                if not cached_ana.exists():
+                    try:
+                        save_analysis(rec.analysis, cached_ana)
+                    except OSError:
+                        pass
+                tracks_payload.append({
+                    "track_id": rec.track_id,
+                    "path": abs_p,
+                    "rel_path": rel_p,
+                    "analysis_json": ana_abs,
+                    "analysis_rel_path": ana_rel,
+                })
+
+            plan_file: str | None = None
+            if self.plan is not None:
+                dest = self.plan_path or (proj_dir / "mix.yaml")
+                try:
+                    plan_file = dest.resolve().relative_to(proj_dir.resolve()).as_posix()
+                except ValueError:
+                    plan_file = str(dest.resolve())
+
+            now = time.time()
+            if touch_updated:
+                ref.updated_at = now
+
+            manifest: dict[str, Any] = {
+                "schema_version": PROJECT_SCHEMA_VERSION,
+                "id": ref.id,
+                "name": ref.name,
+                "description": ref.description,
+                "created_at": ref.created_at,
+                "updated_at": ref.updated_at,
+                "tracks": tracks_payload,
+                "plan_file": plan_file,
+                "active_model_path": self.active_model_path,
+                "ui": dict(self.ui_state),
+                "stats": self._build_project_stats(),
+                "last_render": self.last_render,
+                "last_review": self.last_review,
+                "fx_preview": self.fx_preview,
+                "transition_auditions": {str(k): v for k, v in self.transition_auditions.items()},
+            }
+            atomic_write_json(proj_dir / PROJECT_MANIFEST, manifest)
+            self._save_registry()
+
+    def _clear_active_memory(self) -> None:
+        self._tracks.clear()
+        self._path_to_id.clear()
+        self._allowed_files.clear()
+        self.plan = None
+        self.plan_path = None
+        self.last_render = None
+        self.last_review = None
+        self.transition_auditions.clear()
+        self.fx_preview = None
+        self.active_model_path = None
+        self.ui_state = {}
+        self.missing_files = []
+        self.pending_analysis_paths = []
+
+    def _try_load_track_analysis(
+        self,
+        audio_path: Path,
+        proj_dir: Path,
+        explicit_analysis: Path | None = None,
+    ) -> tuple[TrackAnalysis, Path | None] | None:
+        tid = self._make_track_id(audio_path)
+        candidates: list[Path] = []
+        if explicit_analysis is not None:
+            candidates.append(explicit_analysis)
+        candidates.append(audio_path.with_suffix(".analysis.json"))
+        candidates.append(analysis_cache_path(proj_dir, tid))
+
+        seen: set[Path] = set()
+        for cand in candidates:
+            rp = cand.resolve()
+            if rp in seen or not rp.exists() or not rp.is_file():
+                continue
+            seen.add(rp)
+            try:
+                ana = load_analysis(rp)
+                return ana, rp
+            except Exception:
+                continue
+        return None
+
+    def _hydrate_render_artifact(self, raw: Any, proj_dir: Path, project_id: str) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        rel = raw.get("artifact_rel_path") or extract_artifact_rel_path(raw.get("audio_url"))
+        if not rel:
+            return None
+        audio_url = build_artifact_url(str(rel), proj_dir, project_id)
+        if audio_url is None:
+            return None
+
+        data = dict(raw)
+        data["artifact_rel_path"] = str(rel)
+        data["audio_url"] = audio_url
+
+        prev_rel = raw.get("preview_rel_path") or extract_artifact_rel_path(raw.get("preview_url"))
+        data["preview_url"] = build_artifact_url(str(prev_rel), proj_dir, project_id) if prev_rel else None
+        if prev_rel and data["preview_url"]:
+            data["preview_rel_path"] = str(prev_rel)
+
+        diag_rel = raw.get("diagnostic_rel_path") or extract_artifact_rel_path(raw.get("diagnostic_url"))
+        data["diagnostic_url"] = build_artifact_url(str(diag_rel), proj_dir, project_id) if diag_rel else None
+        if diag_rel and data["diagnostic_url"]:
+            data["diagnostic_rel_path"] = str(diag_rel)
+
+        return data
+
+    def _hydrate_auditions(self, raw: Any, proj_dir: Path, project_id: str) -> dict[int, dict[str, Any]]:
+        out: dict[int, dict[str, Any]] = {}
+        if not isinstance(raw, dict):
+            return out
+        for k, val in raw.items():
+            if not isinstance(val, dict):
+                continue
+            try:
+                idx = int(k)
+            except (TypeError, ValueError):
+                continue
+            rel = val.get("artifact_rel_path") or extract_artifact_rel_path(val.get("audio_url"))
+            if not rel:
+                continue
+            url = build_artifact_url(str(rel), proj_dir, project_id)
+            if url is None:
+                continue
+            item = dict(val)
+            item["artifact_rel_path"] = str(rel)
+            item["audio_url"] = url
+            out[idx] = item
+        return out
+
+    def _hydrate_fx_preview(self, raw: Any, proj_dir: Path, project_id: str) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        wet_rel = raw.get("wet_rel_path") or extract_artifact_rel_path(raw.get("wet_url"))
+        dry_rel = raw.get("dry_rel_path") or extract_artifact_rel_path(raw.get("dry_url"))
+        if not wet_rel or not dry_rel:
+            return None
+        wet_url = build_artifact_url(str(wet_rel), proj_dir, project_id)
+        dry_url = build_artifact_url(str(dry_rel), proj_dir, project_id)
+        if wet_url is None or dry_url is None:
+            return None
+        item = dict(raw)
+        item["wet_rel_path"] = str(wet_rel)
+        item["dry_rel_path"] = str(dry_rel)
+        item["wet_url"] = wet_url
+        item["dry_url"] = dry_url
+        return item
+
+    def _load_active_project(self) -> list[Path]:
+        """Carrega o estado completo do projeto ativo a partir do disco.
+
+        Retorna caminhos de áudio que existem mas ainda precisam de análise em background.
+        """
+        assert self._active_project_id is not None
+        ref = self._projects[self._active_project_id]
+        proj_dir = ref.path
+        ensure_project_dirs(proj_dir)
+
+        self._clear_active_memory()
+        self.plan_base_dir = proj_dir
+
+        manifest = read_json_safe(proj_dir / PROJECT_MANIFEST)
+        pending: list[Path] = []
+        pending_seen: set[Path] = set()
+        missing_seen: set[str] = set()
+
+        def _record_missing(p: Path) -> None:
+            s = str(p)
+            if s not in missing_seen:
+                missing_seen.add(s)
+                self.missing_files.append(s)
+
+        def _queue_pending(p: Path) -> None:
+            rp = p.resolve()
+            if rp not in pending_seen:
+                pending_seen.add(rp)
+                pending.append(rp)
+
+        if manifest:
+            if isinstance(manifest.get("name"), str) and manifest["name"].strip():
+                ref.name = manifest["name"].strip()
+            if isinstance(manifest.get("description"), str):
+                ref.description = manifest["description"]
+            if isinstance(manifest.get("created_at"), (int, float)):
+                ref.created_at = float(manifest["created_at"])
+            if isinstance(manifest.get("updated_at"), (int, float)):
+                ref.updated_at = float(manifest["updated_at"])
+
+            model_p = manifest.get("active_model_path")
+            if isinstance(model_p, str) and model_p and Path(model_p).expanduser().exists():
+                self.active_model_path = str(Path(model_p).expanduser().resolve())
+
+            if isinstance(manifest.get("ui"), dict):
+                self.ui_state = dict(manifest["ui"])
+
+            for item in manifest.get("tracks", []):
+                if not isinstance(item, dict):
+                    continue
+                audio_p = from_stored_path(item.get("path"), item.get("rel_path"), proj_dir)
+                if audio_p is None:
+                    continue
+                if not audio_p.exists():
+                    _record_missing(audio_p)
+                    continue
+                ana_p = from_stored_path(item.get("analysis_json"), item.get("analysis_rel_path"), proj_dir)
+                loaded = self._try_load_track_analysis(audio_p, proj_dir, explicit_analysis=ana_p)
+                if loaded is not None:
+                    ana, jpath = loaded
+                    rec = self.upsert_track(audio_p, ana, jpath)
+                    rec.waveform = load_waveform_cache(proj_dir, rec.track_id)
+                else:
+                    self.register_allowed_file(audio_p)
+                    _queue_pending(audio_p)
+
+            plan_file = manifest.get("plan_file")
+            plan_candidate: Path | None = None
+            if isinstance(plan_file, str) and plan_file:
+                cand = Path(plan_file).expanduser()
+                plan_candidate = cand.resolve() if cand.is_absolute() else (proj_dir / cand).resolve()
+            elif "plan_file" not in manifest and (proj_dir / "mix.yaml").exists():
+                plan_candidate = (proj_dir / "mix.yaml").resolve()
+
+            if plan_candidate is not None and plan_candidate.exists():
+                try:
+                    plan = load_mixplan(plan_candidate)
+                    self.plan = plan
+                    self.plan_path = plan_candidate
+                    self.plan_base_dir = plan_candidate.parent.resolve()
+                except Exception:
+                    self.plan = None
+                    self.plan_path = None
+
+            self.last_render = self._hydrate_render_artifact(manifest.get("last_render"), proj_dir, ref.id)
+            if isinstance(manifest.get("last_review"), dict):
+                self.last_review = dict(manifest["last_review"])
+            self.transition_auditions = self._hydrate_auditions(
+                manifest.get("transition_auditions"), proj_dir, ref.id,
+            )
+            self.fx_preview = self._hydrate_fx_preview(manifest.get("fx_preview"), proj_dir, ref.id)
+        elif (proj_dir / "mix.yaml").exists():
+            try:
+                p = (proj_dir / "mix.yaml").resolve()
+                self.plan = load_mixplan(p)
+                self.plan_path = p
+                self.plan_base_dir = p.parent.resolve()
+            except Exception:
+                pass
+
+        # Garante que toda faixa referenciada no MixPlan também esteja carregada na biblioteca
+        if self.plan is not None:
+            for entry in self.plan.tracks:
+                raw_p = Path(entry.file).expanduser()
+                resolved = raw_p.resolve() if raw_p.is_absolute() else (self.plan_base_dir / raw_p).resolve()
+                if not resolved.exists():
+                    _record_missing(resolved)
+                    continue
+                self.register_allowed_file(resolved)
+                if self.find_track_by_path(str(resolved)) is not None:
+                    continue
+                ana_p: Path | None = None
+                if entry.analysis:
+                    raw_a = Path(entry.analysis).expanduser()
+                    ana_p = raw_a.resolve() if raw_a.is_absolute() else (self.plan_base_dir / raw_a).resolve()
+                loaded = self._try_load_track_analysis(resolved, proj_dir, explicit_analysis=ana_p)
+                if loaded is not None:
+                    ana, jpath = loaded
+                    rec = self.upsert_track(resolved, ana, jpath)
+                    rec.waveform = load_waveform_cache(proj_dir, rec.track_id)
+                else:
+                    _queue_pending(resolved)
+
+        ref.last_opened_at = time.time()
+        if manifest is None:
+            self.save_project(touch_updated=False)
+        else:
+            self._save_registry()
+        self.pending_analysis_paths = list(pending)
+        return pending
+
+    def _unique_managed_dir(self, name: str, proj_id: str) -> Path:
+        slug = slugify_project_name(name)
+        candidate = (self.projects_dir / f"{slug}-{proj_id[-6:]}").resolve()
+        if not candidate.exists():
+            return candidate
+        return (self.projects_dir / f"{slug}-{uuid.uuid4().hex[:8]}").resolve()
+
+    def create_project(
+        self,
+        name: str,
+        *,
+        directory: Path | None = None,
+        description: str = "",
+        switch: bool = True,
+    ) -> ProjectRef:
+        clean_name = name.strip() or "Novo Projeto"
+        with self._lock:
+            if switch and self.has_active_jobs():
+                raise RuntimeError("Aguarde a tarefa atual terminar antes de trocar de projeto.")
+            if switch and self._active_project_id and self._active_project_id in self._projects:
+                self.save_project(touch_updated=False)
+
+            proj_id = f"proj_{uuid.uuid4().hex[:8]}"
+            if directory is not None:
+                proj_dir = Path(directory).expanduser().resolve()
+                is_managed = is_within(proj_dir, self.projects_dir)
+                # Evita sobrescrever silenciosamente um projeto já existente no mesmo caminho
+                for existing in self._projects.values():
+                    if existing.path.resolve() == proj_dir:
+                        raise ValueError("Já existe um projeto cadastrado nessa pasta. Use 'Abrir pasta' para abri-lo.")
+                if (proj_dir / PROJECT_MANIFEST).exists():
+                    raise ValueError("Essa pasta já contém um projeto AutoMix. Use 'Abrir pasta' para abri-lo.")
+            else:
+                proj_dir = self._unique_managed_dir(clean_name, proj_id)
+                is_managed = True
+
+            ensure_project_dirs(proj_dir)
+            now = time.time()
+            ref = ProjectRef(
+                id=proj_id,
+                name=clean_name,
+                path=proj_dir,
+                description=description.strip(),
+                created_at=now,
+                updated_at=now,
+                last_opened_at=now,
+                is_managed=is_managed,
+            )
+            self._projects[ref.id] = ref
+            manifest = {
+                "schema_version": PROJECT_SCHEMA_VERSION,
+                "id": ref.id,
+                "name": ref.name,
+                "description": ref.description,
+                "created_at": ref.created_at,
+                "updated_at": ref.updated_at,
+                "tracks": [],
+                "plan_file": None,
+                "active_model_path": None,
+                "ui": {"active_tab": "library"},
+                "stats": {
+                    "track_count": 0,
+                    "has_plan": False,
+                    "transition_count": 0,
+                    "estimated_duration_sec": None,
+                    "has_render": False,
+                    "review_score": None,
+                },
+                "last_render": None,
+                "last_review": None,
+                "fx_preview": None,
+                "transition_auditions": {},
+            }
+            atomic_write_json(proj_dir / PROJECT_MANIFEST, manifest)
+
+            if switch:
+                self._active_project_id = ref.id
+                self._load_active_project()
+            else:
+                self._save_registry()
+            return ref
+
+    def open_project(self, project_id: str) -> list[Path]:
+        with self._lock:
+            if project_id not in self._projects:
+                raise KeyError("Projeto não encontrado.")
+            if self.has_active_jobs() and project_id != self._active_project_id:
+                raise RuntimeError("Aguarde a tarefa atual terminar antes de trocar de projeto.")
+
+            ref = self._projects[project_id]
+            if not ref.path.exists() or not ref.path.is_dir():
+                raise FileNotFoundError(f"Pasta do projeto não encontrada: {ref.path}")
+
+            if (
+                self._active_project_id
+                and self._active_project_id != project_id
+                and self._active_project_id in self._projects
+            ):
+                self.save_project(touch_updated=False)
+
+            self._active_project_id = project_id
+            return self._load_active_project()
+
+    def open_project_path(self, path: Path, *, name: str | None = None) -> tuple[ProjectRef, list[Path]]:
+        """Abre uma pasta do disco como projeto (com `project.json`, `mix.yaml`, áudios ou vazia)."""
+        with self._lock:
+            if self.has_active_jobs():
+                raise RuntimeError("Aguarde a tarefa atual terminar antes de trocar de projeto.")
+
+            target = Path(path).expanduser().resolve()
+            if target.is_file() and target.name == PROJECT_MANIFEST:
+                target = target.parent.resolve()
+            if not target.exists():
+                raise FileNotFoundError(f"Pasta não encontrada: {target}")
+            if not target.is_dir():
+                raise ValueError(f"Informe uma pasta de projeto, não um arquivo: {target}")
+
+            # Se a pasta já está cadastrada, apenas abre
+            for existing in self._projects.values():
+                if existing.path.resolve() == target:
+                    pending = self.open_project(existing.id)
+                    return existing, pending
+
+            if self._active_project_id and self._active_project_id in self._projects:
+                self.save_project(touch_updated=False)
+
+            manifest = read_json_safe(target / PROJECT_MANIFEST)
+            now = time.time()
+            is_managed = is_within(target, self.projects_dir)
+
+            if manifest:
+                proj_id = str(manifest.get("id") or f"proj_{uuid.uuid4().hex[:8]}")
+                if proj_id in self._projects:
+                    proj_id = f"proj_{uuid.uuid4().hex[:8]}"
+                proj_name = (name or manifest.get("name") or target.name or "Projeto").strip()
+                ref = ProjectRef(
+                    id=proj_id,
+                    name=proj_name,
+                    path=target,
+                    description=str(manifest.get("description") or ""),
+                    created_at=float(manifest.get("created_at") or now),
+                    updated_at=float(manifest.get("updated_at") or now),
+                    last_opened_at=now,
+                    is_managed=is_managed,
+                )
+                self._projects[ref.id] = ref
+                self._active_project_id = ref.id
+                pending = self._load_active_project()
+                return ref, pending
+
+            # Pasta ainda sem `project.json`: inicializa como workspace de projeto
+            ensure_project_dirs(target)
+            proj_id = f"proj_{uuid.uuid4().hex[:8]}"
+            proj_name = (name or target.name or "Projeto").strip()
+            ref = ProjectRef(
+                id=proj_id,
+                name=proj_name,
+                path=target,
+                description="",
+                created_at=now,
+                updated_at=now,
+                last_opened_at=now,
+                is_managed=is_managed,
+            )
+            self._projects[ref.id] = ref
+            self._active_project_id = ref.id
+            pending = self._load_active_project()
+
+            # Se a pasta já contém áudios no nível raiz (e nenhum mix.yaml os trouxe), agenda análise
+            existing_set = {r.path.resolve() for r in self._tracks.values()} | {p.resolve() for p in pending}
+            for f in sorted(target.iterdir()):
+                if f.is_file() and f.suffix.lower() in AUDIO_EXTS:
+                    rp = f.resolve()
+                    if rp in existing_set:
+                        continue
+                    loaded = self._try_load_track_analysis(rp, target)
+                    if loaded is not None:
+                        ana, jpath = loaded
+                        rec = self.upsert_track(rp, ana, jpath)
+                        rec.waveform = load_waveform_cache(target, rec.track_id)
+                    else:
+                        self.register_allowed_file(rp)
+                        pending.append(rp)
+                    existing_set.add(rp)
+
+            self.pending_analysis_paths = list(pending)
+            self.save_project(touch_updated=True)
+            return ref, pending
+
+    def open_or_create_project_target(self, target: str | Path) -> tuple[ProjectRef, list[Path]]:
+        """Resolve `--project <nome_ou_caminho>` vindo da CLI."""
+        raw = str(target).strip()
+        p = Path(raw).expanduser()
+
+        # 1. Caminho existente no disco
+        if p.exists():
+            return self.open_project_path(p)
+
+        # 2. Correspondência exata por ID ou nome (case-insensitive) no registro
+        with self._lock:
+            if raw in self._projects:
+                ref = self._projects[raw]
+                return ref, self.open_project(ref.id)
+            low = raw.lower()
+            for ref in self._projects.values():
+                if ref.name.lower() == low:
+                    return ref, self.open_project(ref.id)
+
+        # 3. Se parece caminho de pasta, cria projeto lá; senão cria projeto gerenciado com esse nome
+        if "/" in raw or "\\" in raw or raw.startswith(".") or raw.startswith("~"):
+            resolved = p.resolve()
+            ref = self.create_project(resolved.name or "Projeto", directory=resolved, switch=True)
+            return ref, []
+
+        ref = self.create_project(raw, switch=True)
+        return ref, []
+
+    def update_project(
+        self,
+        project_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        active_model_path: str | None = _UNSET,
+        ui_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if project_id not in self._projects:
+                raise KeyError("Projeto não encontrado.")
+            ref = self._projects[project_id]
+            content_changed = False
+
+            if name is not None:
+                clean = name.strip()
+                if not clean:
+                    raise ValueError("O nome do projeto não pode ficar vazio.")
+                if clean != ref.name:
+                    ref.name = clean
+                    content_changed = True
+            if description is not None:
+                clean_desc = description.strip()
+                if clean_desc != ref.description:
+                    ref.description = clean_desc
+                    content_changed = True
+
+            if project_id == self._active_project_id:
+                if active_model_path is not _UNSET:
+                    self.active_model_path = active_model_path
+                if ui_state is not None:
+                    self.ui_state.update(ui_state)
+                self.save_project(touch_updated=content_changed)
+            else:
+                manifest_path = ref.path / PROJECT_MANIFEST
+                manifest = read_json_safe(manifest_path)
+                if manifest is not None:
+                    manifest["name"] = ref.name
+                    manifest["description"] = ref.description
+                    if content_changed:
+                        ref.updated_at = time.time()
+                        manifest["updated_at"] = ref.updated_at
+                    atomic_write_json(manifest_path, manifest)
+                self._save_registry()
+
+            return inspect_project_summary(ref, active_project_id=self._active_project_id)
+
+    def duplicate_project(
+        self,
+        project_id: str,
+        new_name: str | None = None,
+        *,
+        switch: bool = True,
+    ) -> tuple[ProjectRef, list[Path]]:
+        with self._lock:
+            if switch and self.has_active_jobs():
+                raise RuntimeError("Aguarde a tarefa atual terminar antes de trocar de projeto.")
+            if project_id not in self._projects:
+                raise KeyError("Projeto não encontrado.")
+            if project_id == self._active_project_id:
+                self.save_project(touch_updated=False)
+
+            src_ref = self._projects[project_id]
+            src_dir = src_ref.path
+            if not src_dir.exists():
+                raise FileNotFoundError(f"Pasta do projeto original não encontrada: {src_dir}")
+
+            dup_name = (new_name or f"{src_ref.name} (cópia)").strip()
+            new_id = f"proj_{uuid.uuid4().hex[:8]}"
+            dst_dir = self._unique_managed_dir(dup_name, new_id)
+            ensure_project_dirs(dst_dir)
+
+            # Copia faixas locais e caches rápidos (omite renders grandes para duplicação leve)
+            for sub in ("uploads", "demo_tracks", "cache/waveforms", "cache/analyses"):
+                s = src_dir / sub
+                d = dst_dir / sub
+                if s.exists():
+                    shutil.copytree(s, d, dirs_exist_ok=True)
+
+            src_manifest = read_json_safe(src_dir / PROJECT_MANIFEST) or {}
+            remap_prefixes = [
+                (src_dir / "uploads", dst_dir / "uploads"),
+                (src_dir / "demo_tracks", dst_dir / "demo_tracks"),
+                (src_dir / "cache", dst_dir / "cache"),
+            ]
+
+            # Rebase das faixas
+            new_tracks: list[dict[str, Any]] = []
+            for item in src_manifest.get("tracks", []):
+                if not isinstance(item, dict):
+                    continue
+                old_audio = from_stored_path(item.get("path"), item.get("rel_path"), src_dir)
+                if old_audio is None:
+                    continue
+                old_tid = str(item.get("track_id") or self._make_track_id(old_audio))
+                new_audio = old_audio
+                for src_pref, dst_pref in remap_prefixes:
+                    if is_within(old_audio, src_pref):
+                        new_audio = (dst_pref / old_audio.relative_to(src_pref)).resolve()
+                        break
+                new_tid = self._make_track_id(new_audio)
+                if new_tid != old_tid:
+                    old_wf = dst_dir / "cache" / "waveforms" / f"{old_tid}.json"
+                    new_wf = dst_dir / "cache" / "waveforms" / f"{new_tid}.json"
+                    if old_wf.exists() and not new_wf.exists():
+                        shutil.copy2(old_wf, new_wf)
+                    old_ac = dst_dir / "cache" / "analyses" / f"{old_tid}.analysis.json"
+                    new_ac = dst_dir / "cache" / "analyses" / f"{new_tid}.analysis.json"
+                    if old_ac.exists() and not new_ac.exists():
+                        shutil.copy2(old_ac, new_ac)
+                abs_p, rel_p = to_stored_path(new_audio, dst_dir)
+
+                old_ana = from_stored_path(item.get("analysis_json"), item.get("analysis_rel_path"), src_dir)
+                ana_abs: str | None = None
+                ana_rel: str | None = None
+                if old_ana is not None:
+                    new_ana = old_ana
+                    for src_pref, dst_pref in remap_prefixes:
+                        if is_within(old_ana, src_pref):
+                            new_ana = (dst_pref / old_ana.relative_to(src_pref)).resolve()
+                            break
+                    ana_abs, ana_rel = to_stored_path(new_ana, dst_dir)
+
+                new_tracks.append({
+                    "track_id": new_tid,
+                    "path": abs_p,
+                    "rel_path": rel_p,
+                    "analysis_json": ana_abs,
+                    "analysis_rel_path": ana_rel,
+                })
+
+            # Rebase do mix.yaml se existir
+            new_plan_file: str | None = None
+            src_plan_file = src_manifest.get("plan_file")
+            if isinstance(src_plan_file, str) and src_plan_file:
+                cand = Path(src_plan_file).expanduser()
+                src_plan_path = cand.resolve() if cand.is_absolute() else (src_dir / cand).resolve()
+                if src_plan_path.exists():
+                    try:
+                        plan = load_mixplan(src_plan_path)
+                        rebased = rebase_mixplan_paths(
+                            plan,
+                            old_base_dir=src_plan_path.parent.resolve(),
+                            new_base_dir=dst_dir,
+                            remap_prefixes=remap_prefixes,
+                        )
+                        save_mixplan(rebased, dst_dir / "mix.yaml")
+                        new_plan_file = "mix.yaml"
+                    except Exception:
+                        pass
+
+            now = time.time()
+            new_ref = ProjectRef(
+                id=new_id,
+                name=dup_name,
+                path=dst_dir,
+                description=src_ref.description,
+                created_at=now,
+                updated_at=now,
+                last_opened_at=now,
+                is_managed=True,
+            )
+            src_stats = src_manifest.get("stats") if isinstance(src_manifest.get("stats"), dict) else {}
+            new_manifest = {
+                "schema_version": PROJECT_SCHEMA_VERSION,
+                "id": new_ref.id,
+                "name": new_ref.name,
+                "description": new_ref.description,
+                "created_at": now,
+                "updated_at": now,
+                "tracks": new_tracks,
+                "plan_file": new_plan_file,
+                "active_model_path": src_manifest.get("active_model_path"),
+                "ui": dict(src_manifest.get("ui") or {}),
+                "stats": {
+                    "track_count": len(new_tracks),
+                    "has_plan": new_plan_file is not None,
+                    "transition_count": int(src_stats.get("transition_count") or 0) if new_plan_file else 0,
+                    "estimated_duration_sec": src_stats.get("estimated_duration_sec") if new_plan_file else None,
+                    "has_render": False,
+                    "review_score": src_stats.get("review_score"),
+                },
+                "last_render": None,
+                "last_review": src_manifest.get("last_review"),
+                "fx_preview": None,
+                "transition_auditions": {},
+            }
+            atomic_write_json(dst_dir / PROJECT_MANIFEST, new_manifest)
+
+            self._projects[new_ref.id] = new_ref
+            if switch:
+                pending = self.open_project(new_ref.id)
+                return new_ref, pending
+            self._save_registry()
+            return new_ref, []
+
+    def delete_project(self, project_id: str, *, delete_files: bool = False) -> tuple[ProjectRef, list[Path]]:
+        with self._lock:
+            if self.has_active_jobs():
+                raise RuntimeError("Aguarde a tarefa atual terminar antes de remover um projeto.")
+            if project_id not in self._projects:
+                raise KeyError("Projeto não encontrado.")
+
+            ref = self._projects[project_id]
+            if delete_files:
+                can_delete = (
+                    ref.is_managed
+                    and is_within(ref.path, self.projects_dir)
+                    and ref.path.resolve() != self.projects_dir.resolve()
+                )
+                if not can_delete:
+                    raise ValueError(
+                        "Por segurança, pastas externas são apenas removidas da lista e não apagadas do disco."
+                    )
+
+            self._projects.pop(project_id)
+            if delete_files and ref.path.exists():
+                shutil.rmtree(ref.path, ignore_errors=True)
+
+            pending: list[Path] = []
+            if self._active_project_id == project_id:
+                self._active_project_id = None
+                self._open_fallback_or_create()
+                pending = list(self.pending_analysis_paths)
+            else:
+                self._save_registry()
+            return self.active_project, pending
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with self._lock:
+            items = [
+                inspect_project_summary(ref, active_project_id=self._active_project_id)
+                for ref in self._projects.values()
+            ]
+            items.sort(key=lambda it: (it["is_active"], it["last_opened_at"], it["updated_at"]), reverse=True)
+            return items
+
+    def active_project_summary(self) -> dict[str, Any]:
+        with self._lock:
+            ref = self.active_project
+            summary = inspect_project_summary(ref, active_project_id=self._active_project_id)
+            # Reflete estatísticas em tempo real do estado em memória
+            live = self._build_project_stats()
+            summary.update(live)
+            summary["name"] = ref.name
+            summary["description"] = ref.description
+            summary["updated_at"] = ref.updated_at
+            summary["last_opened_at"] = ref.last_opened_at
+            return summary
+
+    def dismiss_missing_files(self) -> None:
+        with self._lock:
+            self.missing_files.clear()
+
+    # --- Faixas, Waveforms, Arquivos permitidos e Modelos ---
 
     def _make_track_id(self, path: Path) -> str:
         h = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:8]
@@ -497,18 +1460,14 @@ class StudioState:
         with self._lock:
             if resolved in self._allowed_files:
                 return True
-            try:
-                resolved.relative_to(self.workspace_dir)
-                return True
-            except ValueError:
-                return False
+            return is_within(resolved, self.workspace_dir)
 
     def upsert_track(self, path: Path, analysis: TrackAnalysis, analysis_json: Path | None = None) -> TrackRecord:
         resolved = path.resolve()
         tid = self._make_track_id(resolved)
         with self._lock:
             existing = self._tracks.get(tid)
-            waveform = existing.waveform if existing else None
+            waveform = existing.waveform if existing else load_waveform_cache(self.workspace_dir, tid)
             rec = TrackRecord(
                 track_id=tid,
                 path=resolved,
@@ -520,6 +1479,11 @@ class StudioState:
             self._path_to_id[str(resolved)] = tid
             self._allowed_files.add(resolved)
             return rec
+
+    def set_track_waveform(self, rec: TrackRecord, wf: dict[str, list[float]]) -> None:
+        with self._lock:
+            rec.waveform = wf
+            save_waveform_cache(self.workspace_dir, rec.track_id, wf)
 
     def get_track(self, track_id: str) -> TrackRecord | None:
         with self._lock:
@@ -549,7 +1513,9 @@ class StudioState:
 
     def discover_models(self) -> list[dict[str, Any]]:
         found: list[Path] = []
-        search_dirs = [self.workspace_dir / "models", Path.cwd()]
+        search_dirs = [self.models_dir, self.workspace_dir / "models", Path.cwd()]
+        if not self._explicit_workspace:
+            search_dirs.append(Path.cwd() / ".automix-gui" / "models")
         seen: set[Path] = set()
         for d in search_dirs:
             if not d.exists():

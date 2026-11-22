@@ -380,6 +380,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
         browser=args.browser,
         debug=args.debug,
         workspace=args.workspace,
+        project=args.project,
         plan_path=args.plan,
         inputs=args.inputs or None,
         no_open=args.no_open,
@@ -517,12 +518,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     # gui
     g = sub.add_parser("gui", help="abre o AutoMix Studio GUI (janela desktop nativa ou navegador)")
-    g.add_argument("inputs", nargs="*", help="arquivos ou pastas de música para carregar ao iniciar")
+    g.add_argument("inputs", nargs="*", help="pasta de projeto ou arquivos/pastas de música para carregar ao iniciar")
+    g.add_argument("--project", help="nome ou pasta do projeto AutoMix para abrir (ou criar)")
     g.add_argument("--plan", help="arquivo mix.yaml para abrir inicialmente")
     g.add_argument("--browser", action="store_true", help="abre no navegador em vez da janela desktop nativa")
     g.add_argument("--host", default="127.0.0.1")
     g.add_argument("--port", type=int, default=0, help="porta HTTP local (0 = automática)")
-    g.add_argument("--workspace", help="diretório de trabalho para prévias e renders")
+    g.add_argument("--workspace", help="diretório raiz do estúdio (projetos, modelos e cache)")
     g.add_argument("--debug", action="store_true", help="ativa logs detalhados e DevTools")
     g.add_argument("--no-open", action="store_true", help="não abre aba do navegador (com --browser)")
     g.set_defaults(func=cmd_gui)

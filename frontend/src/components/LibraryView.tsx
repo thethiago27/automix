@@ -20,6 +20,8 @@ import { CreateMixPanel, type CreateMixOptions } from './CreateMixPanel';
 import { Button, CamelotBadge, EnergyMeter, IconButton, PlayingBars } from './ui';
 
 interface LibraryViewProps {
+  projectName?: string;
+  otherProjectsCount?: number;
   tracks: TrackSummary[];
   plan: MixPlanData | null;
   playingUrl: string | null;
@@ -36,11 +38,14 @@ interface LibraryViewProps {
   onLoadDemo: () => void;
   onCreateMix: (opts: CreateMixOptions) => void;
   onGoToMix: () => void;
+  onOpenProjects?: () => void;
 }
 
 type SortKey = 'default' | 'name' | 'bpm' | 'key' | 'energy' | 'duration';
 
 export function LibraryView({
+  projectName,
+  otherProjectsCount = 0,
   tracks,
   plan,
   playingUrl,
@@ -57,6 +62,7 @@ export function LibraryView({
   onLoadDemo,
   onCreateMix,
   onGoToMix,
+  onOpenProjects,
 }: LibraryViewProps) {
   const [query, setQuery] = useState('');
   const [dragging, setDragging] = useState(false);
@@ -160,14 +166,20 @@ export function LibraryView({
               className="pointer-events-none absolute -top-24 left-1/2 -translate-x-1/2 w-64 h-64 rounded-full bg-accent/8 blur-3xl"
             />
             <div className="relative">
+              {projectName && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 mb-4 rounded-full bg-well border border-line text-[11px] font-mono-studio text-muted">
+                  <span className="w-1.5 h-1.5 rounded-full bg-accent" aria-hidden />
+                  <span>Projeto: {projectName}</span>
+                </div>
+              )}
               <div className="mx-auto w-16 h-16 rounded-2xl bg-well border border-accent/35 flex items-center justify-center text-accent mb-5 shadow-[inset_0_0_16px_rgba(34,211,238,0.16),0_10px_28px_-10px_rgba(34,211,238,0.45)]">
                 <Disc3 className="w-8 h-8" aria-hidden />
               </div>
 
               <h1 className="text-2xl font-semibold text-fg tracking-[-0.025em]">Monte seu crate de músicas</h1>
               <p className="mt-2 text-sm text-muted leading-relaxed max-w-[48ch] mx-auto">
-                Arraste arquivos para cá ou importe uma pasta. O AutoMix analisa batidas, tonalidade Camelot, estrutura
-                e energia para construir transições de nível club.
+                Arraste arquivos para cá ou importe uma pasta. Tudo fica salvo automaticamente neste projeto para você
+                continuar de onde parou.
               </p>
 
               <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
@@ -175,12 +187,25 @@ export function LibraryView({
                   Adicionar músicas
                 </Button>
                 <Button variant="secondary" size="lg" onClick={onPickFolder} disabled={isBusy} icon={<FolderPlus className="w-4 h-4" />}>
-                  Abrir pasta
+                  Importar pasta
                 </Button>
                 <Button variant="ghost" size="lg" onClick={onLoadDemo} disabled={isBusy} icon={<Sparkles className="w-4 h-4 text-accent" />}>
                   Carregar 4 faixas demo
                 </Button>
               </div>
+
+              {otherProjectsCount > 0 && onOpenProjects && (
+                <p className="mt-4 text-xs text-subtle">
+                  <button
+                    type="button"
+                    onClick={onOpenProjects}
+                    className="text-muted hover:text-accent underline underline-offset-4 decoration-line-strong cursor-pointer"
+                  >
+                    Ou abrir um dos seus {otherProjectsCount}{' '}
+                    {otherProjectsCount === 1 ? 'outro projeto' : 'outros projetos'}…
+                  </button>
+                </p>
+              )}
 
               <div className="mt-7 pt-5 border-t border-line flex flex-wrap items-center justify-center gap-2">
                 {['WAV', 'FLAC', 'MP3', 'M4A', 'OGG', 'AIFF'].map((fmt) => (

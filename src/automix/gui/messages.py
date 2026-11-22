@@ -53,6 +53,7 @@ _JOB_FAILURE_LEAD: dict[str, str] = {
     "review": "A revisão com IA não terminou.",
     "render": "Não foi possível exportar o mix.",
     "train": "O treino do modelo não terminou.",
+    "project_open": "Não foi possível abrir o projeto.",
 }
 
 _RE_RENDER_TRACK = re.compile(r"^\s*\[(\d+)/(\d+)\]\s*Carregando")

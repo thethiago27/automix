@@ -127,7 +127,7 @@ export function ExportView({
                 type="text"
                 value={outputPath}
                 onChange={(e) => setOutputPath(e.target.value)}
-                placeholder={`Pasta do AutoMix (renders/automix_set.${format})`}
+                placeholder={`Pasta do projeto (renders/automix_set.${format})`}
                 className={`${inputClass} font-mono-studio`}
               />
               {bridge && (

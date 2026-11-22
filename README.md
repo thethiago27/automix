@@ -27,7 +27,10 @@ automix auto musicas/ --render set_final.wav --preview
   - Agente revisor construído com o **AI SDK for Python (`ai`)** roteando nativamente via **Vercel AI Gateway** (`anthropic/claude-sonnet-4.5`, `openai/gpt-5`, `google/gemini-2.5-pro`, etc.);
   - Audita o roteiro gerado (choque de graves, choque vocal, compatibilidade Camelot/Tonnetz, alinhamento de compassos/frases, duração solo, coerência estilo ↔ FX e arco de energia);
   - Usa ferramentas reais de estúdio DJ (`@ai.tool`) para ajustar estilos, ativar stems, alinhar cues/pitch, reordenar o setlist, **re-otimizar as curvas DDSP** automaticamente e até **auditar fisicamente o áudio DSP renderizado** (dips/surges de volume, pico `<250 Hz`, sync de kick e coerência de emendas), revertendo qualquer tentativa que não melhore o resultado.
-  - **Ensina a rede neural**: as transições de revisões que não pioraram a nota (e terminaram com nota ≥ 70) viram exemplos de treino da `TransitionPolicyNet`, com o estilo final escolhido pela revisão como rótulo. Sem elas, a rede só aprende a imitar a regra fixa do planner; com elas, o treino mede se a rede já concorda com a revisão mais do que a regra fixa. No AutoMix Studio isso é automático (`.automix-gui/training/reviewed_transitions.jsonl`); na CLI, use `--training-data`.
+  - **Ensina a rede neural**: as transições de revisões que não pioraram a nota (e terminaram com nota ≥ 70) viram exemplos de treino da `TransitionPolicyNet`, com o estilo final escolhido pela revisão como rótulo. Sem elas, a rede só aprende a imitar a regra fixa do planner; com elas, o treino mede se a rede já concorda com a revisão mais do que a regra fixa. No AutoMix Studio isso é automático e compartilhado entre projetos (`~/.automix/training/reviewed_transitions.jsonl`); na CLI, use `--training-data`.
+- **Workspace de projetos no AutoMix Studio (`automix gui`)**:
+  - Cada set é tratado como um **projeto persistente** (`project.json`, `mix.yaml`, uploads, renders, prévias, efeitos e cache de waveforms) salvo automaticamente a cada alteração;
+  - Ao reabrir o app, o último projeto ativo volta exatamente de onde você parou — com seletor rápido na barra superior para criar, trocar, duplicar, renomear ou abrir qualquer pasta do disco como projeto (`automix gui --project "Sunset Set"` ou `automix gui pasta_do_projeto/`).
 - **Engenharia de Som (DSP) de estúdio**:
   - **Beatmatching com rampa contínua de BPM (`TempoRamp`)**: integração analítica exata de fase (curva linear e S-curve via substituição de Weierstrass com duração exata $T = 60N/\sqrt{B_0 B_1}$) + Rubber Band R3 (`pedalboard.time_stretch`) + **alinhamento sub-milissegundo do kick** via correlação cruzada `< 150 Hz`;
   - **Isolador EQ de 3 bandas Linkwitz-Riley LR4 (24 dB/oitava) + compensação All-Pass**: reconstrução plana de $0.00\text{ dB}$ de 20 Hz a 20 kHz sem *comb filtering*;
@@ -67,7 +70,7 @@ uv pip install -e ".[sota]"
 | `automix preview mix.yaml` | Gera áudio curto só das viradas (`mix_preview.wav`) + gráfico espectral e curvas (`mix_preview.png`) |
 | `automix fx musica.mp3 --effect beat_repeat` | Aplica um efeito DJ sincronizado ao BPM em uma música individual |
 | `automix train musicas/ -o policy.pt` | Treina a rede neural `TransitionPolicyNet` via DDSP na sua biblioteca de músicas |
-| `automix gui [musicas/]` | Abre o **AutoMix Studio GUI** em janela desktop nativa macOS (`pywebview`) ou com `--browser` no navegador |
+| `automix gui [projeto_ou_musicas]` | Abre o **AutoMix Studio GUI** retomando o último projeto (use `--project <nome_ou_pasta>` ou `--browser`) |
 
 ### Exemplos práticos
 

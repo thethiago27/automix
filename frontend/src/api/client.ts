@@ -8,6 +8,9 @@ import type {
   JobStatus,
   MixAuditData,
   MixPlanData,
+  ProjectSnapshotResponse,
+  ProjectSummary,
+  ProjectUiState,
   RampCurve,
   StemMode,
   StudioSnapshot,
@@ -20,6 +23,7 @@ interface NativeBridgeApi {
   is_native(): Promise<boolean>;
   pick_audio_files(): Promise<string[]>;
   pick_audio_folder(): Promise<string[]>;
+  pick_project_folder(): Promise<string | null>;
   pick_mixplan(): Promise<string | null>;
   save_mixplan_dialog(defaultName?: string): Promise<string | null>;
   save_audio_dialog(defaultName?: string): Promise<string | null>;
@@ -72,6 +76,63 @@ export const api = {
   health: () => request<HealthInfo>('/api/health'),
   state: () => request<StudioSnapshot>('/api/state'),
   job: (id: string) => request<JobStatus>(`/api/jobs/${id}`),
+
+  listProjects: () =>
+    request<{ studio_root: string; active_project_id: string; projects: ProjectSummary[] }>('/api/projects'),
+
+  createProject: (payload: { name: string; directory?: string | null; description?: string }) =>
+    request<ProjectSnapshotResponse>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: payload.name,
+        directory: payload.directory ?? null,
+        description: payload.description ?? '',
+      }),
+    }),
+
+  openProject: (projectId: string) =>
+    request<ProjectSnapshotResponse>(`/api/projects/${encodeURIComponent(projectId)}/open`, {
+      method: 'POST',
+    }),
+
+  openProjectPath: (path: string, name?: string | null) =>
+    request<ProjectSnapshotResponse>('/api/projects/open-path', {
+      method: 'POST',
+      body: JSON.stringify({ path, name: name ?? null }),
+    }),
+
+  updateProject: (
+    projectId: string,
+    payload: {
+      name?: string;
+      description?: string;
+      active_model_path?: string | null;
+      clear_active_model?: boolean;
+      ui_state?: ProjectUiState;
+    }
+  ) =>
+    request<{ project: ProjectSummary; projects: ProjectSummary[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  duplicateProject: (projectId: string, payload?: { name?: string | null; switch?: boolean }) =>
+    request<ProjectSnapshotResponse>(`/api/projects/${encodeURIComponent(projectId)}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify({ name: payload?.name ?? null, switch: payload?.switch ?? true }),
+    }),
+
+  deleteProject: (projectId: string, deleteFiles = false) =>
+    request<ProjectSnapshotResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}?delete_files=${deleteFiles ? 'true' : 'false'}`,
+      { method: 'DELETE' }
+    ),
+
+  dismissMissingFiles: () =>
+    request<{ missing_files: string[] }>('/api/projects/active/dismiss-missing', { method: 'POST' }),
 
   importPaths: (paths: string[], opts?: { reanalyze?: boolean; use_stems?: boolean; no_neural?: boolean }) =>
     request<{ job_id: string; count: number }>('/api/tracks/import', {

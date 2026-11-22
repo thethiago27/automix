@@ -66,7 +66,8 @@ from ..reviewer import (
     review_mix_plan,
 )
 from .messages import format_duration, plural, render_step, review_done, review_step, train_done
-from .state import AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
+from .projects import is_within, rebase_mixplan_paths
+from .state import _UNSET, AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -201,6 +202,30 @@ class TrainRequest(BaseModel):
     use_reviewed: bool = True  # usa as transições aprovadas nas revisões por IA como exemplos
 
 
+class CreateProjectRequest(BaseModel):
+    name: str
+    directory: str | None = None
+    description: str = ""
+
+
+class OpenProjectPathRequest(BaseModel):
+    path: str
+    name: str | None = None
+
+
+class UpdateProjectRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    active_model_path: str | None = None
+    clear_active_model: bool = False
+    ui_state: dict[str, Any] | None = None
+
+
+class DuplicateProjectRequest(BaseModel):
+    name: str | None = None
+    switch: bool = True
+
+
 # --- Helpers de serialização ---
 
 
@@ -225,9 +250,15 @@ def _audio_url_for_track(track_id: str) -> str:
     return f"/api/audio/track/{urllib.parse.quote(track_id)}"
 
 
-def _audio_url_for_artifact(path: Path, workspace_dir: Path) -> str:
-    rel = path.resolve().relative_to(workspace_dir.resolve()).as_posix()
+def _rel_artifact_path(path: Path, workspace_dir: Path) -> str:
+    return path.resolve().relative_to(workspace_dir.resolve()).as_posix()
+
+
+def _audio_url_for_artifact(path: Path, workspace_dir: Path, project_id: str | None = None) -> str:
+    rel = _rel_artifact_path(path, workspace_dir)
     ts = int(path.stat().st_mtime * 1000) if path.exists() else int(time.time() * 1000)
+    if project_id:
+        return f"/api/audio/artifact/{urllib.parse.quote(rel)}?p={urllib.parse.quote(project_id)}&v={ts}"
     return f"/api/audio/artifact/{urllib.parse.quote(rel)}?v={ts}"
 
 
@@ -481,7 +512,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             )
             rec = studio.upsert_track(p, ana, jpath)
             if rec.waveform is None:
-                rec.waveform = compute_rgb_waveform(p, n_bins=420)
+                studio.set_track_waveform(rec, compute_rgb_waveform(p, n_bins=420))
             added.append(rec.summary_dict())
             studio.jobs.update(
                 job,
@@ -491,30 +522,21 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     f"{ana.lufs:.1f} LUFS | drop={ana.drop}"
                 ),
             )
+        studio.pending_analysis_paths = []
+        studio.save_project()
         studio.jobs.update(job, message=plural(len(added), "música analisada", "músicas analisadas"))
         return {"tracks": added}
 
-    # --- Endpoints de Status & Estado ---
-
-    @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
-        return {
-            "status": "ok",
-            "version": __version__,
-            "device": device,
-            "workspace": str(studio.workspace_dir),
-            "has_ffmpeg": _has_ffmpeg(),
-            "styles": list(TRANSITION_STYLES),
-            "effects": list(EFFECT_KINDS),
-            "llm_review": get_gateway_status(),
-        }
-
-    @app.get("/api/state")
-    def get_state() -> dict[str, Any]:
+    def _build_state_snapshot() -> dict[str, Any]:
         return {
             "version": __version__,
+            "studio_root": str(studio.studio_root),
             "workspace": str(studio.workspace_dir),
+            "project": studio.active_project_summary(),
+            "projects": studio.list_projects(),
+            "active_model_path": studio.active_model_path,
+            "ui_state": dict(studio.ui_state),
+            "missing_files": list(studio.missing_files),
             "tracks": [r.summary_dict() for r in studio.list_tracks()],
             "plan": _serialize_plan(studio),
             "last_render": studio.last_render,
@@ -526,6 +548,135 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "last_train": studio.last_train,
             "training_data": studio.training_data_summary(),
         }
+
+    # --- Endpoints de Status, Estado & Projetos ---
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
+        return {
+            "status": "ok",
+            "version": __version__,
+            "device": device,
+            "studio_root": str(studio.studio_root),
+            "workspace": str(studio.workspace_dir),
+            "active_project_id": studio.active_project.id,
+            "has_ffmpeg": _has_ffmpeg(),
+            "styles": list(TRANSITION_STYLES),
+            "effects": list(EFFECT_KINDS),
+            "llm_review": get_gateway_status(),
+        }
+
+    @app.get("/api/state")
+    def get_state() -> dict[str, Any]:
+        return _build_state_snapshot()
+
+    @app.get("/api/projects")
+    def list_projects_endpoint() -> dict[str, Any]:
+        return {
+            "studio_root": str(studio.studio_root),
+            "active_project_id": studio.active_project.id,
+            "projects": studio.list_projects(),
+        }
+
+    @app.post("/api/projects")
+    def create_project_endpoint(req: CreateProjectRequest) -> dict[str, Any]:
+        try:
+            directory = Path(req.directory).expanduser() if req.directory and req.directory.strip() else None
+            studio.create_project(req.name, directory=directory, description=req.description, switch=True)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**_build_state_snapshot(), "job_id": None}
+
+    @app.post("/api/projects/open-path")
+    def open_project_path_endpoint(req: OpenProjectPathRequest) -> dict[str, Any]:
+        try:
+            _, pending = studio.open_project_path(Path(req.path), name=req.name)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        job_id = None
+        if pending:
+            job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, pending))
+            job_id = job.id
+        return {**_build_state_snapshot(), "job_id": job_id}
+
+    @app.post("/api/projects/active/dismiss-missing")
+    def dismiss_missing_files_endpoint() -> dict[str, Any]:
+        studio.dismiss_missing_files()
+        return {"missing_files": []}
+
+    @app.post("/api/projects/{project_id}/open")
+    def open_project_endpoint(project_id: str) -> dict[str, Any]:
+        try:
+            pending = studio.open_project(project_id)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        job_id = None
+        if pending:
+            job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, pending))
+            job_id = job.id
+        return {**_build_state_snapshot(), "job_id": job_id}
+
+    @app.patch("/api/projects/{project_id}")
+    def update_project_endpoint(project_id: str, req: UpdateProjectRequest) -> dict[str, Any]:
+        model_arg: Any = _UNSET
+        if req.clear_active_model:
+            model_arg = None
+        elif req.active_model_path is not None:
+            model_arg = req.active_model_path
+        try:
+            summary = studio.update_project(
+                project_id,
+                name=req.name,
+                description=req.description,
+                active_model_path=model_arg,
+                ui_state=req.ui_state,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"project": summary, "projects": studio.list_projects()}
+
+    @app.post("/api/projects/{project_id}/duplicate")
+    def duplicate_project_endpoint(project_id: str, req: DuplicateProjectRequest) -> dict[str, Any]:
+        try:
+            _, pending = studio.duplicate_project(project_id, new_name=req.name, switch=req.switch)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (KeyError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        job_id = None
+        if pending:
+            job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, pending))
+            job_id = job.id
+        return {**_build_state_snapshot(), "job_id": job_id}
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project_endpoint(project_id: str, delete_files: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            _, pending = studio.delete_project(project_id, delete_files=delete_files)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        job_id = None
+        if pending:
+            job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, pending))
+            job_id = job.id
+        return {**_build_state_snapshot(), "job_id": job_id}
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str) -> dict[str, Any]:
@@ -595,6 +746,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
     def delete_track(track_id: str) -> dict[str, Any]:
         if not studio.remove_track(track_id):
             raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
+        studio.save_project()
         return {"removed": track_id}
 
     @app.get("/api/tracks/{track_id}/waveform")
@@ -603,7 +755,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         if rec is None:
             raise HTTPException(status_code=404, detail="Música não encontrada na biblioteca.")
         if rec.waveform is None:
-            rec.waveform = compute_rgb_waveform(rec.path, n_bins=420)
+            studio.set_track_waveform(rec, compute_rgb_waveform(rec.path, n_bins=420))
         a = rec.analysis
         p = a.profile
         return {
@@ -732,6 +884,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.plan_base_dir = studio.workspace_dir
             studio.last_review = None
             studio.transition_auditions.clear()
+            studio.save_project()
 
             for note in plan.notes:
                 studio.jobs.update(job, log=f"  • {note}")
@@ -766,7 +919,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                         base_dir=studio.workspace_dir,
                     ),
                     progress=_rev_log,
-                    stem_cache_dir=studio.workspace_dir / "stems",
+                    stem_cache_dir=studio.stem_cache_dir,
                 )
                 plan = rev_res.plan
                 save_mixplan(plan, default_yaml)
@@ -774,6 +927,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 review_dict = rev_res.to_dict()
                 review_dict["training_examples_saved"] = _record_for_training(job, rev_res, studio.workspace_dir)
                 studio.last_review = review_dict
+                studio.save_project()
                 studio.jobs.update(
                     job,
                     progress=0.98,
@@ -858,7 +1012,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     base_dir=base_dir,
                 ),
                 progress=_progress,
-                stem_cache_dir=studio.workspace_dir / "stems",
+                stem_cache_dir=studio.stem_cache_dir,
             )
 
             studio.plan = rev.plan
@@ -870,6 +1024,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             review_data = rev.to_dict()
             review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir)
             studio.last_review = review_data
+            studio.save_project()
             studio.jobs.update(
                 job,
                 progress=1.0,
@@ -891,9 +1046,18 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Não foi possível ler o arquivo: {exc}") from exc
 
-        base_dir = p.parent.resolve()
+        # Se veio de fora do projeto, importa uma cópia com caminhos normalizados para o mix.yaml do projeto
+        if is_within(p, studio.workspace_dir):
+            base_dir = p.parent.resolve()
+            dest_path = p
+        else:
+            plan = rebase_mixplan_paths(plan, old_base_dir=p.parent.resolve(), new_base_dir=studio.workspace_dir)
+            dest_path = studio.workspace_dir / "mix.yaml"
+            save_mixplan(plan, dest_path)
+            base_dir = studio.workspace_dir
+
         studio.plan = plan
-        studio.plan_path = p
+        studio.plan_path = dest_path
         studio.plan_base_dir = base_dir
         studio.last_review = None
         studio.transition_auditions.clear()
@@ -907,6 +1071,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 if studio.find_track_by_path(str(resolved)) is None:
                     missing_paths.append(resolved)
 
+        studio.save_project()
         job_id = None
         if missing_paths:
             job = studio.jobs.submit("analyze", lambda j: _analyze_paths_job(j, missing_paths))
@@ -924,7 +1089,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             else (studio.plan_path or (studio.workspace_dir / "mix.yaml"))
         )
         save_mixplan(studio.plan, dest)
-        studio.plan_path = dest
+        # Mantém o mix.yaml interno do projeto sincronizado mesmo ao exportar uma cópia externa
+        project_yaml = studio.workspace_dir / "mix.yaml"
+        if dest != project_yaml:
+            save_mixplan(studio.plan, project_yaml)
+            studio.plan_path = project_yaml
+        else:
+            studio.plan_path = dest
+        studio.save_project()
         return {"saved_path": str(dest), "yaml": dump_mixplan(studio.plan)}
 
     @app.put("/api/plan/yaml")
@@ -944,9 +1116,11 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"O mix.yaml tem um erro: {exc}") from exc
 
         studio.plan = plan
-        if studio.plan_path:
-            save_mixplan(plan, studio.plan_path)
+        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+        save_mixplan(plan, dest)
+        studio.plan_path = dest
         studio.transition_auditions.clear()
+        studio.save_project()
         return {"plan": _serialize_plan(studio)}
 
     @app.put("/api/plan/tracks/{track_index}")
@@ -1001,8 +1175,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         studio.plan = candidate
         studio.transition_auditions.pop(track_index, None)
         studio.transition_auditions.pop(track_index - 1, None)
-        if studio.plan_path:
-            save_mixplan(candidate, studio.plan_path)
+        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+        save_mixplan(candidate, dest)
+        studio.plan_path = dest
+        studio.save_project()
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/plan/reorder")
@@ -1053,8 +1229,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
         studio.plan = candidate
         studio.transition_auditions.clear()
-        if studio.plan_path:
-            save_mixplan(candidate, studio.plan_path)
+        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+        save_mixplan(candidate, dest)
+        studio.plan_path = dest
+        studio.save_project()
         return {"plan": _serialize_plan(studio)}
 
     # --- Endpoints de Edição, Otimização & Audição de Transições ---
@@ -1124,8 +1302,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
         studio.plan = candidate
         studio.transition_auditions.pop(idx, None)
-        if studio.plan_path:
-            save_mixplan(candidate, studio.plan_path)
+        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+        save_mixplan(candidate, dest)
+        studio.plan_path = dest
+        studio.save_project()
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/plan/transitions/{idx}/optimize")
@@ -1181,8 +1361,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         )
         plan.transitions[idx] = updated
         studio.transition_auditions.pop(idx, None)
-        if studio.plan_path:
-            save_mixplan(plan, studio.plan_path)
+        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+        save_mixplan(plan, dest)
+        studio.plan_path = dest
+        studio.save_project()
         return {"plan": _serialize_plan(studio), "ddsp_metrics": ddsp_metrics}
 
     @app.post("/api/plan/transitions/{idx}/audition")
@@ -1229,7 +1411,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             sr=sr,
             low_hz=plan.master.crossover_low_hz,
             high_hz=plan.master.crossover_high_hz,
-            stem_cache_dir=studio.workspace_dir / "stems",
+            stem_cache_dir=studio.stem_cache_dir,
         )
 
         # Adiciona 3s de lead-in (A) e 3s de lead-out (B) para ouvir a virada em contexto musical real,
@@ -1276,8 +1458,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         total_dur = full.shape[1] / float(sr)
 
         mel = _compute_mel_matrix(tr_audio, sr, n_mels=56, max_cols=160)
+        pid = studio.active_project.id
         audition_data = {
-            "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir),
+            "artifact_rel_path": _rel_artifact_path(out_wav, studio.workspace_dir),
+            "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir, pid),
             "total_duration_sec": round(total_dur, 3),
             "transition_start_sec": round(lead_in_dur, 3),
             "transition_end_sec": round(lead_in_dur + tr_dur, 3),
@@ -1288,6 +1472,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "mel_spectrogram": mel,
         }
         studio.transition_auditions[idx] = audition_data
+        studio.save_project(touch_updated=False)
         return audition_data
 
     # --- Endpoints de Renderização Master & Prévia ---
@@ -1321,7 +1506,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             res = render_mix(
                 plan,
                 base_dir=studio.plan_base_dir,
-                stem_cache_dir=studio.workspace_dir / "stems",
+                stem_cache_dir=studio.stem_cache_dir,
                 progress=_progress,
             )
 
@@ -1330,6 +1515,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             if ext not in ("wav", "flac", "mp3", "m4a", "ogg"):
                 ext = "wav"
 
+            pid = studio.active_project.id
             # Sempre salva uma cópia WAV/formato escolhido no workspace para player imediato
             internal_out = studio.workspace_dir / "renders" / f"automix_set_{ts}.{ext}"
             save_audio(res.audio, res.sr, internal_out)
@@ -1341,23 +1527,30 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 exported_path = str(user_dest)
 
             preview_url = None
+            preview_rel = None
             diagnostic_url = None
+            diagnostic_rel = None
             if req.include_preview:
                 studio.jobs.update(job, progress=0.92, message="Preparando a prévia das transições…")
                 prev_audio = extract_transitions_preview_audio(res, margin_seconds=3.5)
                 prev_wav = studio.workspace_dir / "previews" / f"set_preview_{ts}.wav"
                 save_audio(prev_audio, res.sr, prev_wav)
-                preview_url = _audio_url_for_artifact(prev_wav, studio.workspace_dir)
+                preview_rel = _rel_artifact_path(prev_wav, studio.workspace_dir)
+                preview_url = _audio_url_for_artifact(prev_wav, studio.workspace_dir, pid)
 
                 diag_png = studio.workspace_dir / "previews" / f"set_diagnostic_{ts}.png"
                 render_diagnostic_sheet(plan, res, diag_png)
-                diagnostic_url = _audio_url_for_artifact(diag_png, studio.workspace_dir)
+                diagnostic_rel = _rel_artifact_path(diag_png, studio.workspace_dir)
+                diagnostic_url = _audio_url_for_artifact(diag_png, studio.workspace_dir, pid)
 
             # Gera waveform resumida do mix final para o player
             mix_waveform = compute_rgb_waveform(internal_out, n_bins=360)
 
             render_info = {
-                "audio_url": _audio_url_for_artifact(internal_out, studio.workspace_dir),
+                "artifact_rel_path": _rel_artifact_path(internal_out, studio.workspace_dir),
+                "preview_rel_path": preview_rel,
+                "diagnostic_rel_path": diagnostic_rel,
+                "audio_url": _audio_url_for_artifact(internal_out, studio.workspace_dir, pid),
                 "preview_url": preview_url,
                 "diagnostic_url": diagnostic_url,
                 "exported_path": exported_path,
@@ -1371,6 +1564,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 "waveform": mix_waveform,
             }
             studio.last_render = render_info
+            if studio.plan_path:
+                save_mixplan(plan, studio.plan_path)
+            studio.save_project()
             studio.jobs.update(
                 job,
                 progress=1.0,
@@ -1422,6 +1618,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         fx_start_sec = max(0.0, grid.time(req.at_beat) - t0)
         fx_end_sec = max(fx_start_sec + 0.1, grid.time(req.at_beat + req.duration_beats) - t0)
 
+        pid = studio.active_project.id
         data = {
             "track_id": req.track_id,
             "track_name": rec.name,
@@ -1429,8 +1626,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "at_beat": req.at_beat,
             "duration_beats": req.duration_beats,
             "params": req.params,
-            "wet_url": _audio_url_for_artifact(wet_path, studio.workspace_dir),
-            "dry_url": _audio_url_for_artifact(dry_path, studio.workspace_dir),
+            "wet_rel_path": _rel_artifact_path(wet_path, studio.workspace_dir),
+            "dry_rel_path": _rel_artifact_path(dry_path, studio.workspace_dir),
+            "wet_url": _audio_url_for_artifact(wet_path, studio.workspace_dir, pid),
+            "dry_url": _audio_url_for_artifact(dry_path, studio.workspace_dir, pid),
             "window_start_beat": win_start_beat,
             "window_end_beat": win_end_beat,
             "fx_start_sec": round(fx_start_sec, 3),
@@ -1439,6 +1638,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "mel_spectrogram": _compute_mel_matrix(wet_seg, sr, n_mels=48, max_cols=140),
         }
         studio.fx_preview = data
+        studio.save_project(touch_updated=False)
         return data
 
     @app.post("/api/fx/apply-to-plan")
@@ -1472,8 +1672,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             pitch_shift_semitones=old.pitch_shift_semitones, gain_db=old.gain_db,
             fx=old.fx + (spec,),
         )
-        if studio.plan_path:
-            save_mixplan(plan, studio.plan_path)
+        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+        save_mixplan(plan, dest)
+        studio.plan_path = dest
+        studio.save_project()
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/fx/export")
@@ -1558,7 +1760,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         out_name = Path(req.output_name).name
         if not out_name.endswith(".pt"):
             out_name += ".pt"
-        out_path = (studio.workspace_dir / "models" / out_name).resolve()
+        out_path = (studio.models_dir / out_name).resolve()
 
         def _run(job: Job) -> dict[str, Any]:
             history: list[dict[str, Any]] = []
@@ -1621,6 +1823,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 "checkpoint_path": str(out_path),
             }
             studio.last_train = summary
+            studio.save_training_state()
             shown_acc = summary["val_style_accuracy"]
             studio.jobs.update(
                 job,

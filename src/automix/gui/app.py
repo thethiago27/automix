@@ -70,6 +70,14 @@ class NativeBridge:
         result = self._window.create_file_dialog(webview.FileDialog.FOLDER)
         return [str(p) for p in result] if result else []
 
+    def pick_project_folder(self) -> str | None:
+        import webview
+
+        if self._window is None:
+            return None
+        result = self._window.create_file_dialog(webview.FileDialog.FOLDER)
+        return str(result[0]) if result else None
+
     def pick_mixplan(self) -> str | None:
         import webview
 
@@ -145,6 +153,7 @@ def launch_gui(
     browser: bool = False,
     debug: bool = False,
     workspace: str | Path | None = None,
+    project: str | Path | None = None,
     plan_path: str | Path | None = None,
     inputs: list[str] | None = None,
     no_open: bool = False,
@@ -157,38 +166,82 @@ def launch_gui(
             file=sys.stderr,
         )
 
+    # Se o usuário passou uma pasta de projeto AutoMix (com project.json) como único argumento, abre como projeto
+    resolved_project = project
+    resolved_inputs = list(inputs) if inputs else None
+    if resolved_project is None and resolved_inputs and len(resolved_inputs) == 1:
+        cand = Path(resolved_inputs[0]).expanduser()
+        if (cand.is_dir() and (cand / "project.json").exists()) or (cand.is_file() and cand.name == "project.json"):
+            resolved_project = cand
+            resolved_inputs = None
+
     actual_port = port if port > 0 else _find_free_port(host)
-    state = StudioState(workspace_dir=Path(workspace) if workspace else None)
+    state = StudioState(
+        workspace_dir=Path(workspace) if workspace else None,
+        project=resolved_project,
+    )
     app = create_app(state)
 
-    # Pré-carrega plano ou faixas passados via CLI em background após o boot
+    # Pré-carrega plano, faixas pendentes do projeto ou músicas passadas via CLI em background
     def _preload() -> None:
+        changed = False
+        pending: list[Path] = list(state.pending_analysis_paths)
         if plan_path:
             p = Path(plan_path).expanduser().resolve()
             if p.exists():
-                from ..io import load_mixplan
+                from ..io import load_mixplan, save_mixplan
+                from .projects import is_within, rebase_mixplan_paths
 
                 try:
-                    state.plan = load_mixplan(p)
-                    state.plan_path = p
-                    state.plan_base_dir = p.parent.resolve()
+                    loaded = load_mixplan(p)
+                    if is_within(p, state.workspace_dir):
+                        state.plan = loaded
+                        state.plan_path = p
+                        state.plan_base_dir = p.parent.resolve()
+                    else:
+                        rebased = rebase_mixplan_paths(loaded, p.parent.resolve(), state.workspace_dir)
+                        dest = state.workspace_dir / "mix.yaml"
+                        save_mixplan(rebased, dest)
+                        state.plan = rebased
+                        state.plan_path = dest
+                        state.plan_base_dir = state.workspace_dir
+                    changed = True
+                    for entry in state.plan.tracks:
+                        ep = Path(entry.file).expanduser()
+                        rp = ep.resolve() if ep.is_absolute() else (state.plan_base_dir / ep).resolve()
+                        if rp.exists() and state.find_track_by_path(str(rp)) is None and rp not in pending:
+                            pending.append(rp)
                 except Exception as exc:
                     print(f"Aviso: falha ao carregar {p}: {exc}", file=sys.stderr)
-        if inputs:
-            from ..render import analyze_or_load
+        if resolved_inputs:
             from .server import _collect_audio_paths
+
+            try:
+                for p in _collect_audio_paths(resolved_inputs):
+                    if p not in pending:
+                        pending.append(p)
+            except Exception as exc:
+                print(f"Aviso: falha ao coletar músicas: {exc}", file=sys.stderr)
+
+        if pending:
+            from ..render import analyze_or_load
             from .state import compute_rgb_waveform
 
             try:
-                paths = _collect_audio_paths(inputs)
-                for p in paths:
+                for p in pending:
                     ana, jpath = analyze_or_load(p, cache_json=True, prefer_neural_beats=False)
                     rec = state.upsert_track(p, ana, jpath)
-                    rec.waveform = compute_rgb_waveform(p, n_bins=420)
+                    if rec.waveform is None:
+                        state.set_track_waveform(rec, compute_rgb_waveform(p, n_bins=420))
+                    changed = True
+                state.pending_analysis_paths = []
             except Exception as exc:
                 print(f"Aviso: falha ao pré-carregar músicas: {exc}", file=sys.stderr)
 
-    if plan_path or inputs:
+        if changed:
+            state.save_project()
+
+    if plan_path or resolved_inputs or state.pending_analysis_paths:
         threading.Thread(target=_preload, name="automix-preload", daemon=True).start()
 
     config = uvicorn.Config(
@@ -251,12 +304,15 @@ def launch_gui(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="automix-gui", description="Abre o AutoMix Studio GUI.")
-    parser.add_argument("inputs", nargs="*", help="arquivos ou pastas de música para importar ao abrir")
+    parser.add_argument(
+        "inputs", nargs="*", help="pasta de projeto ou arquivos/pastas de música para importar ao abrir",
+    )
+    parser.add_argument("--project", help="nome ou pasta do projeto AutoMix para abrir (ou criar)")
     parser.add_argument("--plan", help="arquivo mix.yaml para abrir inicialmente")
     parser.add_argument("--browser", action="store_true", help="abre no navegador em vez da janela desktop nativa")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="porta HTTP (0 = automática)")
-    parser.add_argument("--workspace", help="diretório de trabalho do estúdio")
+    parser.add_argument("--workspace", help="diretório raiz do estúdio (projetos, modelos e cache)")
     parser.add_argument("--debug", action="store_true", help="ativa logs detalhados e DevTools")
     parser.add_argument("--no-open", action="store_true", help="não abre navegador automaticamente (modo --browser)")
     args = parser.parse_args(argv)
@@ -266,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         browser=args.browser,
         debug=args.debug,
         workspace=args.workspace,
+        project=args.project,
         plan_path=args.plan,
         inputs=args.inputs or None,
         no_open=args.no_open,

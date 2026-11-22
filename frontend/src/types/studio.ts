@@ -369,11 +369,38 @@ export interface ReviewReportData {
   notes_added: string[];
 }
 
+export interface ProjectUiState {
+  active_tab?: StudioTab;
+  selected_track_id?: string | null;
+  mix_selection?: MixSelection;
+}
+
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  path: string;
+  is_managed: boolean;
+  exists: boolean;
+  is_active: boolean;
+  track_count: number;
+  has_plan: boolean;
+  transition_count: number;
+  estimated_duration_sec: number | null;
+  has_render: boolean;
+  review_score: number | null;
+  created_at: number;
+  updated_at: number;
+  last_opened_at: number;
+}
+
 export interface HealthInfo {
   status: string;
   version: string;
   device: string;
+  studio_root: string;
   workspace: string;
+  active_project_id?: string;
   has_ffmpeg: boolean;
   styles: TransitionStyle[];
   effects: EffectKind[];
@@ -382,7 +409,13 @@ export interface HealthInfo {
 
 export interface StudioSnapshot {
   version: string;
+  studio_root: string;
   workspace: string;
+  project: ProjectSummary;
+  projects: ProjectSummary[];
+  active_model_path: string | null;
+  ui_state: ProjectUiState;
+  missing_files: string[];
   tracks: TrackSummary[];
   plan: MixPlanData | null;
   last_render: RenderResultData | null;
@@ -393,6 +426,10 @@ export interface StudioSnapshot {
   train_history: TrainEpochPoint[];
   last_train: TrainReportData | null;
   training_data: TrainingDataSummary;
+}
+
+export interface ProjectSnapshotResponse extends StudioSnapshot {
+  job_id: string | null;
 }
 
 export interface CamelotMatrixData {

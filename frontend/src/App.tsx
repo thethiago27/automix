@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, Loader2, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
 import { api, ApiError, getNativeBridge, pollJob } from './api/client';
 import { audioEngine, type AudioSourceMeta, type PlayerState } from './audio/player';
 import { CamelotWheel } from './components/CamelotWheel';
@@ -9,6 +9,7 @@ import { FxLabView } from './components/FxLabView';
 import { LibraryView } from './components/LibraryView';
 import { MixView } from './components/MixView';
 import { DiagnosticLightbox } from './components/Modals';
+import { ProjectsModal } from './components/ProjectsModal';
 import { ReviewModal } from './components/ReviewModal';
 import { TopBar } from './components/TopBar';
 import { TrainerView } from './components/TrainerView';
@@ -22,8 +23,11 @@ import type {
   MixPlanData,
   MixSelection,
   ModelInfo,
+  ProjectSummary,
+  ProjectUiState,
   RenderResultData,
   ReviewReportData,
+  StudioSnapshot,
   StudioTab,
   TrackSummary,
   TrackWaveformData,
@@ -52,9 +56,24 @@ function tabFromUrl(): StudioTab | null {
   return LEGACY_TABS[q] ?? null;
 }
 
+function isValidTab(val: unknown): val is StudioTab {
+  return typeof val === 'string' && VALID_TABS.includes(val as StudioTab);
+}
+
+function basenameOf(path: string): string {
+  const parts = path.split(/[/\\]/);
+  return parts[parts.length - 1] || path;
+}
+
 export default function App() {
-  const [tab, setTabState] = useState<StudioTab | null>(tabFromUrl);
+  const initialUrlTab = useRef<StudioTab | null>(tabFromUrl());
+  const [tab, setTabState] = useState<StudioTab | null>(initialUrlTab.current);
   const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [studioRoot, setStudioRoot] = useState<string | null>(null);
+  const [project, setProject] = useState<ProjectSummary | null>(null);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [missingFiles, setMissingFiles] = useState<string[]>([]);
+
   const [tracks, setTracks] = useState<TrackSummary[]>([]);
   const [plan, setPlan] = useState<MixPlanData | null>(null);
   const [lastRender, setLastRender] = useState<RenderResultData | null>(null);
@@ -73,12 +92,16 @@ export default function App() {
   const [trainingData, setTrainingData] = useState<TrainingDataSummary>({ reviewed_transitions: 0, style_changed: 0 });
 
   const [reviewOpen, setReviewOpen] = useState(false);
+  const [projectsOpen, setProjectsOpen] = useState(false);
+  const [projectsStartCreating, setProjectsStartCreating] = useState(false);
   const [diagnosticUrl, setDiagnosticUrl] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const [player, setPlayer] = useState<PlayerState>(() => audioEngine.getState());
   const filePickerRef = useRef<HTMLInputElement>(null);
   const auditSupported = useRef(true);
+  const hydratedProjectIdRef = useRef<string | null>(null);
+  const lastPersistedUiRef = useRef<string>('');
 
   const setTab = useCallback((next: StudioTab) => {
     setTabState(next);
@@ -97,33 +120,111 @@ export default function App() {
 
   useEffect(() => audioEngine.subscribe(setPlayer), []);
 
-  const refreshState = useCallback(async () => {
-    try {
-      const snap = await api.state();
+  useEffect(() => {
+    document.title = project ? `${project.name} — AutoMix Studio` : 'AutoMix Studio';
+  }, [project]);
+
+  const applySnapshot = useCallback(
+    (snap: StudioSnapshot, opts?: { restoreUi?: boolean; useUrlTab?: boolean }) => {
+      const restoreUi = opts?.restoreUi ?? false;
+      const useUrlTab = opts?.useUrlTab ?? false;
+
+      setStudioRoot(snap.studio_root ?? null);
+      setProject(snap.project ?? null);
+      setProjects(snap.projects ?? []);
+      setMissingFiles(snap.missing_files ?? []);
       setTracks(snap.tracks);
       setPlan(snap.plan);
       setLastRender(snap.last_render);
       setLastReview(snap.last_review ?? null);
       setModels(snap.models);
-      if (snap.train_history.length > 0) setTrainHistory(snap.train_history);
+      setActiveModelPath(snap.active_model_path ?? null);
+      setTrainHistory(snap.train_history);
       setLastTrain(snap.last_train ?? null);
       if (snap.training_data) setTrainingData(snap.training_data);
-      setSelectedTrackId((prev) => {
-        if (prev && snap.tracks.some((t) => t.track_id === prev)) return prev;
-        return snap.tracks[0]?.track_id ?? null;
-      });
-      // Primeira carga sem ?tab: abre onde o trabalho está
-      setTabState((cur) => cur ?? (snap.plan ? 'mix' : 'library'));
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Falha ao sincronizar estado', 'err');
-      setTabState((cur) => cur ?? 'library');
-    }
-  }, [pushToast]);
+
+      const ui = snap.ui_state ?? {};
+      if (restoreUi) {
+        const nextTrackId =
+          ui.selected_track_id && snap.tracks.some((t) => t.track_id === ui.selected_track_id)
+            ? ui.selected_track_id
+            : snap.tracks[0]?.track_id ?? null;
+        setSelectedTrackId(nextTrackId);
+
+        let nextMixSel: MixSelection = { kind: 'transition', index: 0 };
+        if (
+          ui.mix_selection &&
+          (ui.mix_selection.kind === 'track' || ui.mix_selection.kind === 'transition') &&
+          typeof ui.mix_selection.index === 'number'
+        ) {
+          nextMixSel = ui.mix_selection;
+        }
+        setMixSelection(nextMixSel);
+
+        const preferredTab: StudioTab =
+          (useUrlTab && initialUrlTab.current) ||
+          (isValidTab(ui.active_tab) ? ui.active_tab : null) ||
+          (snap.plan ? 'mix' : 'library');
+        setTabState(preferredTab);
+        const url = new URL(window.location.href);
+        url.searchParams.set('tab', preferredTab);
+        window.history.replaceState(null, '', url);
+
+        if (snap.project) {
+          hydratedProjectIdRef.current = snap.project.id;
+          lastPersistedUiRef.current = JSON.stringify({
+            active_tab: preferredTab,
+            selected_track_id: nextTrackId,
+            mix_selection: nextMixSel,
+          });
+        }
+      } else {
+        setSelectedTrackId((prev) => {
+          if (prev && snap.tracks.some((t) => t.track_id === prev)) return prev;
+          return snap.tracks[0]?.track_id ?? null;
+        });
+        setTabState((cur) => cur ?? (snap.plan ? 'mix' : 'library'));
+      }
+    },
+    []
+  );
+
+  const refreshState = useCallback(
+    async (opts?: { restoreUi?: boolean; useUrlTab?: boolean }) => {
+      try {
+        const snap = await api.state();
+        applySnapshot(snap, opts);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Falha ao sincronizar estado', 'err');
+        setTabState((cur) => cur ?? 'library');
+      }
+    },
+    [applySnapshot, pushToast]
+  );
 
   useEffect(() => {
     void api.health().then(setHealth).catch(() => {});
-    void refreshState();
+    void refreshState({ restoreUi: true, useUrlTab: true });
   }, [refreshState]);
+
+  // Salva automaticamente a aba e seleção no projeto ativo (debounced)
+  const activeProjectId = project?.id ?? null;
+  useEffect(() => {
+    if (!activeProjectId || !tab || hydratedProjectIdRef.current !== activeProjectId) return;
+    const payload: ProjectUiState = {
+      active_tab: tab,
+      selected_track_id: selectedTrackId,
+      mix_selection: mixSelection,
+    };
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastPersistedUiRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastPersistedUiRef.current = serialized;
+      void api.updateProject(activeProjectId, { ui_state: payload }).catch(() => {});
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [activeProjectId, tab, selectedTrackId, mixSelection]);
 
   // Forma de onda da música selecionada (sob demanda)
   useEffect(() => {
@@ -198,6 +299,128 @@ export default function App() {
     },
     [pushToast, refreshState]
   );
+
+  /* ---------------- Gestão de Projetos ---------------- */
+
+  const resetForProjectSwitch = () => {
+    audioEngine.pause();
+    setWaveformCache({});
+    setAudit(null);
+    setReviewOpen(false);
+    setDiagnosticUrl(null);
+  };
+
+  const handleCreateProject = async (payload: {
+    name: string;
+    directory?: string | null;
+    description?: string;
+  }): Promise<boolean> => {
+    try {
+      const res = await api.createProject(payload);
+      resetForProjectSwitch();
+      applySnapshot(res, { restoreUi: true });
+      pushToast(`Projeto criado: ${res.project.name}`);
+      if (res.job_id) void trackJob(res.job_id);
+      return true;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível criar o projeto', 'err');
+      return false;
+    }
+  };
+
+  const handleOpenProject = async (projectId: string) => {
+    if (projectId === project?.id) return;
+    try {
+      const res = await api.openProject(projectId);
+      resetForProjectSwitch();
+      applySnapshot(res, { restoreUi: true });
+      pushToast(`Projeto aberto: ${res.project.name}`);
+      if (res.job_id) void trackJob(res.job_id);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível abrir o projeto', 'err');
+    }
+  };
+
+  const handleOpenProjectFolder = async () => {
+    const bridge = getNativeBridge();
+    const picked = bridge
+      ? await bridge.pick_project_folder()
+      : window.prompt('Caminho completo da pasta do projeto:');
+    if (!picked || !picked.trim()) return;
+    try {
+      const res = await api.openProjectPath(picked.trim());
+      resetForProjectSwitch();
+      applySnapshot(res, { restoreUi: true });
+      setProjectsOpen(false);
+      pushToast(`Projeto aberto: ${res.project.name}`);
+      if (res.job_id) void trackJob(res.job_id);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível abrir a pasta como projeto', 'err');
+    }
+  };
+
+  const handleRenameProject = async (projectId: string, name: string, description?: string): Promise<boolean> => {
+    try {
+      const res = await api.updateProject(projectId, {
+        name,
+        ...(description !== undefined ? { description } : {}),
+      });
+      setProjects(res.projects);
+      if (res.project.id === project?.id) setProject(res.project);
+      pushToast(`Projeto renomeado para "${res.project.name}"`);
+      return true;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível renomear o projeto', 'err');
+      return false;
+    }
+  };
+
+  const handleDuplicateProject = async (projectId: string) => {
+    try {
+      const res = await api.duplicateProject(projectId, { switch: true });
+      resetForProjectSwitch();
+      applySnapshot(res, { restoreUi: true });
+      pushToast(`Projeto duplicado: ${res.project.name}`);
+      if (res.job_id) void trackJob(res.job_id);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível duplicar o projeto', 'err');
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string, deleteFiles: boolean) => {
+    const wasActive = projectId === project?.id;
+    try {
+      const res = await api.deleteProject(projectId, deleteFiles);
+      if (wasActive) resetForProjectSwitch();
+      applySnapshot(res, { restoreUi: wasActive });
+      pushToast(deleteFiles ? 'Projeto e pasta apagados' : 'Projeto removido da lista');
+      if (res.job_id) void trackJob(res.job_id);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível remover o projeto', 'err');
+    }
+  };
+
+  const handleDismissMissingFiles = async () => {
+    setMissingFiles([]);
+    try {
+      await api.dismissMissingFiles();
+    } catch {
+      // ignora erro silencioso
+    }
+  };
+
+  const handleSelectActiveModel = (modelPath: string | null) => {
+    setActiveModelPath(modelPath);
+    if (project) {
+      void api
+        .updateProject(
+          project.id,
+          modelPath ? { active_model_path: modelPath } : { clear_active_model: true }
+        )
+        .catch(() => {});
+    }
+    pushToast(modelPath ? 'Modelo treinado ativado para este projeto' : 'Voltando ao modelo padrão');
+  };
 
   /* ---------------- Importação (janela nativa + navegador) ---------------- */
 
@@ -377,7 +600,7 @@ export default function App() {
       const res = await api.loadPlan(path);
       setPlan(res.plan);
       setMixSelection({ kind: 'transition', index: 0 });
-      pushToast(`Mix aberto: ${path}`);
+      pushToast(`mix.yaml importado para o projeto`);
       if (res.job_id) void trackJob(res.job_id);
       else await refreshState();
     } catch (err) {
@@ -499,7 +722,12 @@ export default function App() {
       const { job_id } = await api.startTraining(payload);
       void trackJob(job_id, (doneJob) => {
         const res = doneJob.result as { checkpoint_path?: string } | null;
-        if (res?.checkpoint_path) setActiveModelPath(res.checkpoint_path);
+        if (res?.checkpoint_path) {
+          setActiveModelPath(res.checkpoint_path);
+          if (project) {
+            void api.updateProject(project.id, { active_model_path: res.checkpoint_path }).catch(() => {});
+          }
+        }
       });
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Erro ao iniciar o treino', 'err');
@@ -526,6 +754,7 @@ export default function App() {
   const isRendering = isBusy && activeJob?.kind === 'render';
   const playingUrl = player.meta?.url ?? null;
   const currentTab: StudioTab = tab ?? 'library';
+  const otherProjectsCount = projects.filter((p) => p.id !== project?.id && p.exists).length;
 
   return (
     <div className="h-screen w-screen flex flex-col bg-base text-fg overflow-hidden">
@@ -549,15 +778,53 @@ export default function App() {
         transitionCount={plan?.transitions.length ?? 0}
         hasPlan={plan !== null}
         hasRender={lastRender !== null}
+        isBusy={isBusy}
+        project={project}
+        projects={projects}
+        onOpenProject={(pid) => void handleOpenProject(pid)}
+        onNewProject={() => {
+          setProjectsStartCreating(true);
+          setProjectsOpen(true);
+        }}
+        onOpenProjectFolder={() => void handleOpenProjectFolder()}
+        onManageProjects={() => {
+          setProjectsStartCreating(false);
+          setProjectsOpen(true);
+        }}
+        onRenameActiveProject={(name) => (project ? handleRenameProject(project.id, name) : Promise.resolve(false))}
         onLoadYaml={() => void handleLoadYaml()}
         onSaveYaml={() => void handleSaveYaml()}
       />
+
+      {missingFiles.length > 0 && (
+        <div
+          role="alert"
+          className="shrink-0 px-4 py-2 bg-warn/10 border-b border-warn/30 flex items-center justify-between gap-3 text-xs text-warn"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden />
+            <span className="truncate">
+              {missingFiles.length === 1
+                ? `1 arquivo deste projeto não foi encontrado no disco: ${basenameOf(missingFiles[0])}`
+                : `${missingFiles.length} arquivos deste projeto não foram encontrados no disco: ${missingFiles
+                    .slice(0, 3)
+                    .map(basenameOf)
+                    .join(', ')}${missingFiles.length > 3 ? '…' : ''}`}
+            </span>
+          </div>
+          <IconButton label="Fechar aviso" onClick={() => void handleDismissMissingFiles()} className="w-6 h-6 text-warn hover:text-fg">
+            <X className="w-3.5 h-3.5" />
+          </IconButton>
+        </div>
+      )}
 
       <main className="flex-1 min-h-0 relative overflow-hidden">
         {tab === null ? null : (
           <>
             {tab === 'library' && (
               <LibraryView
+                projectName={project?.name}
+                otherProjectsCount={otherProjectsCount}
                 tracks={tracks}
                 plan={plan}
                 playingUrl={playingUrl}
@@ -574,6 +841,10 @@ export default function App() {
                 onLoadDemo={() => void handleLoadDemo()}
                 onCreateMix={(opts) => void handleCreateMix(opts)}
                 onGoToMix={() => setTab('mix')}
+                onOpenProjects={() => {
+                  setProjectsStartCreating(false);
+                  setProjectsOpen(true);
+                }}
               />
             )}
 
@@ -667,10 +938,7 @@ export default function App() {
                 trainMessage={activeJob?.message ?? ''}
                 deviceDefault={health?.device ?? 'cpu'}
                 onStartTrain={handleStartTrain}
-                onSelectActiveModel={(p) => {
-                  setActiveModelPath(p);
-                  pushToast(p ? 'Modelo treinado ativado para os próximos mixes' : 'Voltando ao modelo padrão');
-                }}
+                onSelectActiveModel={handleSelectActiveModel}
               />
             )}
 
@@ -740,6 +1008,21 @@ export default function App() {
       </main>
 
       <TransportDock player={player} />
+
+      <ProjectsModal
+        open={projectsOpen}
+        startCreating={projectsStartCreating}
+        studioRoot={studioRoot}
+        projects={projects}
+        isBusy={isBusy}
+        onClose={() => setProjectsOpen(false)}
+        onCreateProject={handleCreateProject}
+        onOpenProject={handleOpenProject}
+        onOpenProjectFolder={handleOpenProjectFolder}
+        onRenameProject={handleRenameProject}
+        onDuplicateProject={handleDuplicateProject}
+        onDeleteProject={handleDeleteProject}
+      />
 
       <ReviewModal
         open={reviewOpen}
