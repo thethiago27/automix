@@ -466,7 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--review", action="store_true",
                     help="executa revisão e correção automática com LLM via Vercel AI Gateway antes de renderizar")
     au.add_argument("--review-model", default=None,
-                    help=f"modelo no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
+                    help=f"modelo Anthropic ou Google Gemini no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
     au.add_argument("--review-api-key", default=None,
                     help="chave AI_GATEWAY_API_KEY (opcional; usa variável de ambiente por padrão)")
     au.add_argument("--review-instructions", default=None,
@@ -490,7 +490,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument("plan", help="arquivo mix.yaml gerado pelo motor")
     rv.add_argument("-o", "--output", help="caminho de saída do YAML corrigido (padrão: sobrescreve o original)")
-    rv.add_argument("--model", default=None, help=f"modelo no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
+    rv.add_argument(
+        "--model",
+        default=None,
+        help=f"modelo Anthropic ou Google Gemini no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})",
+    )
     rv.add_argument("--api-key", default=None, help="chave AI_GATEWAY_API_KEY (padrão: env AI_GATEWAY_API_KEY)")
     rv.add_argument("--instructions", default=None, help="instruções criativas opcionais para a revisão")
     rv.add_argument("--max-turns", type=int, default=10, help="limite de turnos do agente revisor")

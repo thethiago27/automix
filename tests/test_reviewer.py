@@ -40,13 +40,17 @@ from automix.gui.state import generate_demo_tracks
 from automix.io import load_mixplan, save_mixplan
 from automix.ml import load_reviewed_transitions
 from automix.reviewer import (
+    DEFAULT_REVIEW_MODEL,
+    SUGGESTED_GATEWAY_MODELS,
     LLMReviewVerdict,
     ReviewOptions,
     ReviewSession,
     audit_mix_plan,
     audit_rendered_transition,
     get_gateway_status,
+    is_allowed_review_model,
     resolve_gateway_model,
+    resolve_model_id,
     review_mix_plan,
 )
 
@@ -105,7 +109,7 @@ class _ScriptedProvider(ai_provider_base.Provider[Any]):
 
 def _make_scripted_model(
     responses: list[ai_messages.Message],
-    model_id: str = "anthropic/claude-sonnet-4.5",
+    model_id: str = DEFAULT_REVIEW_MODEL,
 ) -> tuple[ai.Model, _ScriptedProvider]:
     prov = _ScriptedProvider(responses)
     return ai.Model(id=model_id, provider=prov), prov
@@ -484,17 +488,49 @@ def test_gateway_resolution_and_missing_key_error(monkeypatch: pytest.MonkeyPatc
     monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
+    monkeypatch.delenv("AUTOMIX_REVIEW_MODEL", raising=False)
+    monkeypatch.delenv("AI_SDK_DEFAULT_MODEL", raising=False)
+
+    assert DEFAULT_REVIEW_MODEL == "anthropic/claude-sonnet-5.5"
+    suggested_ids = [m["id"] for m in SUGGESTED_GATEWAY_MODELS]
+    assert DEFAULT_REVIEW_MODEL in suggested_ids
+    assert all(is_allowed_review_model(mid) for mid in suggested_ids)
+    assert any(mid.startswith("anthropic/") for mid in suggested_ids)
+    assert any(mid.startswith("google/gemini-") for mid in suggested_ids)
+    assert not any(mid.startswith("openai/") for mid in suggested_ids)
 
     status = get_gateway_status()
     assert status["available"] is True
     assert status["configured"] is False
     assert status["provider"] == "ai-gateway"
+    assert status["default_model"] == DEFAULT_REVIEW_MODEL
     assert len(status["suggested_models"]) >= 4
 
-    # Com api_key explícita, o provider AI Gateway fica configurado sem alterar o ambiente
-    m_with_key = resolve_gateway_model("anthropic/claude-sonnet-4.5", api_key="vck_test_dummy")
-    assert m_with_key.provider.name == "ai-gateway"
-    assert m_with_key.provider.is_configured() is True
+    # Com api_key explícita, modelos Anthropic e Google Gemini funcionam sem alterar o ambiente
+    for allowed_id in ("anthropic/claude-sonnet-5.5", "google/gemini-4-neon", "gateway:google/gemini-3.8-flash"):
+        m_with_key = resolve_gateway_model(allowed_id, api_key="vck_test_dummy")
+        assert m_with_key.provider.name == "ai-gateway"
+        assert m_with_key.provider.is_configured() is True
+
+    # Modelos fora da Anthropic / Google Gemini (ou sem sufixo) são rejeitados
+    for blocked_id in ("openai/gpt-5", "openai/gpt-4o", "google/gemma-4-31b-it", "anthropic/", "google/gemini-"):
+        assert not is_allowed_review_model(blocked_id)
+        with pytest.raises(ValueError, match="não permitido"):
+            resolve_model_id(blocked_id)
+        with pytest.raises(ValueError, match="não permitido"):
+            resolve_gateway_model(blocked_id, api_key="vck_test_dummy")
+
+    # Variáveis de ambiente legadas de outro provedor não quebram /api/health
+    monkeypatch.setenv("AUTOMIX_REVIEW_MODEL", "openai/gpt-5")
+    with pytest.raises(ValueError, match="não permitido"):
+        resolve_model_id()
+    assert get_gateway_status()["default_model"] == DEFAULT_REVIEW_MODEL
+    monkeypatch.delenv("AUTOMIX_REVIEW_MODEL", raising=False)
+
+    monkeypatch.setenv("AI_SDK_DEFAULT_MODEL", "openai/gpt-5")
+    assert resolve_model_id() == DEFAULT_REVIEW_MODEL
+    assert get_gateway_status()["default_model"] == DEFAULT_REVIEW_MODEL
+    monkeypatch.delenv("AI_SDK_DEFAULT_MODEL", raising=False)
 
     # Sem chave nem modelo injetado, review_mix_plan retorna erro amigável
     plan, analyses = _make_flawed_plan()
@@ -607,6 +643,12 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     aud_r = client.get("/api/plan/audit")
     assert aud_r.status_code == 200
     assert 0.0 <= aud_r.json()["overall_score"] <= 100.0
+
+    # Modelos fora da Anthropic / Google Gemini retornam HTTP 400 nos endpoints da GUI
+    bad_rev = client.post("/api/plan/review", json={"model_id": "openai/gpt-5"})
+    assert bad_rev.status_code == 400
+    bad_auto = client.post("/api/plan/auto", json={"auto_review": True, "review_model": "openai/gpt-5"})
+    assert bad_auto.status_code == 400
 
     # Revisão LLM via API (background job)
     rev_r = client.post("/api/plan/review", json={"ddsp_steps": 30, "allow_audio_audit": False})

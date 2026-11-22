@@ -64,7 +64,7 @@ export function CreateMixPanel({
   const [addTrackFx, setAddTrackFx] = useState(true);
   const [modelPath, setModelPath] = useState<string | null>(activeModelPath);
   const [autoReview, setAutoReview] = useState(false);
-  const [reviewModel, setReviewModel] = useState<string>(llmHealth?.default_model ?? 'anthropic/claude-sonnet-4.5');
+  const [reviewModel, setReviewModel] = useState<string>(llmHealth?.default_model ?? 'anthropic/claude-sonnet-5.5');
   const [reviewApiKey, setReviewApiKey] = useState('');
   const [reviewInstructions, setReviewInstructions] = useState('');
   const [editing, setEditing] = useState(false);
@@ -77,6 +77,7 @@ export function CreateMixPanel({
   const reviewReady = !autoReview || Boolean(llmHealth?.configured || reviewApiKey.trim().length > 0);
   const canCreate = trackCount >= 2 && !isBusy && reviewReady;
   const llmAvailable = llmHealth?.available ?? false;
+  const selectedReviewNote = llmHealth?.suggested_models.find((m) => m.id === reviewModel)?.note;
 
   const submit = () => {
     onSubmit({
@@ -365,6 +366,9 @@ export function CreateMixPanel({
                       </option>
                     ))}
                   </select>
+                  {selectedReviewNote && (
+                    <p className="text-xs text-subtle">{selectedReviewNote}</p>
+                  )}
                   {!llmHealth?.configured && (
                     <input
                       type="password"

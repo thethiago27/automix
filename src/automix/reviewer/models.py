@@ -11,39 +11,62 @@ import pydantic
 from ..domain import MixPlan
 
 # Modelo padrão roteado automaticamente pelo Vercel AI Gateway (ai.get_model)
-DEFAULT_REVIEW_MODEL = "anthropic/claude-sonnet-4.5"
+DEFAULT_REVIEW_MODEL = "anthropic/claude-sonnet-5.5"
+
+# Somente provedores Anthropic e Google Gemini são permitidos no revisor
+ALLOWED_MODEL_PREFIXES: tuple[str, ...] = ("anthropic/", "google/gemini-")
+
+
+def is_allowed_review_model(model_id: str) -> bool:
+    """Retorna True apenas para IDs da Anthropic (`anthropic/...`) ou Google Gemini (`google/gemini-...`)."""
+    clean = model_id.strip()
+    if clean.lower().startswith("gateway:"):
+        clean = clean.split(":", 1)[1].strip()
+    lower = clean.lower()
+    return any(lower.startswith(prefix) and len(lower) > len(prefix) for prefix in ALLOWED_MODEL_PREFIXES)
+
 
 # Modelos curados disponíveis no Vercel AI Gateway (exibidos na GUI e ajuda da CLI)
 SUGGESTED_GATEWAY_MODELS: tuple[dict[str, str], ...] = (
     {
-        "id": "anthropic/claude-sonnet-4.5",
-        "label": "Claude Sonnet 4.5 (Anthropic)",
-        "note": "Equilíbrio ideal de raciocínio musical, precisão de ferramentas e velocidade",
+        "id": "anthropic/claude-sonnet-5.5",
+        "label": "Claude Sonnet 5.5 (Anthropic)",
+        "note": "Equilíbrio ideal entre raciocínio musical, precisão de ferramentas e velocidade",
     },
     {
-        "id": "anthropic/claude-opus-4.1",
-        "label": "Claude Opus 4.1 (Anthropic)",
-        "note": "Máxima profundidade analítica para sets complexos",
+        "id": "anthropic/claude-opus-5.5",
+        "label": "Claude Opus 5.5 (Anthropic)",
+        "note": "Alta profundidade analítica para revisões agênticas longas e sets complexos",
     },
     {
-        "id": "openai/gpt-5",
-        "label": "GPT-5 (OpenAI)",
-        "note": "Alta precisão em engenharia de áudio e otimização estruturada",
+        "id": "anthropic/claude-fable-5.2",
+        "label": "Claude Fable 5.2 (Anthropic)",
+        "note": "Máximo poder de raciocínio adaptativo para diagnósticos e correções exigentes",
     },
     {
-        "id": "openai/gpt-4o",
-        "label": "GPT-4o (OpenAI)",
-        "note": "Rápido e multimodal (ótimo com folha diagnóstica PNG)",
+        "id": "anthropic/claude-haiku-5.5",
+        "label": "Claude Haiku 5.5 (Anthropic)",
+        "note": "Revisão ultrarrápida e muito econômica com raciocínio adaptativo",
     },
     {
-        "id": "google/gemini-2.5-pro",
-        "label": "Gemini 2.5 Pro (Google)",
-        "note": "Excelente contexto longo e inspeção visual espectral",
+        "id": "google/gemini-4-neon",
+        "label": "Gemini 4 Neon (Google)",
+        "note": "Raciocínio multimodal de ponta com baixa latência e ótima inspeção visual espectral",
     },
     {
-        "id": "google/gemini-2.5-flash",
-        "label": "Gemini 2.5 Flash (Google)",
-        "note": "Revisão ultrarrápida com baixo custo via AI Gateway",
+        "id": "google/gemini-4-carbon",
+        "label": "Gemini 4 Carbon (Google)",
+        "note": "Raciocínio profundo para revisões multi-etapas e planejamento de longo horizonte",
+    },
+    {
+        "id": "google/gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen (Google)",
+        "note": "Rápido e ágil da geração Gemini 4 para revisões multimodais no dia a dia",
+    },
+    {
+        "id": "google/gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash (Google)",
+        "note": "Alta eficiência e baixo custo com excelente uso de ferramentas e visão espectral",
     },
 )
 

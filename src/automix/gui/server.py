@@ -78,6 +78,7 @@ from ..reviewer import (
     audit_mix_plan,
     get_gateway_status,
     record_review_for_training,
+    resolve_model_id,
     review_mix_plan,
     reviewed_transitions_from_result,
 )
@@ -1095,6 +1096,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 detail="Adicione pelo menos 2 músicas para criar um mix.",
             )
 
+        if req.auto_review and req.review_model:
+            try:
+                resolve_model_id(req.review_model)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         def _run(job: Job) -> dict[str, Any]:
             studio.jobs.update(
                 job,
@@ -1234,6 +1241,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         A revisão trabalha sobre uma cópia do plano na versão lida agora; no fim, só aplica se o plano
         ainda está nessa versão (`_finish_review`).
         """
+        if req.model_id:
+            try:
+                resolve_model_id(req.model_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         with studio._lock:
             _require_if_match(if_match)
             plan, base_version = studio.snapshot_plan()

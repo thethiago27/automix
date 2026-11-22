@@ -27,6 +27,20 @@ interface ReviewModalProps {
   }) => void;
 }
 
+const DEFAULT_REVIEW_MODEL_ID = 'anthropic/claude-sonnet-5.5';
+
+function isAllowedLlmModel(id: string): boolean {
+  let clean = id.trim();
+  if (clean.toLowerCase().startsWith('gateway:')) {
+    clean = clean.slice('gateway:'.length).trim();
+  }
+  const lower = clean.toLowerCase();
+  return (
+    (lower.startsWith('anthropic/') && lower.length > 'anthropic/'.length) ||
+    (lower.startsWith('google/gemini-') && lower.length > 'google/gemini-'.length)
+  );
+}
+
 const VERDICT_LABEL: Record<ReviewReportData['verdict'], { label: string; className: string }> = {
   impeccable: { label: 'Impecável', className: 'text-ok' },
   improved: { label: 'Melhorado', className: 'text-accent' },
@@ -46,7 +60,7 @@ export function ReviewModal({
   onRunReview,
 }: ReviewModalProps) {
   const [pendingAction, setPendingAction] = useState<'apply' | 'discard' | null>(null);
-  const defaultModel = llmHealth?.default_model ?? 'anthropic/claude-sonnet-4.5';
+  const defaultModel = llmHealth?.default_model ?? DEFAULT_REVIEW_MODEL_ID;
   const [modelId, setModelId] = useState(defaultModel);
   const [customModel, setCustomModel] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -73,7 +87,7 @@ export function ReviewModal({
 
   useEffect(() => {
     if (open) {
-      setModelId(llmHealth?.default_model ?? 'anthropic/claude-sonnet-4.5');
+      setModelId(llmHealth?.default_model ?? DEFAULT_REVIEW_MODEL_ID);
       void refreshAudit();
     }
   }, [open, llmHealth?.default_model, lastReview]);
@@ -90,7 +104,11 @@ export function ReviewModal({
   if (!open) return null;
 
   const isConfigured = Boolean(llmHealth?.configured || apiKey.trim().length > 0);
-  const activeModel = modelId === '__custom__' ? customModel.trim() || defaultModel : modelId;
+  const suggestedModels = llmHealth?.suggested_models ?? [];
+  const selectedModel = suggestedModels.find((m) => m.id === modelId);
+  const customTrimmed = customModel.trim();
+  const customModelInvalid = modelId === '__custom__' && customTrimmed.length > 0 && !isAllowedLlmModel(customTrimmed);
+  const activeModel = modelId === '__custom__' ? customTrimmed || defaultModel : modelId;
   const verdict = lastReview ? VERDICT_LABEL[lastReview.verdict] : null;
   const envVar = llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY';
   const openIssues = audit ? audit.issues.filter((i) => !i.resolved && i.severity !== 'info').map(toPlainIssue) : [];
@@ -231,22 +249,32 @@ export function ReviewModal({
             <div>
               <FieldLabel htmlFor="review-model">Modelo</FieldLabel>
               <select id="review-model" value={modelId} onChange={(e) => setModelId(e.target.value)} className={inputClass}>
-                {(llmHealth?.suggested_models ?? []).map((m) => (
+                {suggestedModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
                   </option>
                 ))}
-                <option value="__custom__">Outro (provedor/modelo)…</option>
+                <option value="__custom__">Outro (Anthropic ou Google Gemini)…</option>
               </select>
+              {modelId !== '__custom__' && selectedModel?.note && (
+                <p className="mt-1.5 text-xs text-subtle">{selectedModel.note}</p>
+              )}
               {modelId === '__custom__' && (
-                <input
-                  type="text"
-                  value={customModel}
-                  onChange={(e) => setCustomModel(e.target.value)}
-                  placeholder="ex.: anthropic/claude-sonnet-4.5"
-                  aria-label="Modelo personalizado"
-                  className={`${inputClass} mt-2 font-mono-studio`}
-                />
+                <>
+                  <input
+                    type="text"
+                    value={customModel}
+                    onChange={(e) => setCustomModel(e.target.value)}
+                    placeholder="ex.: anthropic/claude-sonnet-5.5 ou google/gemini-4-neon"
+                    aria-label="Modelo personalizado"
+                    className={`${inputClass} mt-2 font-mono-studio`}
+                  />
+                  {customModelInvalid && (
+                    <p className="mt-1.5 text-xs text-warn">
+                      Apenas modelos Anthropic (anthropic/…) ou Google Gemini (google/gemini-…) são permitidos.
+                    </p>
+                  )}
+                </>
               )}
             </div>
 
@@ -362,7 +390,7 @@ export function ReviewModal({
           </Button>
           <Button
             variant="primary"
-            disabled={!isConfigured}
+            disabled={!isConfigured || customModelInvalid}
             loading={isBusy}
             onClick={() => {
               onRunReview({

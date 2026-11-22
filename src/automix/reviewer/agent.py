@@ -33,6 +33,7 @@ from .models import (
     ReviewOptions,
     ReviewResult,
     ReviewVerdictKind,
+    is_allowed_review_model,
 )
 from .session import ReviewSession
 
@@ -87,12 +88,29 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
 
 
 def resolve_model_id(model_id: str | None = None) -> str:
-    """Resolve o identificador do modelo para Vercel AI Gateway (ex.: `anthropic/claude-sonnet-4.5`)."""
+    """Resolve o identificador do modelo para Vercel AI Gateway (ex.: `anthropic/claude-sonnet-5.5`)."""
     if model_id and model_id.strip():
-        return model_id.strip()
-    env_model = os.environ.get("AUTOMIX_REVIEW_MODEL") or os.environ.get("AI_SDK_DEFAULT_MODEL")
-    if env_model and env_model.strip():
-        return env_model.strip()
+        candidate = model_id.strip()
+        if not is_allowed_review_model(candidate):
+            raise ValueError(
+                f"Modelo '{candidate}' não permitido. Use apenas modelos da Anthropic ('anthropic/...') "
+                "ou Google Gemini ('google/gemini-...')."
+            )
+        return candidate
+
+    automix_env = os.environ.get("AUTOMIX_REVIEW_MODEL", "").strip()
+    if automix_env:
+        if not is_allowed_review_model(automix_env):
+            raise ValueError(
+                f"Modelo '{automix_env}' não permitido. Use apenas modelos da Anthropic ('anthropic/...') "
+                "ou Google Gemini ('google/gemini-...')."
+            )
+        return automix_env
+
+    sdk_env = os.environ.get("AI_SDK_DEFAULT_MODEL", "").strip()
+    if sdk_env and is_allowed_review_model(sdk_env):
+        return sdk_env
+
     return DEFAULT_REVIEW_MODEL
 
 
@@ -103,7 +121,7 @@ def resolve_gateway_model(
 ) -> ai.Model:
     """Instancia `ai.Model` roteado pelo Vercel AI Gateway (`ai-sdk-python`).
 
-    Por padrão, `ai.get_model("anthropic/claude-sonnet-4.5")` roteia via Vercel AI Gateway usando
+    Por padrão, `ai.get_model("anthropic/claude-sonnet-5.5")` roteia via Vercel AI Gateway usando
     `AI_GATEWAY_API_KEY` (ou `VERCEL_OIDC_TOKEN` em ambiente Vercel). Quando `api_key` é passada
     explicitamente, cria um `GatewayProvider` dedicado com essa chave sem poluir `os.environ`.
     """
@@ -117,7 +135,10 @@ def resolve_gateway_model(
 
 def get_gateway_status(model_id: str | None = None) -> dict[str, Any]:
     """Retorna status de configuração do Vercel AI Gateway sem expor segredos."""
-    resolved_id = resolve_model_id(model_id)
+    try:
+        resolved_id = resolve_model_id(model_id)
+    except ValueError:
+        resolved_id = DEFAULT_REVIEW_MODEL
     configured = False
     provider_name = "ai-gateway"
     try:

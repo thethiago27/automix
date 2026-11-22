@@ -10,6 +10,7 @@ from .agent import (
 from .audit import audit_mix_plan, audit_rendered_transition, load_plan_analyses
 from .dataset import DEFAULT_MIN_TRANSITION_SCORE, record_review_for_training, reviewed_transitions_from_result
 from .models import (
+    ALLOWED_MODEL_PREFIXES,
     DEFAULT_REVIEW_MODEL,
     PROMPT_STYLE_RULES,
     SUGGESTED_GATEWAY_MODELS,
@@ -22,11 +23,13 @@ from .models import (
     ReviewResult,
     TrackAudit,
     TransitionAudit,
+    is_allowed_review_model,
     style_flag_for,
 )
 from .session import ReviewSession
 
 __all__ = [
+    "ALLOWED_MODEL_PREFIXES",
     "AudioTransitionAudit",
     "AuditIssue",
     "DEFAULT_MIN_TRANSITION_SCORE",
@@ -44,6 +47,7 @@ __all__ = [
     "audit_mix_plan",
     "audit_rendered_transition",
     "get_gateway_status",
+    "is_allowed_review_model",
     "load_plan_analyses",
     "record_review_for_training",
     "resolve_gateway_model",
