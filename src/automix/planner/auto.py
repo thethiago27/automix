@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import (
     BeatCut,
     CreativityLevel,
@@ -222,7 +223,10 @@ class AutoMixPlanner:
         self,
         analyses: list[TrackAnalysis],
         analysis_paths: dict[str, str] | None = None,
+        *,
+        should_cancel: CancelCheck | None = None,
     ) -> MixPlan:
+        """Monta o `MixPlan`. `should_cancel` é conferido a cada transição e a cada passo de DDSP."""
         if not analyses:
             raise ValueError("nenhuma faixa analisada fornecida para planejar o set")
 
@@ -259,6 +263,7 @@ class AutoMixPlanner:
         recent_styles: list[TransitionStyle] = []
 
         for i in range(n - 1):
+            raise_if_cancelled(should_cancel)
             a = ordered[i]
             b = ordered[i + 1]
             t_id_a = f"t{i + 1}"
@@ -298,25 +303,24 @@ class AutoMixPlanner:
                 style, _, init_curves = self._policy_net.predict(ctx)
             else:
                 style = infer_acoustic_style_target(
-                    a.bpm, b.bpm, hm.score, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
+                    a.bpm, b.bpm, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
                     has_loop_out=loop_out_cand is not None,
                 )
                 # Variedade estilística inteligente (no modo club/festival evita 3 viradas seguidas idênticas!)
+                # `eq_blend` é a variante do `bass_swap` padrão (mesma troca de graves, em curva mais suave).
                 if (
                     self.opt.creativity != "subtle"
                     and len(recent_styles) >= 2
                     and recent_styles[-1] == style
                     and recent_styles[-2] == style
+                    and style == "bass_swap"
                 ):
-                    if style == "bass_swap":
-                        if loop_out_cand is not None:
-                            style = "loop_out_blend"
-                        elif cue_dec.energy_jump > 0.08:
-                            style = "riser_drop_swap"
-                        else:
-                            style = "filter_sweep"
-                    elif style == "eq_blend":
-                        style = "filter_sweep" if hm.score >= 0.7 else "echo_out"
+                    if loop_out_cand is not None:
+                        style = "loop_out_blend"
+                    elif cue_dec.energy_jump > 0.08:
+                        style = "riser_drop_swap"
+                    else:
+                        style = "eq_blend"
 
             recent_styles.append(style)
 
@@ -332,6 +336,7 @@ class AutoMixPlanner:
                 camelot_score=hm.score,
                 steps=self.opt.ddsp_steps,
                 init_curves=init_curves,
+                should_cancel=should_cancel,
             )
 
             # Escolha da rampa de andamento

@@ -21,6 +21,7 @@ from automix.ml import (
     build_transition_context,
     decode_mixer_params,
     load_reviewed_transitions,
+    pair_group_key,
     pair_with_analyses,
     rule_style_for_window,
     style_weight_table,
@@ -29,14 +30,25 @@ from automix.ml import (
 )
 from automix.ml.losses import WEIGHT_FIELDS
 from automix.ml.trainer import (
+    MAX_CV_FOLDS,
     MIN_REVIEWED_FOR_VALIDATION,
     MIN_REVIEWED_PAIRS_FOR_VALIDATION,
+    STRETCH_COST_CUT,
+    STRETCH_COST_SHORT,
     _collate_contexts,
+    _fold_train_set,
+    _reviewed_folds,
     _Sample,
+    _split_by_group,
     _split_by_pair,
+    balanced_class_weights,
+    clopper_pearson,
+    infer_acoustic_style_target,
+    stretch_discomfort,
+    transition_stretch_cost,
 )
 from automix.planner import AutoMixPlanner, PlanOptions
-from automix.reviewer import ReviewOptions, review_mix_plan, reviewed_transitions_from_result
+from automix.reviewer import ReviewOptions, review_mix_plan, reviewed_transitions_from_result, style_flag_for
 from tests.test_reviewer import (
     _assistant_tool_msg,
     _make_flawed_plan,
@@ -103,14 +115,8 @@ def test_rule_style_reproduces_planner_choice_without_model() -> None:
     seen: set[str] = set()
     for tr in plan.transitions:
         ea, eb = entries[tr.from_id], entries[tr.to_id]
-        hm = harmonic_compatibility(
-            MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones),
-            MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones),
-            allow_pitch_shift=False,
-        )
         rule = rule_style_for_window(
-            by_file[ea.file], by_file[eb.file], ea.cue_out, eb.cue_in, tr.beats,
-            bpm_a=ea.bpm, bpm_b=eb.bpm, camelot_score=hm.score,
+            by_file[ea.file], by_file[eb.file], ea.cue_out, eb.cue_in, tr.beats, bpm_a=ea.bpm, bpm_b=eb.bpm,
         )
         assert rule == tr.style
         seen.add(tr.style)
@@ -233,7 +239,7 @@ def _reviewed_against_rule(library: list[TrackAnalysis], n: int) -> list[Reviewe
     assert n <= len(windows)
     out: list[ReviewedTransition] = []
     for cue_out, cue_in, beats in windows[:n]:
-        rule = rule_style_for_window(a, c, cue_out, cue_in, beats, bpm_a=a.bpm, bpm_b=c.bpm, camelot_score=0.9)
+        rule = rule_style_for_window(a, c, cue_out, cue_in, beats, bpm_a=a.bpm, bpm_b=c.bpm)
         label = "drop_swap" if rule != "drop_swap" else "eq_blend"
         out.append(ReviewedTransition(
             file_a=a.file, file_b=c.file, cue_out_a=cue_out, cue_in_b=cue_in, beats=beats,
@@ -253,7 +259,7 @@ def _reviewed_by_harmony(library: list[TrackAnalysis]) -> list[ReviewedTransitio
         for k, (cue_out, cue_in, beats) in enumerate([(48, 0, 16), (52, 4, 8), (56, 8, 16), (60, 0, 8)]):
             camelot = 0.95 if k % 2 == 0 else 0.30
             style = "eq_blend" if camelot > 0.5 else "echo_out"
-            rule = rule_style_for_window(x, y, cue_out, cue_in, beats, bpm_a=x.bpm, bpm_b=y.bpm, camelot_score=camelot)
+            rule = rule_style_for_window(x, y, cue_out, cue_in, beats, bpm_a=x.bpm, bpm_b=y.bpm)
             out.append(ReviewedTransition(
                 file_a=x.file, file_b=y.file, cue_out_a=cue_out, cue_in_b=cue_in, beats=beats,
                 bpm_a=x.bpm, bpm_b=y.bpm, camelot_score=camelot, style=style, original_style=rule, score_after=90.0,
@@ -277,30 +283,69 @@ def test_training_learns_from_reviewed_transitions_on_unseen_song_pairs(tmp_path
     assert report.reviewed_val_pairs == 2 and report.reviewed_val_examples == 16
     assert report.val_style_accuracy is not None and report.val_loss is not None
     assert report.reviewed_val_net_agreement is not None and report.reviewed_val_rule_agreement is not None
+    assert report.reviewed_val_scheme == "holdout" and report.reviewed_val_folds == 1
     assert report.reviewed_val_net_agreement >= 0.75
     assert report.reviewed_val_net_agreement > report.reviewed_val_rule_agreement
-    assert report.final_loss < report.initial_loss
+    assert report.epoch_selection == "reviewed" and report.best_epoch is not None
+    assert report.epochs == report.best_epoch <= report.max_epochs == 30
 
     meta = torch.load(ckpt, weights_only=True)["metadata"]
     assert meta["reviewed_examples"] == 48
     assert meta["reviewed_val_pairs"] == 2
     assert meta["reviewed_val_net_agreement"] == report.reviewed_val_net_agreement
+    assert meta["best_epoch"] == report.best_epoch and meta["reviewed_val_scheme"] == "holdout"
     TransitionPolicyNet.load_checkpoint(ckpt)
 
 
-def test_few_reviewed_transitions_all_go_to_training_without_comparison() -> None:
+def test_reviewed_transitions_of_a_single_pair_have_no_comparison() -> None:
     library = _library()
-    few = _reviewed_against_rule(library, MIN_REVIEWED_FOR_VALIDATION - 1)
+    few = _reviewed_against_rule(library, MIN_REVIEWED_FOR_VALIDATION - 1)  # todas do par (a, c)
     _, report = train_policy_net(
         library, epochs=2, n_pairs=16, batch_size=8, device="cpu", reviewed_examples=few,
     )
     assert report.reviewed_examples == len(few)
-    assert report.reviewed_val_examples == 0
+    assert report.reviewed_val_examples == 0 and report.reviewed_val_scheme is None
     assert report.reviewed_val_net_agreement is None and report.reviewed_val_rule_agreement is None
-    assert report.notes and str(MIN_REVIEWED_FOR_VALIDATION) in report.notes[0]
+    assert report.notes and "2 pares" in report.notes[0]
 
     _, plain = train_policy_net(library, epochs=2, n_pairs=16, batch_size=8, device="cpu")
     assert plain.reviewed_examples == 0 and not plain.notes
+
+
+def test_few_reviewed_transitions_are_measured_leaving_one_pair_out() -> None:
+    """Abaixo do mínimo para um conjunto de teste separado, cada par fica fora do treino da sua dobra."""
+    library = _library()
+    a, b, c, _ = library
+    windows = [(52, 0, 8), (56, 4, 8), (60, 8, 8)]
+    reviewed = [
+        ReviewedTransition(
+            file_a=x.file, file_b=y.file, cue_out_a=co, cue_in_b=ci, beats=bt, bpm_a=x.bpm, bpm_b=y.bpm,
+            camelot_score=0.9, style="echo_out", original_style="bass_swap", score_after=90.0,
+            flags_recorded=True,
+        )
+        for x, y in ((a, c), (c, b), (b, a))
+        for co, ci, bt in windows
+    ]
+    assert len(reviewed) < MIN_REVIEWED_FOR_VALIDATION
+    _, report = train_policy_net(
+        library, epochs=4, n_pairs=24, batch_size=8, device="cpu", reviewed_examples=reviewed,
+    )
+    assert report.reviewed_val_scheme == "leave_one_pair_out"
+    assert report.reviewed_val_folds == 3 and report.reviewed_val_pairs == 3
+    assert report.reviewed_val_examples == len(reviewed)
+    assert report.reviewed_val_net_agreement is not None and report.reviewed_val_rule_agreement is not None
+    # Acordo pareado nas mesmas transições + intervalo exato
+    assert (
+        report.reviewed_val_both + report.reviewed_val_net_only + report.reviewed_val_rule_only
+        + report.reviewed_val_neither
+    ) == len(reviewed)
+    lo, hi = report.reviewed_val_net_ci
+    assert 0.0 <= lo <= report.reviewed_val_net_agreement <= hi <= 1.0
+    # Rodadas escolhidas pela menor perda média nas dobras; o modelo salvo treina por esse número
+    assert report.epoch_selection == "reviewed"
+    assert 1 <= report.best_epoch <= 4 and report.epochs == report.best_epoch
+    assert len(report.selection_curve) == 4
+    assert report.best_epoch == 1 + min(range(4), key=lambda i: report.selection_curve[i])
 
 
 def test_validation_split_never_shares_a_song_pair_with_training() -> None:
@@ -364,3 +409,160 @@ def test_planner_marks_whether_style_came_from_the_model(tmp_path: Path) -> None
     train_policy_net(library, output_path=ckpt, epochs=2, n_pairs=16, batch_size=8, device="cpu")
     model_plan = AutoMixPlanner(PlanOptions(ddsp_steps=5, energy_arc="keep_order", model_path=ckpt)).plan(library)
     assert all(tr.metrics["style_from_model"] == 1.0 for tr in model_plan.transitions)
+
+
+# --- Regra fixa: custo de estiramento, sem tonalidade, bass_swap como padrão ---
+
+
+def test_stretch_discomfort_follows_ishizaki_and_cost_models_the_ramp() -> None:
+    assert abs(stretch_discomfort(1.10) - 0.765 * 0.10) < 1e-9  # acelerar 10%
+    assert abs(stretch_discomfort(1 / 1.10) - 0.10) < 1e-9  # desacelerar 10%
+    assert stretch_discomfort(1.0) == 0.0
+    # A rampa leva A até o BPM de B e B começa no BPM de A: uma das duas sempre desacelera pela razão inteira
+    assert abs(transition_stretch_cost(120.0, 132.0) - 0.10) < 1e-9
+    assert transition_stretch_cost(132.0, 120.0) == transition_stretch_cost(120.0, 132.0)
+    # Limites provisórios: os antigos 9% / 16% relidos como estiramento por faixa
+    assert abs(STRETCH_COST_SHORT - 0.09) < 1e-9 and abs(STRETCH_COST_CUT - 0.16) < 1e-9
+
+
+def test_rule_defaults_to_bass_swap_and_ignores_key() -> None:
+    calm = {"vocal_overlap": 0.0, "perc_avg": 0.10, "energy_jump": 0.0}
+    # Faixas pouco percussivas: antes eq_blend/filter_sweep pela tonalidade, agora o padrão é bass_swap
+    assert infer_acoustic_style_target(124.0, 124.0, **calm) == "bass_swap"
+    assert infer_acoustic_style_target(124.0, 124.0 * 1.085, **calm) == "bass_swap"
+    # Estiramento acima do limite curto: nada de blend longo
+    assert infer_acoustic_style_target(124.0, 124.0 * 1.10, **calm) == "filter_sweep"
+    assert infer_acoustic_style_target(124.0, 124.0 * 1.10, 0.4, 0.1, 0.0) == "echo_out"
+    # Acima do limite de corte
+    assert infer_acoustic_style_target(124.0, 124.0 * 1.17, **calm) == "echo_out"
+    assert infer_acoustic_style_target(124.0, 124.0 * 1.17, 0.0, 0.1, 0.3) == "backspin_cut"
+    # B mais lento que A conta como o estiramento real (antes, 124 → 110 era 11,3% e virava blend curto
+    # igual; agora a desaceleração é 12,7%)
+    assert transition_stretch_cost(124.0, 110.0) > (124.0 - 110.0) / 124.0
+    # A regra não recebe mais a compatibilidade harmônica
+    import inspect
+
+    assert "camelot_score" not in inspect.signature(infer_acoustic_style_target).parameters
+    assert "camelot_score" not in inspect.signature(rule_style_for_window).parameters
+
+
+# --- Pesos por classe, intervalo de confiança e separações por par ---
+
+
+def test_balanced_class_weights_use_sample_weights_and_have_mean_one() -> None:
+    labels = [0, 0, 0, 0, 1, 2, 2]
+    weights = [1.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0]
+    w = balanced_class_weights(labels, weights, 5)
+    assert w.shape == (5,)
+    # Inverso da frequência ponderada: classe 0 soma 4, classe 1 soma 4, classe 2 soma 2
+    assert torch.isclose(w[0], w[1]) and torch.isclose(w[2], 2 * w[0])
+    # Classes ausentes ficam com 1,0 e não entram na média
+    assert w[3].item() == 1.0 and w[4].item() == 1.0
+    mean = sum(sw * float(w[y]) for y, sw in zip(labels, weights, strict=True)) / sum(weights)
+    assert abs(mean - 1.0) < 1e-6
+    assert torch.equal(balanced_class_weights([], [], 3), torch.ones(3))
+
+
+def test_clopper_pearson_matches_exact_values() -> None:
+    lo, hi = clopper_pearson(3, 5)
+    assert abs(lo - 0.147) < 1e-3 and abs(hi - 0.947) < 1e-3
+    lo, hi = clopper_pearson(9, 15)
+    assert abs(lo - 0.323) < 1e-3 and abs(hi - 0.837) < 1e-3
+    assert clopper_pearson(0, 4)[0] == 0.0 and clopper_pearson(4, 4)[1] == 1.0
+
+
+def _grouped(groups: dict[str, int]) -> list[_Sample]:
+    a, _, c, _ = _library()
+    ctx = build_transition_context(a.profile, c.profile, 56, 0, 16)
+    return [_Sample(ctx=ctx, label=0, rule_label=0, group=g) for g, n in groups.items() for _ in range(n)]
+
+
+def test_rule_examples_are_split_by_song_pair() -> None:
+    samples = _grouped({f"p{i}": 3 + i for i in range(8)})
+    train, val = _split_by_group(samples, 0.2, random.Random(5))
+    assert val and train and not ({s.group for s in val} & {s.group for s in train})
+    assert len(train) + len(val) == len(samples)
+    one_pair = _grouped({"so": 10})
+    assert _split_by_group(one_pair, 0.2, random.Random(5)) == (one_pair, [])
+    # Os pares da regra usam a mesma chave sem ordem das revisadas
+    assert _example("/x/a.wav", "/x/b.wav").pair_key == pair_group_key("/x/b.wav", "/x/a.wav")
+
+
+def test_reviewed_folds_never_train_on_the_held_out_pair() -> None:
+    reviewed = _grouped({"p1": 3, "p2": 2, "p3": 4})
+    rule = _grouped({"p1": 5, "p2": 5, "outro": 5})
+    scheme, folds = _reviewed_folds(reviewed, 0.2, random.Random(1))
+    assert scheme == "leave_one_pair_out" and len(folds) == 3
+    assert sorted(len(f.val) for f in folds) == [2, 3, 4]
+    for fold in folds:
+        train = _fold_train_set(rule, reviewed, fold)
+        assert not ({s.group for s in train} & fold.held)
+        assert {s.group for s in fold.val} == set(fold.held)
+
+    many = _grouped({f"p{i}": 1 + i % 2 for i in range(MAX_CV_FOLDS + 4)})  # 21 transições, 14 pares
+    scheme, folds = _reviewed_folds(many, 0.2, random.Random(1))
+    assert scheme == "group_kfold" and len(folds) == MAX_CV_FOLDS
+    held = [g for f in folds for g in f.held]
+    assert len(held) == len(set(held)) == MAX_CV_FOLDS + 4  # cada par em exatamente uma dobra
+
+    assert _reviewed_folds(_grouped({"so": 6}), 0.2, random.Random(1)) == (None, [])
+    assert _reviewed_folds(reviewed, 0.0, random.Random(1)) == (None, [])
+
+
+# --- Trocas de estilo forçadas por bandeira da auditoria ---
+
+
+def test_label_origin_and_roundtrip_of_flag_fields(tmp_path: Path) -> None:
+    forced = _example("/a", "/b", style="bass_swap", original_style="eq_blend", flags_recorded=True,
+                      audit_flags=("BASS_CLASH_HIGH", "TEMPO_RAMP_MISMATCH"), style_flag="BASS_CLASH_HIGH")
+    free = _example("/a", "/c", style="echo_out", original_style="bass_swap", flags_recorded=True)
+    old = _example("/a", "/d", style="echo_out", original_style="bass_swap")  # linha v1, sem bandeiras
+    kept = _example("/a", "/e", style="bass_swap", original_style="bass_swap", flags_recorded=True)
+    assert [ex.label_origin for ex in (forced, free, old, kept)] == ["forced", "free", "unknown", "unchanged"]
+
+    path = tmp_path / "r.jsonl"
+    append_reviewed_transitions(path, [forced, free, old])
+    loaded = {ex.file_b: ex for ex in load_reviewed_transitions(path)}
+    assert loaded["/b"] == forced and loaded["/b"].audit_flags == ("BASS_CLASH_HIGH", "TEMPO_RAMP_MISMATCH")
+    assert loaded["/d"].label_origin == "unknown"
+
+
+def test_flag_forced_swaps_stay_out_of_training_unless_asked() -> None:
+    library = _library()
+    a, b, c, _ = library
+    reviewed = [
+        ReviewedTransition(
+            file_a=x.file, file_b=y.file, cue_out_a=56, cue_in_b=0, beats=8, bpm_a=x.bpm, bpm_b=y.bpm,
+            camelot_score=0.9, style="bass_swap", original_style="eq_blend", score_after=90.0,
+            flags_recorded=True, audit_flags=flags, style_flag=style_flag_for("bass_swap", flags),
+        )
+        for x, y, flags in ((a, c, ("BASS_CLASH_HIGH",)), (c, b, ()), (b, a, ("HARMONIC_CLASH",)))
+    ]
+    assert [ex.label_origin for ex in reviewed] == ["forced", "free", "free"]
+    _, report = train_policy_net(library, epochs=2, n_pairs=16, batch_size=8, device="cpu",
+                                 reviewed_examples=reviewed)
+    assert report.reviewed_forced == 1 and report.reviewed_forced_excluded == 1
+    assert report.reviewed_examples == 2 and report.reviewed_free == 2
+    assert any("forçada" in n for n in report.notes)
+
+    _, with_forced = train_policy_net(library, epochs=2, n_pairs=16, batch_size=8, device="cpu",
+                                      reviewed_examples=reviewed, include_flag_forced=True)
+    assert with_forced.reviewed_examples == 3 and with_forced.reviewed_forced_excluded == 0
+
+
+def test_review_records_which_audit_flag_motivated_each_style_swap() -> None:
+    res, _ = _scripted_review()
+    style_changes = [ch for ch in res.changes if ch.tool == "update_transition"]
+    assert style_changes and all(ch.pair is not None and ch.style_before and ch.style_after for ch in style_changes)
+
+    examples = reviewed_transitions_from_result(res)
+    assert examples and all(ex.flags_recorded for ex in examples)
+    for ex in examples:
+        change = next(ch for ch in reversed(style_changes) if ch.style_after == ex.style)
+        assert ex.audit_flags == tuple(change.issue_codes)
+        # A bandeira é a que o protocolo do prompt manda exatamente para o estilo escolhido
+        assert ex.style_flag == style_flag_for(ex.style, ex.audit_flags)
+    # O eq_blend → echo_out da transição com choque harmônico segue o protocolo de HARMONIC_CLASH
+    first = examples[0]
+    assert "HARMONIC_CLASH" in first.audit_flags and first.style_flag == "HARMONIC_CLASH"
+    assert first.label_origin == "forced"

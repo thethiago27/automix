@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import { AlertTriangle, ArrowRight, CheckCircle2, Disc3, Info, Pause, Play, RefreshCw, Repeat, Wand2 } from 'lucide-react';
 import type {
+  AbTestClip,
+  AbTestData,
+  AbVoteResult,
   EffectKind,
   LoopMode,
   MixAuditData,
@@ -11,6 +14,7 @@ import type {
 } from '../types/studio';
 import { issuesFor, LEVEL_LABEL, LEVEL_TEXT_CLASS, type PlainIssue } from '../utils/audit';
 import { EFFECT_META, LOOP_MODE_LABELS, RAMP_LABELS, STEM_MODE_LABELS, TRANSITION_STYLE_META } from '../utils/music';
+import { AbTestPanel } from './AbTestPanel';
 import { CurveEditor, Spectrogram } from './CurveEditor';
 import { Button, CamelotBadge, Disclosure, FieldLabel, Segmented, inputClass } from './ui';
 
@@ -27,6 +31,16 @@ interface TransitionDetailProps {
   onOpenConsole: () => void;
   onUpdateTransition: (idx: number, patch: Record<string, unknown>) => Promise<void>;
   onOptimize: (idx: number, steps: number, style?: TransitionStyle) => Promise<void>;
+  abTest?: AbTestHandlers;
+}
+
+/** Teste de escuta às cegas regra fixa × modelo (ver `AbTestPanel`). */
+export interface AbTestHandlers {
+  hasModel: boolean;
+  isBusy: boolean;
+  onRun: (idx: number) => Promise<AbTestData | null>;
+  onPlay: (slot: 'a' | 'b', clip: AbTestClip, idx: number) => void;
+  onVote: (testId: string, choice: 'a' | 'b' | 'same') => Promise<AbVoteResult | null>;
 }
 
 export function TransitionDetail({
@@ -42,6 +56,7 @@ export function TransitionDetail({
   onOpenConsole,
   onUpdateTransition,
   onOptimize,
+  abTest,
 }: TransitionDetailProps) {
   const [ddspSteps, setDdspSteps] = useState(120);
   const [optimizing, setOptimizing] = useState(false);
@@ -281,6 +296,17 @@ export function TransitionDetail({
           {optimizing ? 'Otimizando…' : 'Otimizar curvas DDSP'}
         </Button>
       </section>
+
+      {abTest && (
+        <AbTestPanel
+          index={index}
+          hasModel={abTest.hasModel}
+          isBusy={abTest.isBusy}
+          onRun={abTest.onRun}
+          onPlay={abTest.onPlay}
+          onVote={abTest.onVote}
+        />
+      )}
 
       {/* Loops & Efeitos na Transição (Loop-Out A / Loop-In B / FX Out / FX In) */}
       <section className="studio-panel rounded-xl p-4 space-y-4">

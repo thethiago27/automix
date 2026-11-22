@@ -363,23 +363,40 @@ def cmd_train(args: argparse.Namespace) -> int:
         lr=args.lr,
         device=args.device,
         reviewed_examples=reviewed,
+        include_flag_forced=args.include_flag_forced,
     )
-    val_txt = "" if report.val_style_accuracy is None else f" (validação: {report.val_style_accuracy * 100:.1f}%)"
+    chosen = (
+        f"{report.epochs} de {report.max_epochs} épocas (escolhidas por {report.epoch_selection})"
+        if report.epoch_selection != "none"
+        else f"{report.epochs} épocas"
+    )
+    val_txt = (
+        ""
+        if report.val_style_accuracy is None
+        else f" | imitação da regra em pares fora do treino: {report.val_style_accuracy * 100:.1f}%"
+    )
     print(
-        f"Treino concluído! Loss: {report.initial_loss:.4f} -> {report.final_loss:.4f} | "
-        f"Acurácia de estilo: {report.style_accuracy * 100:.1f}%{val_txt} | Modelo salvo em: {report.checkpoint_path}"
+        f"Treino concluído! {chosen} | Loss: {report.initial_loss:.4f} -> {report.final_loss:.4f} | "
+        f"Acurácia de estilo (treino): {report.style_accuracy * 100:.1f}%{val_txt} | "
+        f"Modelo salvo em: {report.checkpoint_path}"
     )
-    if report.reviewed_examples or report.reviewed_skipped:
+    if report.reviewed_examples or report.reviewed_skipped or report.reviewed_forced:
         print(
             f"Transições revisadas: {report.reviewed_examples} usadas "
-            f"({report.reviewed_style_changed} com estilo mudado pela IA), {report.reviewed_skipped} descartadas."
+            f"({report.reviewed_style_changed} com estilo mudado pela IA: {report.reviewed_free} livres, "
+            f"{report.reviewed_unknown} de origem desconhecida), {report.reviewed_forced} forçadas por bandeira "
+            f"({report.reviewed_forced_excluded} fora do treino), {report.reviewed_skipped} descartadas."
         )
     if report.reviewed_val_net_agreement is not None and report.reviewed_val_rule_agreement is not None:
+        net_lo, net_hi = report.reviewed_val_net_ci or (0.0, 1.0)
+        rule_lo, rule_hi = report.reviewed_val_rule_ci or (0.0, 1.0)
         print(
-            f"Concordância com a revisão em {report.reviewed_val_examples} transições de teste "
-            f"({report.reviewed_val_pairs} pares de músicas fora do treino): "
-            f"rede {report.reviewed_val_net_agreement * 100:.1f}% | "
-            f"regra fixa {report.reviewed_val_rule_agreement * 100:.1f}%"
+            f"Acordo com a revisão em {report.reviewed_val_examples} transições de "
+            f"{report.reviewed_val_pairs} pares de músicas fora do treino ({report.reviewed_val_scheme}): "
+            f"rede {report.reviewed_val_net_agreement * 100:.1f}% (IC 95% {net_lo * 100:.0f}–{net_hi * 100:.0f}%) | "
+            f"regra fixa {report.reviewed_val_rule_agreement * 100:.1f}% "
+            f"(IC 95% {rule_lo * 100:.0f}–{rule_hi * 100:.0f}%) | só a rede acerta: {report.reviewed_val_net_only}, "
+            f"só a regra: {report.reviewed_val_rule_only}"
         )
     for note in report.notes:
         print(f"  • {note}")
@@ -539,6 +556,8 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--device", default="auto", choices=["auto", "cpu", "mps", "cuda"])
     tr.add_argument("--training-data", metavar="ARQUIVO",
                     help="usa as transições revisadas pela IA guardadas neste .jsonl como exemplos extras")
+    tr.add_argument("--include-flag-forced", action="store_true",
+                    help="usa também as trocas de estilo forçadas por bandeira da auditoria (fora por padrão)")
     tr.add_argument("--no-neural", action="store_true")
     tr.set_defaults(func=cmd_train)
 

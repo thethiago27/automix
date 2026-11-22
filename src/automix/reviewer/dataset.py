@@ -6,6 +6,10 @@ transição (comparando o plano recebido com o plano revisado), nunca a lista de
 
 Quando o estilo original veio da própria rede e a IA não o mudou, a transição fica de fora: seria a rede
 aprendendo com ela mesma. Se a IA trocou o estilo escolhido pela rede, entra (é a correção que interessa).
+
+Para cada troca de estilo fica registrado quais problemas da auditoria estavam abertos naquela transição
+quando a IA fez a troca e qual deles, se algum, tem no prompt do revisor exatamente o estilo escolhido
+(`PROMPT_STYLE_RULES`). Essas trocas "forçadas por bandeira" são separadas das "livres" no treino.
 """
 
 from __future__ import annotations
@@ -16,10 +20,33 @@ from pathlib import Path
 from ..domain import MusicalKey, harmonic_compatibility
 from ..ml import ReviewedTransition, append_reviewed_transitions
 from .audit import _resolve_path
-from .models import ReviewResult
+from .models import ReviewChange, ReviewResult, style_flag_for
 
 # Nota mínima (0..100) da transição no mix revisado para virar exemplo de treino.
 DEFAULT_MIN_TRANSITION_SCORE = 70.0
+
+
+def _style_change_flags(
+    changes: list[ReviewChange],
+    pair: tuple[str, str],
+    final_style: str,
+) -> tuple[tuple[str, ...], str | None]:
+    """Bandeiras abertas quando a IA deixou a transição `pair` no estilo final, e a que manda esse estilo.
+
+    Olha a última mudança de estilo do par que terminou em `final_style` (as revertidas já saíram da lista).
+    Sem mudança de estilo registrada, devolve `((), None)`.
+    """
+    for ch in reversed(changes):
+        if (
+            ch.pair is not None
+            and tuple(ch.pair) == pair
+            and ch.style_after == final_style
+            and ch.style_before is not None
+            and ch.style_before != ch.style_after
+        ):
+            codes = tuple(ch.issue_codes)
+            return codes, style_flag_for(final_style, codes)
+    return (), None
 
 
 def reviewed_transitions_from_result(
@@ -53,6 +80,7 @@ def reviewed_transitions_from_result(
             continue
 
         ea, eb = tracks[tr.from_id], tracks[tr.to_id]
+        flags, style_flag = _style_change_flags(result.changes, pair, tr.style)
         ka = MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones)
         kb = MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones)
         hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
@@ -80,6 +108,9 @@ def reviewed_transitions_from_result(
             review_score_after=float(result.score_after),
             model_id=result.model_id,
             created_at=created_at,
+            audit_flags=flags,
+            style_flag=style_flag,
+            flags_recorded=True,
         ))
     return out
 

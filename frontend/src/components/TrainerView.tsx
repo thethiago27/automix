@@ -1,23 +1,21 @@
 import { useState } from 'react';
 import { Brain, CheckCircle2, Play } from 'lucide-react';
-import type { ModelInfo, TrackSummary, TrainEpochPoint, TrainingDataSummary, TrainReportData } from '../types/studio';
+import type {
+  ListeningSummary,
+  ModelInfo,
+  TrackSummary,
+  TrainEpochPoint,
+  TrainingDataSummary,
+  TrainReportData,
+} from '../types/studio';
 import { Button, Disclosure, FieldLabel, Switch, inputClass } from './ui';
-
-// Mesmos valores de MIN_REVIEWED_FOR_VALIDATION / MIN_REVIEWED_PAIRS_FOR_VALIDATION em src/automix/ml/trainer.py.
-const MIN_REVIEWED_FOR_COMPARISON = 25;
-const MIN_REVIEWED_PAIRS_FOR_COMPARISON = 5;
-// Com poucas transições de teste, uma só já mexe vários pontos: abaixo disso, conta como empate.
-const COMPARISON_MARGIN = 10;
 
 function plural(n: number, one: string, many: string) {
   return `${n} ${n === 1 ? one : many}`;
 }
 
-function comparisonVerdict(net: number, rule: number) {
-  if (net - rule >= COMPARISON_MARGIN)
-    return 'O modelo já escolhe mais parecido com a revisão da IA do que a regra fixa. Use-o no próximo mix.';
-  if (rule - net >= COMPARISON_MARGIN) return 'A regra fixa ainda acerta mais. Revise mais mixes com a IA e treine de novo.';
-  return 'Praticamente empatado com a regra fixa. Mais revisões ajudam o modelo a passar dela.';
+function marginText(ci: [number, number] | null | undefined) {
+  return ci ? `entre ${Math.round(ci[0])}% e ${Math.round(ci[1])}%` : null;
 }
 
 interface TrainerViewProps {
@@ -27,6 +25,7 @@ interface TrainerViewProps {
   history: TrainEpochPoint[];
   lastTrain: TrainReportData | null;
   trainingData: TrainingDataSummary;
+  listening: ListeningSummary | null;
   isTraining: boolean;
   trainProgress: number;
   trainMessage: string;
@@ -39,6 +38,7 @@ interface TrainerViewProps {
     lr: number;
     device: string;
     use_reviewed: boolean;
+    include_flag_forced: boolean;
   }) => Promise<void>;
   onSelectActiveModel: (path: string | null) => void;
 }
@@ -50,6 +50,7 @@ export function TrainerView({
   history,
   lastTrain,
   trainingData,
+  listening,
   isTraining,
   trainProgress,
   trainMessage,
@@ -64,7 +65,10 @@ export function TrainerView({
   const [lr, setLr] = useState(0.002);
   const [device, setDevice] = useState('auto');
   const [useReviewed, setUseReviewed] = useState(true);
+  const [includeForced, setIncludeForced] = useState(false);
   const reviewedCount = trainingData.reviewed_transitions;
+  const forcedCount = trainingData.flag_forced ?? 0;
+  const listeningScore = listening?.model ?? null;
 
   const maxLoss = Math.max(0.5, ...history.map((h) => h.loss));
   const minLoss = Math.min(maxLoss * 0.6, ...history.map((h) => h.loss));
@@ -123,8 +127,12 @@ export function TrainerView({
                 </p>
               ) : useReviewed ? (
                 <p className="text-xs text-muted mt-0.5 leading-snug">
-                  {reviewedCount === 1 ? '1 transição aprovada entra' : `${reviewedCount} transições aprovadas entram`} no treino
-                  {trainingData.style_changed > 0 && `, ${trainingData.style_changed} com o estilo corrigido pela IA`}.
+                  {plural(reviewedCount, 'transição aprovada guardada', 'transições aprovadas guardadas')}
+                  {trainingData.style_changed > 0 && `, ${trainingData.style_changed} com o estilo trocado pela IA`}.
+                  {forcedCount > 0 &&
+                    (includeForced
+                      ? ` As ${forcedCount} trocas que só seguiram uma regra da conferência entram também.`
+                      : ` ${plural(forcedCount, 'troca que só seguiu', 'trocas que só seguiram')} uma regra da conferência ${forcedCount === 1 ? 'fica' : 'ficam'} de fora (veja Avançado).`)}
                 </p>
               ) : (
                 <p className="text-xs text-subtle mt-0.5 leading-snug">
@@ -140,6 +148,13 @@ export function TrainerView({
                   onChange={setUseReviewed}
                   label="Aprender com as revisões da IA"
                   hint="As transições aprovadas nas revisões contam mais que os exemplos sorteados."
+                />
+                <Switch
+                  checked={includeForced}
+                  onChange={setIncludeForced}
+                  disabled={!useReviewed}
+                  label="Incluir trocas que só seguiram a conferência"
+                  hint="Quando a conferência aponta um problema, a IA tem uma regra pronta (ex.: graves batendo → troca de graves). Essas trocas repetem a regra, não um gosto, por isso ficam de fora."
                 />
                 <div>
                   <FieldLabel htmlFor="ckpt-name">Nome do arquivo</FieldLabel>
@@ -182,7 +197,16 @@ export function TrainerView({
                 loading={isTraining}
                 disabled={tracks.length === 0}
                 onClick={() =>
-                  void onStartTrain({ output_name: outputName, epochs, n_pairs: nPairs, batch_size: batchSize, lr, device, use_reviewed: useReviewed })
+                  void onStartTrain({
+                    output_name: outputName,
+                    epochs,
+                    n_pairs: nPairs,
+                    batch_size: batchSize,
+                    lr,
+                    device,
+                    use_reviewed: useReviewed,
+                    include_flag_forced: includeForced,
+                  })
                 }
                 icon={<Play className="w-4 h-4 fill-current" />}
               >
@@ -241,8 +265,8 @@ export function TrainerView({
                   <>
                     <p className="text-[13px] text-muted max-w-[60ch]">
                       Em {plural(lastTrain.reviewed_val_examples, 'transição revisada', 'transições revisadas')} de{' '}
-                      {plural(lastTrain.reviewed_val_pairs, 'par de músicas', 'pares de músicas')} que o modelo não viu no
-                      treino, quantas vezes cada um escolheu o mesmo estilo que a IA:
+                      {plural(lastTrain.reviewed_val_pairs, 'par de músicas', 'pares de músicas')}, cada par testado sem ter
+                      entrado no treino, quantas vezes cada um escolheu o mesmo estilo que a IA:
                     </p>
                     <dl className="grid grid-cols-2 gap-3">
                       <div className="rounded-lg border border-line px-3 py-2.5">
@@ -250,26 +274,41 @@ export function TrainerView({
                         <dd className="text-2xl font-semibold text-fg tabular-nums mt-0.5">
                           {Math.round(lastTrain.reviewed_val_net_agreement)}%
                         </dd>
+                        {marginText(lastTrain.reviewed_val_net_ci) && (
+                          <dd className="text-xs text-subtle tabular-nums mt-0.5">
+                            provável {marginText(lastTrain.reviewed_val_net_ci)}
+                          </dd>
+                        )}
                       </div>
                       <div className="rounded-lg border border-line px-3 py-2.5">
                         <dt className="text-xs text-muted">Regra fixa (sem modelo)</dt>
                         <dd className="text-2xl font-semibold text-muted tabular-nums mt-0.5">
                           {Math.round(lastTrain.reviewed_val_rule_agreement)}%
                         </dd>
+                        {marginText(lastTrain.reviewed_val_rule_ci) && (
+                          <dd className="text-xs text-subtle tabular-nums mt-0.5">
+                            provável {marginText(lastTrain.reviewed_val_rule_ci)}
+                          </dd>
+                        )}
                       </div>
                     </dl>
-                    <p className="text-[13px] text-fg">
-                      {comparisonVerdict(
-                        Math.round(lastTrain.reviewed_val_net_agreement),
-                        Math.round(lastTrain.reviewed_val_rule_agreement)
-                      )}
+                    {(lastTrain.reviewed_val_net_only !== undefined || lastTrain.reviewed_val_rule_only !== undefined) && (
+                      <p className="text-xs text-muted tabular-nums">
+                        Nas mesmas transições: só o modelo acertou {lastTrain.reviewed_val_net_only ?? 0}, só a regra{' '}
+                        {lastTrain.reviewed_val_rule_only ?? 0}, os dois {lastTrain.reviewed_val_both ?? 0}, nenhum{' '}
+                        {lastTrain.reviewed_val_neither ?? 0}.
+                      </p>
+                    )}
+                    <p className="text-[13px] text-fg max-w-[60ch]">
+                      Com poucas revisões a margem é larga e a IA segue as regras do próprio sistema, então esse número
+                      é só uma indicação. Para decidir se usa o modelo, compare às cegas na tela de cada transição.
                     </p>
                   </>
                 ) : lastTrain.reviewed_examples > 0 ? (
                   <p className="text-[13px] text-muted max-w-[60ch]">
-                    Aprendeu com {plural(lastTrain.reviewed_examples, 'transição revisada', 'transições revisadas')} pela IA. Com{' '}
-                    {MIN_REVIEWED_FOR_COMPARISON} ou mais, de pelo menos {MIN_REVIEWED_PAIRS_FOR_COMPARISON} pares de músicas
-                    diferentes, aparece aqui se o modelo já escolhe melhor que a regra fixa.
+                    Aprendeu com {plural(lastTrain.reviewed_examples, 'transição revisada', 'transições revisadas')} pela IA,
+                    todas do mesmo par de músicas. Com revisões de pelo menos 2 pares diferentes, aparece aqui quanto o modelo
+                    concorda com a IA em pares que não viu no treino.
                   </p>
                 ) : (
                   <p className="text-[13px] text-muted max-w-[60ch]">
@@ -277,9 +316,31 @@ export function TrainerView({
                     mixes com a IA para ele aprender além dela.
                   </p>
                 )}
+                {listeningScore && listeningScore.total > 0 && (
+                  <p className="text-[13px] text-fg tabular-nums">
+                    Testes de escuta com o modelo em uso: modelo {listeningScore.net_wins}, regra fixa{' '}
+                    {listeningScore.rule_wins}, empates {listeningScore.ties}.
+                  </p>
+                )}
+                {(lastTrain.reviewed_forced_excluded ?? 0) > 0 && (
+                  <p className="text-xs text-subtle">
+                    {plural(lastTrain.reviewed_forced_excluded ?? 0, 'troca que só seguiu', 'trocas que só seguiram')} uma
+                    regra da conferência {lastTrain.reviewed_forced_excluded === 1 ? 'ficou' : 'ficaram'} fora deste treino.
+                  </p>
+                )}
+                {lastTrain.max_epochs !== undefined && lastTrain.epoch_selection && lastTrain.epoch_selection !== 'none' && (
+                  <p className="text-xs text-subtle tabular-nums">
+                    Rodadas usadas: {lastTrain.epochs} de {lastTrain.max_epochs}, escolhidas pelo menor erro{' '}
+                    {lastTrain.epoch_selection === 'reviewed'
+                      ? 'nas transições revisadas de teste'
+                      : 'nos exemplos de teste'}
+                    .
+                  </p>
+                )}
                 {lastTrain.val_style_accuracy !== null && (
                   <p className="text-xs text-subtle tabular-nums">
-                    Acerto de estilo nos exemplos de teste: {Math.round(lastTrain.val_style_accuracy)}%
+                    Imita a regra fixa em {Math.round(lastTrain.val_style_accuracy)}% dos exemplos sorteados de pares de
+                    músicas fora do treino.
                   </p>
                 )}
               </section>

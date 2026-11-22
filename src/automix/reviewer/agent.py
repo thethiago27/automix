@@ -22,6 +22,7 @@ from typing import Any
 import ai
 from ai.types import usage as ai_usage
 
+from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import EFFECT_KINDS, TRANSITION_STYLES, MixPlan, TrackAnalysis
 from ..render import render_diagnostic_sheet, render_mix
 from .audit import load_plan_analyses
@@ -431,8 +432,14 @@ async def review_mix_plan_async(
     model: ai.Model | None = None,
     progress: ProgressCallback | None = None,
     stem_cache_dir: Path | None = None,
+    should_cancel: CancelCheck | None = None,
 ) -> ReviewResult:
-    """Executa a revisão automática completa do `MixPlan` via LLM no Vercel AI Gateway (assíncrono)."""
+    """Executa a revisão automática completa do `MixPlan` via LLM no Vercel AI Gateway (assíncrono).
+
+    `should_cancel` é conferido entre turnos do LLM, a cada passo de DDSP das ferramentas e antes de
+    cada chamada extra ao modelo; cancelada, a revisão levanta `OperationCancelled`. Uma chamada ao LLM
+    já em andamento não é interrompida: o cancelamento vale quando ela volta.
+    """
     opt = options or ReviewOptions()
 
     def _log(msg: str) -> None:
@@ -456,6 +463,7 @@ async def review_mix_plan_async(
         allow_reorder=opt.allow_reorder,
         allow_audio_audit=opt.allow_audio_audit,
         stem_cache_dir=stem_cache_dir,
+        should_cancel=should_cancel,
     )
     _log(
         f"Auditoria inicial: score {session.initial_audit.overall_score:.1f}/100 "
@@ -474,6 +482,7 @@ async def review_mix_plan_async(
 
     # 4. Monta mensagens iniciais (incluindo imagem espectral opcional via ai.file_part)
     user_parts: list[Any] = [_build_initial_prompt(session, opt)]
+    raise_if_cancelled(should_cancel)
     if opt.include_diagnostic_image:
         _log("Renderizando folha diagnóstica espectral PNG para inspeção visual multimodal...")
         png_bytes = await asyncio.to_thread(_render_diagnostic_png_bytes, session.plan, opt.base_dir)
@@ -490,7 +499,7 @@ async def review_mix_plan_async(
     agent = _MixReviewerAgent(
         tools=tools,
         max_turns=opt.max_turns,
-        should_stop=lambda: verdict_box["verdict"] is not None,
+        should_stop=lambda: verdict_box["verdict"] is not None or bool(should_cancel and should_cancel()),
     )
 
     _log(f"Iniciando revisão agêntica com {model_id} via Vercel AI Gateway...")
@@ -510,6 +519,9 @@ async def review_mix_plan_async(
                         _log(f"  ✓ {part.result['summary']}{delta_txt}")
         final_messages = list(stream.messages)
 
+    # As ferramentas transformam exceções em resultados de erro, então um cancelamento pedido durante
+    # um turno só aparece aqui: nada de nova chamada ao LLM (síntese do veredito) depois dele.
+    raise_if_cancelled(should_cancel)
     usage_dict = _accumulate_usage(final_messages)
 
     # 5. Se o agente encerrou sem chamar finalize_review, usa ai.generate(..., output_type=LLMReviewVerdict)
@@ -602,6 +614,7 @@ def review_mix_plan(
     model: ai.Model | None = None,
     progress: ProgressCallback | None = None,
     stem_cache_dir: Path | None = None,
+    should_cancel: CancelCheck | None = None,
 ) -> ReviewResult:
     """Wrapper síncrono de `review_mix_plan_async` seguro tanto fora quanto dentro de event loops."""
     coro = review_mix_plan_async(
@@ -611,6 +624,7 @@ def review_mix_plan(
         model=model,
         progress=progress,
         stem_cache_dir=stem_cache_dir,
+        should_cancel=should_cancel,
     )
     try:
         asyncio.get_running_loop()

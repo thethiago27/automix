@@ -288,6 +288,8 @@ def launch_gui(
         finally:
             server.should_exit = True
             server_thread.join(timeout=2.0)
+            # Tarefas em threads não-daemon: pede o cancelamento e espera cada uma parar num ponto seguro
+            state.jobs.shutdown(timeout=10.0)
         return 0
 
     print(f"AutoMix Studio rodando em {url} (pressione Ctrl+C para encerrar)")
@@ -299,6 +301,7 @@ def launch_gui(
     except KeyboardInterrupt:
         server.should_exit = True
         server_thread.join(timeout=2.0)
+        state.jobs.shutdown(timeout=10.0)
     return 0
 
 

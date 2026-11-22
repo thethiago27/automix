@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, KeyRound, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { AlertTriangle, ArrowRight, KeyRound, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { LlmReviewHealth, MixAuditData, ReviewReportData } from '../types/studio';
+import type { LlmReviewHealth, MixAuditData, PendingReviewData, ReviewReportData } from '../types/studio';
 import { toPlainIssue } from '../utils/audit';
 import { IssueList } from './TransitionDetail';
 import { Button, Disclosure, FieldLabel, IconButton, Switch, inputClass } from './ui';
@@ -11,6 +11,9 @@ interface ReviewModalProps {
   isBusy: boolean;
   llmHealth: LlmReviewHealth | undefined;
   lastReview: ReviewReportData | null;
+  pendingReview?: PendingReviewData | null;
+  onApplyPending?: (overwrite: boolean) => Promise<void>;
+  onDiscardPending?: () => Promise<void>;
   onClose: () => void;
   onRunReview: (opts: {
     model_id: string | null;
@@ -31,7 +34,18 @@ const VERDICT_LABEL: Record<ReviewReportData['verdict'], { label: string; classN
   needs_attention: { label: 'Precisa de atenção', className: 'text-warn' },
 };
 
-export function ReviewModal({ open, isBusy, llmHealth, lastReview, onClose, onRunReview }: ReviewModalProps) {
+export function ReviewModal({
+  open,
+  isBusy,
+  llmHealth,
+  lastReview,
+  pendingReview,
+  onApplyPending,
+  onDiscardPending,
+  onClose,
+  onRunReview,
+}: ReviewModalProps) {
+  const [pendingAction, setPendingAction] = useState<'apply' | 'discard' | null>(null);
   const defaultModel = llmHealth?.default_model ?? 'anthropic/claude-sonnet-4.5';
   const [modelId, setModelId] = useState(defaultModel);
   const [customModel, setCustomModel] = useState('');
@@ -106,6 +120,67 @@ export function ReviewModal({ open, isBusy, llmHealth, lastReview, onClose, onRu
         </div>
 
         <div className="p-5 space-y-6 overflow-y-auto flex-1">
+          {/* Revisão guardada sem aplicar: terminou depois que o mix mudou */}
+          {pendingReview && (
+            <section aria-labelledby="review-pending" className="rounded-lg border border-warn/40 bg-warn/5 p-4 space-y-3">
+              <h3 id="review-pending" className="text-[13px] font-semibold text-fg flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-warn" aria-hidden />
+                Revisão guardada sem aplicar
+              </h3>
+              <p className="text-[13px] text-muted">
+                A IA terminou depois que o mix mudou, então nada foi sobrescrito. A revisão levaria a nota de{' '}
+                <span className="tabular-nums text-fg">{Math.round(pendingReview.review.score_before)}</span> para{' '}
+                <span className="tabular-nums text-fg">{Math.round(pendingReview.review.score_after)}</span>.
+              </p>
+              {pendingReview.user_changes.length > 0 ? (
+                <div>
+                  <p className="text-xs text-muted mb-1">O que mudou no mix depois que a revisão começou:</p>
+                  <ul className="list-disc pl-5 space-y-0.5 text-xs text-fg max-h-32 overflow-y-auto">
+                    {pendingReview.user_changes.map((c) => (
+                      <li key={c}>{c}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-xs text-muted">O mix voltou a ficar igual ao que a IA revisou: dá para usar a revisão sem perder nada.</p>
+              )}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={pendingAction === 'apply'}
+                  disabled={isBusy || pendingAction !== null}
+                  onClick={async () => {
+                    setPendingAction('apply');
+                    try {
+                      await onApplyPending?.(pendingReview.user_changes.length > 0);
+                    } finally {
+                      setPendingAction(null);
+                    }
+                  }}
+                >
+                  {pendingReview.user_changes.length > 0 ? 'Usar a revisão e descartar essas mudanças' : 'Usar a revisão'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={pendingAction === 'discard'}
+                  disabled={pendingAction !== null}
+                  onClick={async () => {
+                    setPendingAction('discard');
+                    try {
+                      await onDiscardPending?.();
+                    } finally {
+                      setPendingAction(null);
+                    }
+                  }}
+                >
+                  Manter o mix como está
+                </Button>
+              </div>
+            </section>
+          )}
+
           {/* Situação atual */}
           <section aria-labelledby="review-now">
             <div className="flex items-center justify-between gap-2 mb-2">

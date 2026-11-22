@@ -149,13 +149,71 @@ def test_job_failure_explains_known_errors() -> None:
 
 
 def test_train_done_explains_comparison_with_review_in_plain_words() -> None:
-    compared = messages.train_done(55.0, reviewed_examples=24, net_agreement_pct=80.0, rule_agreement_pct=60.0)
+    compared = messages.train_done(
+        55.0, reviewed_examples=24, net_agreement_pct=80.0, rule_agreement_pct=60.0, net_ci_pct=[44.4, 97.5],
+    )
     assert compared == (
-        "Modelo treinado: escolhe o mesmo estilo que a revisão da IA em 80% "
-        "das transições de teste (a regra fixa escolhe em 60%)"
+        "Modelo treinado: escolhe o mesmo estilo que a revisão da IA em 80% (margem: 44–98%) "
+        "das transições de teste; a regra fixa, em 60%"
     )
     few = messages.train_done(71.4, reviewed_examples=1)
-    assert few == "Modelo treinado com 1 transição revisada pela IA: acerta o estilo em 71% dos exemplos"
-    assert messages.train_done(90.0) == "Modelo treinado: acerta o estilo em 90% dos exemplos"
+    assert few == "Modelo treinado com 1 transição revisada pela IA"
+    # Sem revisadas, o número de teste mede só quanto a rede imita a regra fixa
+    assert messages.train_done(90.0) == "Modelo treinado: imita a regra fixa em 90% dos exemplos de teste"
+    assert messages.train_done(None) == "Modelo treinado"
     for text in (compared, few):
+        _assert_plain(text)
+
+
+def test_cancel_and_conflict_messages_are_plain() -> None:
+    for kind in ("analyze", "auto_plan", "review", "render", "train", "ab_test", "desconhecido"):
+        _assert_plain(messages.job_cancelled(kind))
+    assert messages.job_cancelled("auto_plan", {"plan_created": True}) == "Mix criado; a revisão com IA foi cancelada."
+    for text in (
+        messages.review_conflict(2),
+        messages.PLAN_STALE_412,
+        messages.PLAN_CHANGED_409,
+        messages.PENDING_REVIEW_CONFLICT_409,
+        messages.AB_TEST_SAME_STYLE,
+        *(messages.ab_test_step(i) for i in range(4)),
+    ):
+        _assert_plain(text)
+    # O progresso do teste às cegas nunca diz qual versão é a regra e qual é o modelo
+    assert all("regra" not in messages.ab_test_step(i) for i in (2, 3))
+
+
+def test_describe_plan_changes_is_keyed_by_track_and_pair() -> None:
+    import dataclasses
+
+    base = MixPlan(
+        tracks=[
+            TrackEntry(id="a", file="/lib/a.wav", bpm=124.0, key="8A", lufs=-14.0, cue_in=4, cue_out=40),
+            TrackEntry(id="b", file="/lib/b.wav", bpm=124.0, key="8A", lufs=-14.0, cue_in=8, cue_out=40),
+        ],
+        transitions=[TransitionSpec(from_id="a", to_id="b", style="bass_swap", beats=16)],
+        master=MasterConfig(),
+    )
+    t0 = base.tracks[0]
+    tr0 = base.transitions[0]
+    edited = dataclasses.replace(
+        base,
+        tracks=[dataclasses.replace(t0, cue_in=t0.cue_in + 4), *base.tracks[1:]],
+        transitions=[dataclasses.replace(tr0, style="echo_out", beats=8)],
+    )
+    changes = messages.describe_plan_changes(base, edited)
+    assert any("ponto de entrada" in c for c in changes)
+    assert any("Saída com eco" in c for c in changes) and any("8 batidas" in c for c in changes)
+    assert messages.describe_plan_changes(base, base) == []
+    other = dataclasses.replace(
+        base,
+        tracks=[TrackEntry(id="z", file="/x/z.wav", bpm=120.0, key="8A", lufs=-14.0, cue_in=0, cue_out=64)],
+        transitions=[],
+    )
+    assert messages.describe_plan_changes(base, other) == [messages.MIX_REPLACED]
+    # Mix novo com os mesmos ids (t1…tN por posição) mas outras músicas também é um mix trocado
+    same_ids = dataclasses.replace(
+        base, tracks=[dataclasses.replace(base.tracks[0], file="/lib/outra.wav"), base.tracks[1]],
+    )
+    assert messages.describe_plan_changes(base, same_ids) == [messages.MIX_REPLACED]
+    for text in changes:
         _assert_plain(text)

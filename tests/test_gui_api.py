@@ -16,7 +16,7 @@ def _wait_job(client: TestClient, job_id: str, timeout: float = 45.0) -> dict:
         resp = client.get(f"/api/jobs/{job_id}")
         assert resp.status_code == 200
         data = resp.json()
-        if data["status"] in ("done", "error"):
+        if data["status"] in ("done", "error", "cancelled"):
             return data
         time.sleep(0.1)
     raise AssertionError(f"Job {job_id} excedeu timeout de {timeout}s")
@@ -203,5 +203,28 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert tr_job["result"]["reviewed_val_net_agreement"] is None
     assert tr_job["result"]["val_style_accuracy"] is not None
     st_after = client.get("/api/state").json()
-    assert st_after["training_data"] == {"reviewed_transitions": 0, "style_changed": 0}
+    assert st_after["training_data"] == {
+        "reviewed_transitions": 0, "style_changed": 0, "flag_forced": 0, "free_changes": 0, "unknown_origin": 0,
+    }
     assert st_after["last_train"]["checkpoint_path"] == tr_job["result"]["checkpoint_path"]
+
+    # 14. Teste de escuta às cegas: regra fixa × modelo recém-treinado, na transição 0
+    ckpt = tr_job["result"]["checkpoint_path"]
+    patch = client.patch(f"/api/projects/{st_after['project']['id']}", json={"active_model_path": ckpt})
+    assert patch.status_code == 200
+    ab = client.post("/api/plan/transitions/0/ab-test")
+    assert ab.status_code == 200
+    ab_job = _wait_job(client, ab.json()["job_id"], timeout=90.0)
+    assert ab_job["status"] == "done", ab_job.get("error")
+    ab_res = ab_job["result"]
+    if ab_res["same_style"]:
+        assert ab_res["style"] in health["styles"]
+    else:
+        assert ab_res["a"]["audio_url"] != ab_res["b"]["audio_url"]
+        # Às cegas: nem a resposta nem os arquivos dizem qual versão é a regra e qual é o modelo
+        assert not ({"rule_style", "net_style", "slots"} & set(ab_res))
+        assert all(w not in ab_res[s]["audio_url"] for s in ("a", "b") for w in ("rule", "net", "regra"))
+        assert client.get(ab_res["a"]["audio_url"]).status_code == 200
+        vote = client.post(f"/api/ab-tests/{ab_res['test_id']}/vote", json={"choice": "same"}).json()
+        assert vote["winner"] == "tie" and {vote["a_is"], vote["b_is"]} == {"rule", "net"}
+        assert client.get("/api/state").json()["listening_tests"]["model"]["ties"] == 1

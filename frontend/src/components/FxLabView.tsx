@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Check, Download, Flame, Play, PlusCircle, Wand2 } from 'lucide-react';
-import { api, getNativeBridge } from '../api/client';
+import { api, getNativeBridge, isPlanConflict } from '../api/client';
 import type { AudioSourceMeta } from '../audio/player';
 import type { EffectKind, FxPreviewData, MixPlanData, TrackSummary, TrackWaveformData } from '../types/studio';
 import { EFFECT_META } from '../utils/music';
@@ -15,6 +15,8 @@ interface FxLabViewProps {
   onSelectTrack: (trackId: string) => void;
   onPlayUrl: (opts: AudioSourceMeta) => void;
   onPlanUpdated: (plan: MixPlanData) => void;
+  /** O mix mudou no servidor (412/409): recarregar o estado. */
+  onPlanConflict?: () => void;
   onToast: (msg: string, kind?: 'ok' | 'err') => void;
 }
 
@@ -61,6 +63,7 @@ export function FxLabView({
   onSelectTrack,
   onPlayUrl,
   onPlanUpdated,
+  onPlanConflict,
   onToast,
 }: FxLabViewProps) {
   const [kind, setKind] = useState<EffectKind>('beat_repeat');
@@ -150,6 +153,7 @@ export function FxLabView({
       onToast(`${meta.title} adicionado ao mix`, 'ok');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Não foi possível adicionar o efeito ao mix', 'err');
+      if (isPlanConflict(err)) onPlanConflict?.();
     }
   };
 

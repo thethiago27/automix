@@ -7,6 +7,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import AutomationCurves, BeatSpectralProfile, TransitionStyle
 from .ddsp_mixer import (
     DecodedCurves,
@@ -118,11 +119,13 @@ def optimize_transition_ddsp(
     steps: int = 120,
     lr: float = 0.06,
     init_curves: AutomationCurves | None = None,
+    should_cancel: CancelCheck | None = None,
 ) -> tuple[AutomationCurves, dict[str, float]]:
     """Otimiza as curvas contínuas de mixagem via gradiente através do DifferentiableDJMixer.
 
     Retorna `(curvas_otimizadas, metricas_auditoria)` incluindo melhoria percentual sobre
-    um crossfade equal-power convencional.
+    um crossfade equal-power convencional. `should_cancel` é conferido a cada passo
+    (levanta `OperationCancelled`).
     """
     ctx = build_transition_context(
         profile_a, profile_b, cue_out_a, cue_in_b, n_beats,
@@ -169,6 +172,7 @@ def optimize_transition_ddsp(
     best_terms: dict[str, float] = {}
 
     for _ in range(steps):
+        raise_if_cancelled(should_cancel)
         opt.zero_grad()
         dec = decode_mixer_params(params, allow_filter=allow_filter)
         mix = mixer(ctx, dec)

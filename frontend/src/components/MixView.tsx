@@ -28,7 +28,7 @@ import type {
 import { issuesFor, LEVEL_TEXT_CLASS, worstLevel } from '../utils/audit';
 import { camelotStyle, energyArcTitle, formatTime, MIX_MODES, TRANSITION_STYLE_META } from '../utils/music';
 import { TrackDetail } from './TrackDetail';
-import { TransitionDetail } from './TransitionDetail';
+import { TransitionDetail, type AbTestHandlers } from './TransitionDetail';
 import { Button, CamelotBadge, EmptyState, IconButton, PlayingBars } from './ui';
 
 interface MixViewProps {
@@ -57,6 +57,7 @@ interface MixViewProps {
   onOpenReview: () => void;
   onGoToExport: () => void;
   onGoToLibrary: () => void;
+  abTest?: AbTestHandlers;
 }
 
 export function MixView({
@@ -85,6 +86,7 @@ export function MixView({
   onOpenReview,
   onGoToExport,
   onGoToLibrary,
+  abTest,
 }: MixViewProps) {
   const [auditioningIdx, setAuditioningIdx] = useState<number | null>(null);
 
@@ -174,6 +176,7 @@ export function MixView({
         onOpenConsole={() => onOpenConsoleWithTransition(sel.index)}
         onUpdateTransition={onUpdateTransition}
         onOptimize={onOptimize}
+        abTest={abTest}
       />
     );
   } else {

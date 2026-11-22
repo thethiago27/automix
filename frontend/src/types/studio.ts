@@ -251,6 +251,10 @@ export interface PlanTransition {
 }
 
 export interface MixPlanData {
+  /** Versão do plano no servidor; sobe a cada mudança. */
+  version: number;
+  /** Validador forte enviado em `If-Match` nas mudanças (412 quando ficou velho). */
+  etag: string;
   plan_path: string | null;
   master: {
     sample_rate: number;
@@ -316,36 +320,117 @@ export interface TrainEpochPoint {
 export interface TrainingDataSummary {
   reviewed_transitions: number;
   style_changed: number;
+  /** Trocas de estilo em que a IA aplicou a regra do prompt para uma bandeira da auditoria. */
+  flag_forced?: number;
+  /** Trocas de estilo sem bandeira que mandasse aquele estilo. */
+  free_changes?: number;
+  /** Trocas de revisões antigas, gravadas antes do registro das bandeiras. */
+  unknown_origin?: number;
+}
+
+/** Placar dos testes de escuta às cegas regra fixa × modelo. */
+export interface ListeningScore {
+  total: number;
+  net_wins: number;
+  rule_wins: number;
+  ties: number;
+}
+
+export interface ListeningSummary {
+  all: ListeningScore;
+  model_path: string | null;
+  model: ListeningScore | null;
+}
+
+export interface AbTestClip {
+  audio_url: string;
+  total_duration_sec: number;
+  transition_start_sec: number;
+  transition_end_sec: number;
+}
+
+/** Resultado da tarefa `ab_test`: duas versões às cegas, ou o aviso de que regra e modelo concordam. */
+export type AbTestData =
+  | { same_style: true; style: TransitionStyle; style_title: string }
+  | {
+      same_style: false;
+      test_id: string;
+      transition_index: number;
+      from_name: string;
+      to_name: string;
+      a: AbTestClip;
+      b: AbTestClip;
+    };
+
+export interface AbVoteResult {
+  winner: 'rule' | 'net' | 'tie';
+  a_is: 'rule' | 'net';
+  b_is: 'rule' | 'net';
+  rule_style: TransitionStyle;
+  net_style: TransitionStyle;
+  rule_style_title: string;
+  net_style_title: string;
+  listening_tests: ListeningSummary;
+}
+
+/** Revisão por IA que terminou com o mix já mudado pelo usuário: guardada sem sobrescrever nada. */
+export interface PendingReviewData {
+  review: ReviewReportData;
+  created_at: number | null;
+  /** O que o usuário mudou depois que a revisão começou (vazio: nada mudou, dá para aplicar direto). */
+  user_changes: string[];
 }
 
 /** Resultado do último treino. Porcentagens de 0 a 100; `null` quando não há exemplos para medir. */
 export interface TrainReportData {
   epochs: number;
+  max_epochs?: number;
+  best_epoch?: number | null;
+  epoch_selection?: 'reviewed' | 'rule_val' | 'none';
   initial_loss: number;
   final_loss: number;
   style_accuracy: number;
   val_loss: number | null;
+  /** Quanto o modelo imita a regra fixa em pares de músicas fora do treino (não mede as revisões). */
   val_style_accuracy: number | null;
+  rule_val_examples?: number;
+  rule_val_pairs?: number;
   reviewed_examples: number;
   reviewed_style_changed: number;
   reviewed_skipped: number;
+  reviewed_forced?: number;
+  reviewed_forced_excluded?: number;
+  reviewed_free?: number;
+  reviewed_unknown?: number;
+  reviewed_val_scheme?: 'leave_one_pair_out' | 'group_kfold' | 'holdout' | null;
+  reviewed_val_folds?: number;
   reviewed_val_examples: number;
   reviewed_val_pairs: number;
   reviewed_val_net_agreement: number | null;
   reviewed_val_rule_agreement: number | null;
+  /** Intervalo de confiança de 95% (Clopper-Pearson), em %. */
+  reviewed_val_net_ci?: [number, number] | null;
+  reviewed_val_rule_ci?: [number, number] | null;
+  reviewed_val_both?: number;
+  reviewed_val_net_only?: number;
+  reviewed_val_rule_only?: number;
+  reviewed_val_neither?: number;
+  class_weights?: Record<string, number>;
   checkpoint_path: string;
 }
 
 export interface JobStatus {
   id: string;
   kind: string;
-  status: 'queued' | 'running' | 'done' | 'error';
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
   progress: number;
   message: string;
   logs: string[];
   extra: Record<string, unknown>;
   result: unknown;
   error: string | null;
+  /** O usuário pediu para cancelar; a tarefa para no próximo ponto seguro. */
+  cancel_requested?: boolean;
 }
 
 export interface LlmModelOption {
@@ -480,12 +565,14 @@ export interface StudioSnapshot {
   plan: MixPlanData | null;
   last_render: RenderResultData | null;
   last_review: ReviewReportData | null;
+  pending_review?: PendingReviewData | null;
   fx_preview: FxPreviewData | null;
   models: ModelInfo[];
   jobs: JobStatus[];
   train_history: TrainEpochPoint[];
   last_train: TrainReportData | null;
   training_data: TrainingDataSummary;
+  listening_tests?: ListeningSummary;
 }
 
 export interface ProjectSnapshotResponse extends StudioSnapshot {

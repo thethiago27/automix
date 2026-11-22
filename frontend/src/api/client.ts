@@ -1,4 +1,5 @@
 import type {
+  AbVoteResult,
   AutomationCurves,
   CamelotMatrixData,
   CreativityLevel,
@@ -10,6 +11,7 @@ import type {
   MixAuditData,
   MixMode,
   MixPlanData,
+  PendingReviewData,
   ProjectSnapshotResponse,
   ProjectSummary,
   ProjectUiState,
@@ -17,6 +19,7 @@ import type {
   StemMode,
   StudioSnapshot,
   TrackWaveformData,
+  ReviewReportData,
   TransitionAudition,
   TransitionStyle,
 } from '../types/studio';
@@ -47,37 +50,66 @@ export function getNativeBridge(): NativeBridgeApi | null {
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  /** Corpo estruturado do erro (ex.: 409 com `user_changes`), quando o servidor manda um. */
+  data: Record<string, unknown> | null;
+  constructor(message: string, status: number, data: Record<string, unknown> | null = null) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+/** 412: o mix mudou desde que a tela foi carregada. 409: mudou enquanto a mudança era calculada. */
+export function isPlanConflict(err: unknown): err is ApiError {
+  return err instanceof ApiError && (err.status === 412 || err.status === 409);
+}
+
+// ETag da última versão do plano que esta tela recebeu. Vai em `If-Match` nas mudanças do plano: se outra
+// coisa (ex.: a revisão da IA) trocou o plano no meio, o servidor recusa com 412 em vez de sobrescrever.
+let planEtag: string | null = null;
+
+function rememberPlan(data: unknown) {
+  if (!data || typeof data !== 'object' || !('plan' in data)) return;
+  const plan = (data as { plan: MixPlanData | null }).plan;
+  if (plan === null) planEtag = null;
+  else if (plan && typeof plan.etag === 'string') planEtag = plan.etag;
+}
+
+async function request<T>(url: string, init?: RequestInit & { ifMatch?: boolean }): Promise<T> {
+  const { ifMatch, ...rest } = init ?? {};
   const res = await fetch(url, {
-    ...init,
+    ...rest,
     headers: {
-      ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
-      ...(init?.headers ?? {}),
+      ...(rest.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...(ifMatch && planEtag ? { 'If-Match': planEtag } : {}),
+      ...(rest.headers ?? {}),
     },
   });
   if (!res.ok) {
     let detail = `Erro HTTP ${res.status}`;
+    let data: Record<string, unknown> | null = null;
     try {
       const err = await res.json();
-      if (err?.detail) detail = typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail);
+      if (typeof err?.detail === 'string') detail = err.detail;
+      else if (err?.detail && typeof err.detail === 'object') {
+        data = err.detail as Record<string, unknown>;
+        detail = typeof data.message === 'string' ? data.message : JSON.stringify(err.detail);
+      }
     } catch {
       // ignore json parse error
     }
-    throw new ApiError(detail, res.status);
+    throw new ApiError(detail, res.status, data);
   }
-  return res.json() as Promise<T>;
+  const body = (await res.json()) as T;
+  rememberPlan(body);
+  return body;
 }
 
 export const api = {
   health: () => request<HealthInfo>('/api/health'),
   state: () => request<StudioSnapshot>('/api/state'),
   job: (id: string) => request<JobStatus>(`/api/jobs/${id}`),
+  cancelJob: (id: string) => request<JobStatus>(`/api/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' }),
 
   listProjects: () =>
     request<{ studio_root: string; active_project_id: string; projects: ProjectSummary[] }>('/api/projects'),
@@ -206,6 +238,7 @@ export const api = {
   }) =>
     request<{ job_id: string }>('/api/plan/review', {
       method: 'POST',
+      ifMatch: true,
       body: JSON.stringify(payload),
     }),
 
@@ -224,6 +257,7 @@ export const api = {
   updateYaml: (yamlText: string) =>
     request<{ plan: MixPlanData }>('/api/plan/yaml', {
       method: 'PUT',
+      ifMatch: true,
       body: JSON.stringify({ yaml_text: yamlText }),
     }),
 
@@ -241,12 +275,14 @@ export const api = {
   ) =>
     request<{ plan: MixPlanData }>(`/api/plan/tracks/${trackIndex}`, {
       method: 'PUT',
+      ifMatch: true,
       body: JSON.stringify(patch),
     }),
 
   reorderPlanTracks: (order: string[]) =>
     request<{ plan: MixPlanData }>('/api/plan/reorder', {
       method: 'POST',
+      ifMatch: true,
       body: JSON.stringify({ order }),
     }),
 
@@ -272,6 +308,7 @@ export const api = {
   ) =>
     request<{ plan: MixPlanData }>(`/api/plan/transitions/${idx}`, {
       method: 'PUT',
+      ifMatch: true,
       body: JSON.stringify(patch),
     }),
 
@@ -280,9 +317,29 @@ export const api = {
       `/api/plan/transitions/${idx}/optimize`,
       {
         method: 'POST',
+        ifMatch: true,
         body: JSON.stringify({ steps, style: style ?? null }),
       }
     ),
+
+  applyPendingReview: (overwrite = false) =>
+    request<{ plan: MixPlanData; review: ReviewReportData; pending_review: null }>('/api/plan/review/pending/apply', {
+      method: 'POST',
+      ifMatch: true,
+      body: JSON.stringify({ overwrite }),
+    }),
+
+  discardPendingReview: () =>
+    request<{ pending_review: PendingReviewData | null }>('/api/plan/review/pending/discard', { method: 'POST' }),
+
+  startAbTest: (idx: number) =>
+    request<{ job_id: string }>(`/api/plan/transitions/${idx}/ab-test`, { method: 'POST' }),
+
+  voteAbTest: (testId: string, choice: 'a' | 'b' | 'same') =>
+    request<AbVoteResult>(`/api/ab-tests/${encodeURIComponent(testId)}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ choice }),
+    }),
 
   auditionTransition: (idx: number) =>
     request<TransitionAudition>(`/api/plan/transitions/${idx}/audition`, {
@@ -298,6 +355,7 @@ export const api = {
   }) =>
     request<{ job_id: string }>('/api/render', {
       method: 'POST',
+      ifMatch: true,
       body: JSON.stringify(payload),
     }),
 
@@ -323,6 +381,7 @@ export const api = {
   }) =>
     request<{ plan: MixPlanData }>('/api/fx/apply-to-plan', {
       method: 'POST',
+      ifMatch: true,
       body: JSON.stringify(payload),
     }),
 
@@ -351,6 +410,7 @@ export const api = {
     lr: number;
     device: string;
     use_reviewed?: boolean;
+    include_flag_forced?: boolean;
   }) =>
     request<{ job_id: string }>('/api/train', {
       method: 'POST',
@@ -358,6 +418,7 @@ export const api = {
     }),
 };
 
+/** Acompanha a tarefa até um estado final: concluída, com erro ou cancelada. */
 export async function pollJob(
   jobId: string,
   onUpdate: (job: JobStatus) => void,
@@ -366,7 +427,7 @@ export async function pollJob(
   for (;;) {
     const job = await api.job(jobId);
     onUpdate(job);
-    if (job.status === 'done' || job.status === 'error') {
+    if (job.status === 'done' || job.status === 'error' || job.status === 'cancelled') {
       return job;
     }
     await new Promise((r) => setTimeout(r, intervalMs));

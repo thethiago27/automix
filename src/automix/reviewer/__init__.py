@@ -11,6 +11,7 @@ from .audit import audit_mix_plan, audit_rendered_transition, load_plan_analyses
 from .dataset import DEFAULT_MIN_TRANSITION_SCORE, record_review_for_training, reviewed_transitions_from_result
 from .models import (
     DEFAULT_REVIEW_MODEL,
+    PROMPT_STYLE_RULES,
     SUGGESTED_GATEWAY_MODELS,
     AudioTransitionAudit,
     AuditIssue,
@@ -21,6 +22,7 @@ from .models import (
     ReviewResult,
     TrackAudit,
     TransitionAudit,
+    style_flag_for,
 )
 from .session import ReviewSession
 
@@ -29,6 +31,7 @@ __all__ = [
     "AuditIssue",
     "DEFAULT_MIN_TRANSITION_SCORE",
     "DEFAULT_REVIEW_MODEL",
+    "PROMPT_STYLE_RULES",
     "LLMReviewVerdict",
     "MixAudit",
     "ReviewChange",
@@ -48,4 +51,5 @@ __all__ = [
     "review_mix_plan",
     "review_mix_plan_async",
     "reviewed_transitions_from_result",
+    "style_flag_for",
 ]

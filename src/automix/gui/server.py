@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import random
 import shutil
 import time
 import urllib.parse
+import uuid
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -13,7 +18,7 @@ import librosa
 import numpy as np
 import torch
 import yaml
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from .. import __version__
 from ..analysis import load_audio
+from ..cancellation import raise_if_cancelled
 from ..domain import (
     CREATIVITY_LEVELS,
     EFFECT_KINDS,
@@ -42,13 +48,15 @@ from ..domain import (
 from ..dsp import apply_track_effects, design_lr4_3band, extract_segment, normalize_loudness, true_peak_limiter
 from ..io import dump_mixplan, load_mixplan, save_mixplan
 from ..ml import (
+    TransitionPolicyNet,
     build_transition_context,
     evaluate_curves,
     load_reviewed_transitions,
     optimize_transition_ddsp,
+    rule_style_for_window,
     train_policy_net,
 )
-from ..planner import AutoMixPlanner, PlanOptions
+from ..planner import AutoMixPlanner, PlanOptions, find_best_loop_out
 from ..render import (
     TimelinePart,
     analyze_or_load,
@@ -69,11 +77,45 @@ from ..reviewer import (
     record_review_for_training,
     review_mix_plan,
 )
-from .messages import format_duration, plural, render_step, review_done, review_step, train_done
+from ..reviewer.session import default_fx_for_style
+from .messages import (
+    AB_TEST_SAME_STYLE,
+    PENDING_REVIEW_CONFLICT_409,
+    PLAN_CHANGED_409,
+    PLAN_STALE_412,
+    STYLE_TITLES,
+    ab_test_step,
+    describe_plan_changes,
+    format_duration,
+    plural,
+    render_step,
+    review_conflict,
+    review_done,
+    review_step,
+    train_done,
+)
 from .projects import is_within, rebase_mixplan_paths
 from .state import _UNSET, AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# Cabeçalho `If-Match` opcional nas mutações do plano (RFC 9110 §13.1.1). Sem ele a mudança é aceita como
+# antes; com um ETag que não é mais o atual, a resposta é 412. O servidor não exige o cabeçalho (sem 428).
+IfMatch = Annotated[str | None, Header(alias="If-Match")]
+
+
+def _if_match_matches(header: str, current_etag: str | None) -> bool:
+    """Avalia `If-Match` com a comparação FORTE: ETags fracos (`W/...`) nunca casam."""
+    value = header.strip()
+    if value == "*":
+        return current_etag is not None
+    if current_etag is None:
+        return False
+    for raw in value.split(","):
+        tag = raw.strip()
+        if tag and not tag.startswith("W/") and tag == current_etag:
+            return True
+    return False
 
 
 # --- Schemas Pydantic ---
@@ -214,6 +256,15 @@ class TrainRequest(BaseModel):
     lr: float = Field(default=2e-3, gt=1e-5, le=1e-1)
     device: str = "auto"
     use_reviewed: bool = True  # usa as transições aprovadas nas revisões por IA como exemplos
+    include_flag_forced: bool = False  # usa também as trocas de estilo forçadas por bandeira da auditoria
+
+
+class ApplyPendingReviewRequest(BaseModel):
+    overwrite: bool = False  # aplica mesmo com mudanças do usuário depois do início da revisão
+
+
+class AbVoteRequest(BaseModel):
+    choice: str  # "a" | "b" | "same"
 
 
 class CreateProjectRequest(BaseModel):
@@ -284,7 +335,7 @@ def _resolve_plan_file(path_str: str, base_dir: Path | None) -> Path:
 
 
 def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
-    plan = state.plan
+    plan, version = state.snapshot_plan()
     if plan is None:
         return None
 
@@ -417,6 +468,8 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
     total_set_sec = sum(t["playable_sec"] for t in track_entries) - sum(tr["duration_sec"] for tr in transitions)
 
     return {
+        "version": version,
+        "etag": StudioState.etag_for(version),
         "plan_path": str(state.plan_path) if state.plan_path else None,
         "master": {
             "sample_rate": plan.master.sample_rate,
@@ -502,10 +555,17 @@ def _compute_mel_matrix(audio: np.ndarray, sr: int, n_mels: int = 56, max_cols: 
 def create_app(state: StudioState | None = None) -> FastAPI:
     studio = state or StudioState()
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        # Encerramento: pede o cancelamento das tarefas e espera cada uma chegar a um ponto seguro
+        studio.jobs.shutdown(timeout=10.0)
+
     app = FastAPI(
         title="AutoMix Studio API",
         version=__version__,
         docs_url="/api/docs",
+        lifespan=_lifespan,
     )
     app.state.studio = studio
 
@@ -528,6 +588,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         added: list[dict[str, Any]] = []
         total = len(paths)
         for idx, p in enumerate(paths):
+            if job.should_cancel():
+                studio.save_project()  # as músicas já analisadas ficam gravadas no projeto
+                raise_if_cancelled(job.should_cancel)
             studio.jobs.update(
                 job,
                 progress=idx / max(1, total) * 0.92,
@@ -557,6 +620,112 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         studio.jobs.update(job, message=plural(len(added), "música analisada", "músicas analisadas"))
         return {"tracks": added}
 
+    # --- Concorrência: validador do plano (ETag / If-Match) e compare-and-set ---
+
+    def _require_if_match(if_match: str | None) -> None:
+        """412 quando o cliente manda `If-Match` com um ETag do plano que não é mais o atual."""
+        if if_match is not None and not _if_match_matches(if_match, studio.plan_etag()):
+            raise HTTPException(status_code=412, detail={"message": PLAN_STALE_412, "etag": studio.plan_etag()})
+
+    def _begin_plan_edit(if_match: str | None) -> tuple[MixPlan | None, int]:
+        """Confere `If-Match` e lê `(plano, versão)` juntos, sob o lock."""
+        with studio._lock:
+            _require_if_match(if_match)
+            return studio.snapshot_plan()
+
+    def _commit_plan_edit(
+        candidate: MixPlan,
+        base_version: int,
+        *,
+        clear_auditions: Iterable[int] | None = None,
+    ) -> None:
+        """Grava `candidate` só se o plano ainda está na versão lida (senão 409, nada é gravado).
+
+        Conferir e gravar acontecem na mesma seção crítica: é o que torna o compare-and-set válido.
+        `clear_auditions=None` apaga todas as prévias de transição.
+        """
+        with studio._lock:
+            if studio.plan_version != base_version:
+                raise HTTPException(
+                    status_code=409, detail={"message": PLAN_CHANGED_409, "etag": studio.plan_etag()},
+                )
+            studio.plan = candidate
+            if clear_auditions is None:
+                studio.transition_auditions.clear()
+            else:
+                for i in clear_auditions:
+                    studio.transition_auditions.pop(i, None)
+            dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+            save_mixplan(candidate, dest)
+            studio.plan_path = dest
+            studio.save_project()
+
+    def _pending_review_summary() -> dict[str, Any] | None:
+        with studio._lock:
+            pending = studio.pending_review
+            if pending is None:
+                return None
+            current, version = studio.snapshot_plan()
+            if current is None:
+                changes = ["O mix atual foi removido."]
+            elif pending.get("base_version") == version or dump_mixplan(current) == dump_mixplan(pending["base_plan"]):
+                changes = []
+            else:
+                changes = describe_plan_changes(pending["base_plan"], current)
+            return {"review": pending["review"], "created_at": pending.get("created_at"), "user_changes": changes}
+
+    def _finish_review(
+        job: Job,
+        rev: ReviewResult,
+        *,
+        base_plan: MixPlan,
+        base_version: int,
+        base_dir: Path,
+        lead: str = "Revisão pronta",
+    ) -> dict[str, Any]:
+        """Aplica a revisão só se ninguém mudou o plano desde que ela começou; senão guarda como pendente.
+
+        Optimistic Offline Lock: a versão lida no início é conferida e o plano é trocado na mesma seção
+        crítica. A revisão trabalhou numa cópia; aplicar por cima de um plano mudado perderia as edições.
+        """
+        review_data = rev.to_dict()
+        with studio._lock:
+            raise_if_cancelled(job.should_cancel)  # obrigatório antes de aplicar qualquer resultado
+            review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir)
+            if studio.plan_version == base_version:
+                studio.plan = rev.plan
+                studio.transition_auditions.clear()
+                dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+                save_mixplan(rev.plan, dest)
+                studio.plan_path = dest
+                studio.last_review = review_data
+                studio.save_project()
+                studio.jobs.update(
+                    job,
+                    progress=0.99,
+                    message=review_done(rev.verdict, rev.score_before, rev.score_after, len(rev.changes), lead=lead),
+                    log=f"✓ Roteiro atualizado salvo em {dest}",
+                )
+                return {"review": review_data, "plan": _serialize_plan(studio), "conflict": False}
+
+            current = studio.plan
+            changes = describe_plan_changes(base_plan, current) if current is not None else []
+            studio.pending_review = {
+                "review": review_data,
+                "plan": rev.plan,
+                "base_plan": base_plan,
+                "base_version": base_version,
+                "created_at": time.time(),
+            }
+            studio.save_project()
+            studio.jobs.update(
+                job,
+                progress=0.99,
+                message=review_conflict(len(changes)),
+                log="! O mix mudou durante a revisão: resultado guardado como revisão pendente, nada sobrescrito.",
+            )
+            return {"review": review_data, "conflict": True, "user_changes": changes, "plan": _serialize_plan(studio)}
+
     def _build_state_snapshot() -> dict[str, Any]:
         return {
             "version": __version__,
@@ -571,12 +740,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "plan": _serialize_plan(studio),
             "last_render": studio.last_render,
             "last_review": studio.last_review,
+            "pending_review": _pending_review_summary(),
             "fx_preview": studio.fx_preview,
             "models": studio.discover_models(),
             "jobs": studio.jobs.list_recent(8),
             "train_history": list(studio.train_history),
             "last_train": studio.last_train,
             "training_data": studio.training_data_summary(),
+            "listening_tests": studio.listening_summary(studio.active_model_path),
         }
 
     # --- Endpoints de Status, Estado & Projetos ---
@@ -715,6 +886,21 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         job = studio.jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        return job.to_dict()
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str) -> dict[str, Any]:
+        """Pede o cancelamento cooperativo: a tarefa para no próximo ponto de checagem, sem gravar nada.
+
+        Sob o lock do estúdio: ou o pedido chega antes da tarefa aplicar o resultado (e ela desiste),
+        ou depois de aplicado (e ela termina como concluída).
+        """
+        with studio._lock:
+            job = studio.jobs.cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+        if job.status not in ("queued", "running"):
+            raise HTTPException(status_code=409, detail="Esta tarefa já terminou.")
         return job.to_dict()
 
     # --- Endpoints de Biblioteca & Análise ---
@@ -913,16 +1099,20 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 model_path=req.model_path,
                 base_dir=studio.workspace_dir,
             )
-            plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths)
+            plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths, should_cancel=job.should_cancel)
             default_yaml = studio.workspace_dir / "mix.yaml"
-            save_mixplan(plan, default_yaml)
-
-            studio.plan = plan
-            studio.plan_path = default_yaml
-            studio.plan_base_dir = studio.workspace_dir
-            studio.last_review = None
-            studio.transition_auditions.clear()
-            studio.save_project()
+            # "Criar mix" troca o plano de propósito; a versão sobe e qualquer leitura antiga fica inválida
+            with studio._lock:
+                raise_if_cancelled(job.should_cancel)
+                save_mixplan(plan, default_yaml)
+                studio.plan = plan
+                plan_version = studio.plan_version
+                studio.plan_path = default_yaml
+                studio.plan_base_dir = studio.workspace_dir
+                studio.last_review = None
+                studio.transition_auditions.clear()
+                studio.save_project()
+            studio.jobs.update(job, extra={"plan_created": True})
 
             for note in plan.notes:
                 studio.jobs.update(job, log=f"  • {note}")
@@ -943,8 +1133,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     frac = min(0.96, 0.60 + 0.04 * rev_step[0])
                     studio.jobs.update(job, progress=frac, message=review_step(msg), log=msg)
 
+                base_plan = copy.deepcopy(plan)
                 rev_res = review_mix_plan(
-                    plan,
+                    base_plan,
                     analyses_map,
                     options=ReviewOptions(
                         model_id=req.review_model,
@@ -958,25 +1149,15 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     ),
                     progress=_rev_log,
                     stem_cache_dir=studio.stem_cache_dir,
+                    should_cancel=job.should_cancel,
                 )
-                plan = rev_res.plan
-                save_mixplan(plan, default_yaml)
-                studio.plan = plan
-                review_dict = rev_res.to_dict()
-                review_dict["training_examples_saved"] = _record_for_training(job, rev_res, studio.workspace_dir)
-                studio.last_review = review_dict
-                studio.save_project()
-                studio.jobs.update(
-                    job,
-                    progress=0.98,
-                    message=review_done(
-                        rev_res.verdict,
-                        rev_res.score_before,
-                        rev_res.score_after,
-                        len(rev_res.changes),
-                        lead="Mix pronto e revisado pela IA",
-                    ),
+                outcome = _finish_review(
+                    job, rev_res, base_plan=base_plan, base_version=plan_version, base_dir=studio.workspace_dir,
+                    lead="Mix pronto e revisado pela IA",
                 )
+                review_dict = outcome["review"]
+                if outcome["conflict"]:
+                    return outcome
             else:
                 studio.jobs.update(
                     job,
@@ -1002,6 +1183,15 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 analyses_map[str(rec.path)] = rec.analysis
         return analyses_map
 
+    @app.get("/api/plan")
+    def get_plan(response: Response) -> dict[str, Any]:
+        """Plano ativo com o validador no cabeçalho `ETag` (usado em `If-Match` nas mutações)."""
+        data = _serialize_plan(studio)
+        if data is None:
+            raise HTTPException(status_code=404, detail="Ainda não há um mix.")
+        response.headers["ETag"] = data["etag"]
+        return {"plan": data}
+
     @app.get("/api/plan/audit")
     def audit_active_plan() -> dict[str, Any]:
         """Executa auditoria determinística instantânea do roteiro ativo (sem chamar LLM)."""
@@ -1012,14 +1202,20 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         return audit.model_dump()
 
     @app.post("/api/plan/review")
-    def review_active_plan(req: ReviewPlanRequest) -> dict[str, Any]:
-        """Executa revisão e correção automática do MixPlan ativo via LLM (Vercel AI Gateway)."""
-        if studio.plan is None:
-            raise HTTPException(status_code=400, detail="Crie um mix antes de pedir a revisão da IA.")
+    def review_active_plan(req: ReviewPlanRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        """Executa revisão e correção automática do MixPlan ativo via LLM (Vercel AI Gateway).
 
-        plan_snapshot = studio.plan
-        analyses_map = _collect_plan_analyses_from_studio()
-        base_dir = studio.plan_base_dir
+        A revisão trabalha sobre uma cópia do plano na versão lida agora; no fim, só aplica se o plano
+        ainda está nessa versão (`_finish_review`).
+        """
+        with studio._lock:
+            _require_if_match(if_match)
+            plan, base_version = studio.snapshot_plan()
+            if plan is None:
+                raise HTTPException(status_code=400, detail="Crie um mix antes de pedir a revisão da IA.")
+            plan_snapshot = copy.deepcopy(plan)
+            analyses_map = _collect_plan_analyses_from_studio()
+            base_dir = studio.plan_base_dir
 
         def _run(job: Job) -> dict[str, Any]:
             step_counter = [0]
@@ -1051,28 +1247,56 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 ),
                 progress=_progress,
                 stem_cache_dir=studio.stem_cache_dir,
+                should_cancel=job.should_cancel,
             )
-
-            studio.plan = rev.plan
-            studio.transition_auditions.clear()
-            dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-            save_mixplan(rev.plan, dest)
-            studio.plan_path = dest
-
-            review_data = rev.to_dict()
-            review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir)
-            studio.last_review = review_data
-            studio.save_project()
-            studio.jobs.update(
-                job,
-                progress=1.0,
-                message=review_done(rev.verdict, rev.score_before, rev.score_after, len(rev.changes)),
-                log=f"✓ Roteiro atualizado salvo em {dest}",
-            )
-            return {"review": review_data, "plan": _serialize_plan(studio)}
+            return _finish_review(job, rev, base_plan=plan_snapshot, base_version=base_version, base_dir=base_dir)
 
         job = studio.jobs.submit("review", _run)
         return {"job_id": job.id}
+
+    @app.post("/api/plan/review/pending/apply")
+    def apply_pending_review(req: ApplyPendingReviewRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        """Aplica a revisão guardada por conflito.
+
+        Se o plano mudou desde o início da revisão e `overwrite` não foi pedido, responde 409 com a lista
+        do que mudou (RFC 9110 §15.5.10: o corpo ajuda a resolver o conflito e reenviar).
+        """
+        with studio._lock:
+            pending = studio.pending_review
+            if pending is None:
+                raise HTTPException(status_code=404, detail="Não há revisão pendente.")
+            _require_if_match(if_match)
+            current, version = studio.snapshot_plan()
+            unchanged = pending.get("base_version") == version or (
+                current is not None and dump_mixplan(current) == dump_mixplan(pending["base_plan"])
+            )
+            if not unchanged and not req.overwrite:
+                changes = describe_plan_changes(pending["base_plan"], current) if current is not None else []
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": PENDING_REVIEW_CONFLICT_409, "user_changes": changes, "etag": studio.plan_etag(),
+                    },
+                )
+            studio.plan = pending["plan"]
+            studio.transition_auditions.clear()
+            dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+            save_mixplan(pending["plan"], dest)
+            studio.plan_path = dest
+            studio.last_review = pending["review"]
+            studio.clear_pending_review()
+            studio.save_project()
+            return {"plan": _serialize_plan(studio), "review": studio.last_review, "pending_review": None}
+
+    @app.post("/api/plan/review/pending/discard")
+    def discard_pending_review() -> dict[str, Any]:
+        """Descarta a revisão guardada por conflito; o mix atual fica como está."""
+        with studio._lock:
+            if studio.pending_review is None:
+                raise HTTPException(status_code=404, detail="Não há revisão pendente.")
+            studio.clear_pending_review()
+            studio.save_project()
+        return {"pending_review": None}
 
     @app.post("/api/plan/load")
     def load_plan_endpoint(req: LoadPlanRequest) -> dict[str, Any]:
@@ -1094,11 +1318,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             save_mixplan(plan, dest_path)
             base_dir = studio.workspace_dir
 
-        studio.plan = plan
-        studio.plan_path = dest_path
-        studio.plan_base_dir = base_dir
-        studio.last_review = None
-        studio.transition_auditions.clear()
+        with studio._lock:
+            studio.plan = plan
+            studio.plan_path = dest_path
+            studio.plan_base_dir = base_dir
+            studio.last_review = None
+            studio.transition_auditions.clear()
 
         # Importa automaticamente as faixas referenciadas no plano se existirem no disco
         missing_paths: list[Path] = []
@@ -1119,26 +1344,29 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
     @app.post("/api/plan/save")
     def save_plan_endpoint(req: SavePlanRequest) -> dict[str, Any]:
-        if studio.plan is None:
-            raise HTTPException(status_code=400, detail="Ainda não há um mix para salvar.")
-        dest = (
-            Path(req.path).expanduser().resolve()
-            if req.path
-            else (studio.plan_path or (studio.workspace_dir / "mix.yaml"))
-        )
-        save_mixplan(studio.plan, dest)
-        # Mantém o mix.yaml interno do projeto sincronizado mesmo ao exportar uma cópia externa
-        project_yaml = studio.workspace_dir / "mix.yaml"
-        if dest != project_yaml:
-            save_mixplan(studio.plan, project_yaml)
-            studio.plan_path = project_yaml
-        else:
-            studio.plan_path = dest
-        studio.save_project()
-        return {"saved_path": str(dest), "yaml": dump_mixplan(studio.plan)}
+        with studio._lock:  # mesmo lock dos commits: nunca grava o arquivo no meio de uma troca de plano
+            plan = studio.plan
+            if plan is None:
+                raise HTTPException(status_code=400, detail="Ainda não há um mix para salvar.")
+            dest = (
+                Path(req.path).expanduser().resolve()
+                if req.path
+                else (studio.plan_path or (studio.workspace_dir / "mix.yaml"))
+            )
+            save_mixplan(plan, dest)
+            # Mantém o mix.yaml interno do projeto sincronizado mesmo ao exportar uma cópia externa
+            project_yaml = studio.workspace_dir / "mix.yaml"
+            if dest != project_yaml:
+                save_mixplan(plan, project_yaml)
+                studio.plan_path = project_yaml
+            else:
+                studio.plan_path = dest
+            studio.save_project()
+            return {"saved_path": str(dest), "yaml": dump_mixplan(plan)}
 
     @app.put("/api/plan/yaml")
-    def update_plan_from_yaml(req: UpdateYamlRequest) -> dict[str, Any]:
+    def update_plan_from_yaml(req: UpdateYamlRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        _, base_version = _begin_plan_edit(if_match)
         try:
             raw = yaml.safe_load(req.yaml_text)
             if not isinstance(raw, dict):
@@ -1153,17 +1381,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"O mix.yaml tem um erro: {exc}") from exc
 
-        studio.plan = plan
-        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-        save_mixplan(plan, dest)
-        studio.plan_path = dest
-        studio.transition_auditions.clear()
-        studio.save_project()
+        _commit_plan_edit(plan, base_version)
         return {"plan": _serialize_plan(studio)}
 
     @app.put("/api/plan/tracks/{track_index}")
-    def update_plan_track(track_index: int, req: UpdateTrackEntryRequest) -> dict[str, Any]:
-        plan = studio.plan
+    def update_plan_track(
+        track_index: int, req: UpdateTrackEntryRequest, if_match: IfMatch = None,
+    ) -> dict[str, Any]:
+        plan, base_version = _begin_plan_edit(if_match)
         if plan is None or not (0 <= track_index < len(plan.tracks)):
             raise HTTPException(status_code=404, detail="Essa música não está mais no mix.")
 
@@ -1226,18 +1451,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 detail=f"Essa mudança deixaria o mix inválido. Detalhe: {exc}",
             ) from exc
 
-        studio.plan = candidate
-        studio.transition_auditions.pop(track_index, None)
-        studio.transition_auditions.pop(track_index - 1, None)
-        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-        save_mixplan(candidate, dest)
-        studio.plan_path = dest
-        studio.save_project()
+        _commit_plan_edit(candidate, base_version, clear_auditions=(track_index, track_index - 1))
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/plan/reorder")
-    def reorder_plan_tracks(req: ReorderTracksRequest) -> dict[str, Any]:
-        plan = studio.plan
+    def reorder_plan_tracks(req: ReorderTracksRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        plan, base_version = _begin_plan_edit(if_match)
         if plan is None:
             raise HTTPException(status_code=400, detail="Ainda não há um mix.")
         by_id = {t.id: t for t in plan.tracks}
@@ -1298,19 +1517,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     curves=tr.curves, metrics=metrics,
                 )
 
-        studio.plan = candidate
-        studio.transition_auditions.clear()
-        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-        save_mixplan(candidate, dest)
-        studio.plan_path = dest
-        studio.save_project()
+        _commit_plan_edit(candidate, base_version)
         return {"plan": _serialize_plan(studio)}
 
     # --- Endpoints de Edição, Otimização & Audição de Transições ---
 
     @app.put("/api/plan/transitions/{idx}")
-    def update_transition(idx: int, req: UpdateTransitionRequest) -> dict[str, Any]:
-        plan = studio.plan
+    def update_transition(idx: int, req: UpdateTransitionRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        plan, base_version = _begin_plan_edit(if_match)
         if plan is None or not (0 <= idx < len(plan.transitions)):
             raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
 
@@ -1433,17 +1647,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 detail=f"Essa mudança deixaria o mix inválido. Detalhe: {exc}",
             ) from exc
 
-        studio.plan = candidate
-        studio.transition_auditions.pop(idx, None)
-        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-        save_mixplan(candidate, dest)
-        studio.plan_path = dest
-        studio.save_project()
+        _commit_plan_edit(candidate, base_version, clear_auditions=(idx,))
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/plan/transitions/{idx}/optimize")
-    def optimize_single_transition(idx: int, req: OptimizeTransitionRequest) -> dict[str, Any]:
-        plan = studio.plan
+    def optimize_single_transition(
+        idx: int, req: OptimizeTransitionRequest, if_match: IfMatch = None,
+    ) -> dict[str, Any]:
+        plan, base_version = _begin_plan_edit(if_match)
         if plan is None or not (0 <= idx < len(plan.transitions)):
             raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
 
@@ -1494,24 +1705,20 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             curves=curves,
             metrics=full_metrics,
         )
-        plan.transitions[idx] = updated
-        studio.transition_auditions.pop(idx, None)
-        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-        save_mixplan(plan, dest)
-        studio.plan_path = dest
-        studio.save_project()
+        # Plano novo (nada de mutar no lugar): a troca passa pelo compare-and-set como qualquer edição
+        new_trs = list(plan.transitions)
+        new_trs[idx] = updated
+        candidate = MixPlan(tracks=list(plan.tracks), transitions=new_trs, master=plan.master, notes=list(plan.notes))
+        _commit_plan_edit(candidate, base_version, clear_auditions=(idx,))
         return {"plan": _serialize_plan(studio), "ddsp_metrics": ddsp_metrics}
 
-    @app.post("/api/plan/transitions/{idx}/audition")
-    def audition_transition(idx: int) -> dict[str, Any]:
-        """Renderiza apenas 1 transição com margem de entrada/saída (~3s) + espectrograma Mel para audição imediata."""
-        plan = studio.plan
-        if plan is None or not (0 <= idx < len(plan.transitions)):
-            raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
+    def _render_transition_clip(plan: MixPlan, idx: int, tr: TransitionSpec, out_wav: Path) -> dict[str, Any]:
+        """Renderiza a transição `tr` no lugar da `idx` do plano, com ~3 s de contexto antes e depois.
 
+        Grava o WAV em `out_wav` e devolve tempos, sincronia do kick e o espectrograma Mel da virada.
+        """
         sr = plan.master.sample_rate
         target_lufs = plan.master.target_lufs
-        tr = plan.transitions[idx]
         entry_a = plan.tracks[idx]
         entry_b = plan.tracks[idx + 1]
 
@@ -1584,7 +1791,6 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             full[:, -f:] *= w[:, ::-1]
         full = true_peak_limiter(full, sr=sr, ceiling_db=plan.master.true_peak_db)
 
-        out_wav = studio.workspace_dir / "previews" / f"transition_{idx}_{int(time.time() * 1000)}.wav"
         save_audio(full, sr, out_wav)
 
         lead_in_dur = spans[tr_index][0] / float(sr)
@@ -1592,11 +1798,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         tr_dur = tr_audio.shape[1] / float(sr)
         total_dur = full.shape[1] / float(sr)
 
-        mel = _compute_mel_matrix(tr_audio, sr, n_mels=56, max_cols=160)
-        pid = studio.active_project.id
-        audition_data = {
-            "artifact_rel_path": _rel_artifact_path(out_wav, studio.workspace_dir),
-            "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir, pid),
+        return {
             "total_duration_sec": round(total_dur, 3),
             "transition_start_sec": round(lead_in_dur, 3),
             "transition_end_sec": round(lead_in_dur + tr_dur, 3),
@@ -1604,22 +1806,216 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "kick_shift_samples": int(rtr.kick_shift_samples),
             "kick_shift_ms": round(rtr.kick_shift_samples / float(sr) * 1000.0, 2),
             "kick_confidence": round(float(rtr.kick_confidence), 3),
-            "mel_spectrogram": mel,
+            "mel_spectrogram": _compute_mel_matrix(tr_audio, sr, n_mels=56, max_cols=160),
+        }
+
+    @app.post("/api/plan/transitions/{idx}/audition")
+    def audition_transition(idx: int) -> dict[str, Any]:
+        """Renderiza apenas 1 transição com margem de entrada/saída (~3s) + espectrograma Mel para audição imediata."""
+        plan = studio.plan
+        if plan is None or not (0 <= idx < len(plan.transitions)):
+            raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
+
+        out_wav = studio.workspace_dir / "previews" / f"transition_{idx}_{int(time.time() * 1000)}.wav"
+        clip = _render_transition_clip(plan, idx, plan.transitions[idx], out_wav)
+        pid = studio.active_project.id
+        audition_data = {
+            "artifact_rel_path": _rel_artifact_path(out_wav, studio.workspace_dir),
+            "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir, pid),
+            **clip,
         }
         studio.transition_auditions[idx] = audition_data
         studio.save_project(touch_updated=False)
         return audition_data
 
+    # --- Teste de escuta às cegas: regra fixa × modelo treinado ---
+
+    def _style_variant(plan: MixPlan, idx: int, style: str, curves: AutomationCurves, camelot: float) -> TransitionSpec:
+        """A transição `idx` com outro estilo e o efeito/loop/stems que o planner usaria para ele.
+
+        As duas versões do teste saem daqui, com a mesma janela, duração e rampa: só o estilo (e o que
+        vem com ele) muda.
+        """
+        old = plan.transitions[idx]
+        a_entry, b_entry = plan.tracks[idx], plan.tracks[idx + 1]
+        loop_a: LoopSpec | None = None
+        if style == "loop_out_blend":
+            rec_a = studio.find_track_by_path(a_entry.file, studio.plan_base_dir)
+            if rec_a is not None:
+                loop_a = find_best_loop_out(rec_a.analysis, a_entry.cue_out, old.beats)
+            if loop_a is None:
+                l_len = float(min(4, old.beats))
+                loop_a = LoopSpec(
+                    at_beat=float(max(a_entry.cue_in, a_entry.cue_out - old.beats)),
+                    length_beats=l_len, repeats=max(2, int(old.beats // l_len)), mode="repeat", role="loop_out",
+                )
+        use_stems, stem_mode = old.use_stems, old.stem_mode
+        if style == "stem_vocal_bridge":
+            rec_b = studio.find_track_by_path(b_entry.file, studio.plan_base_dir)
+            vb = 0.0
+            if rec_b is not None:
+                win = rec_b.analysis.profile.slice_beats(b_entry.cue_in, b_entry.cue_in + old.beats)
+                vb = float(np.mean(win.vocal_activity))
+            use_stems, stem_mode = True, ("vocal_bridge_a" if vb < 0.20 else "vocal_duck_a")
+        return TransitionSpec(
+            from_id=old.from_id, to_id=old.to_id, style=style, beats=old.beats,  # type: ignore[arg-type]
+            tempo_ramp=old.tempo_ramp, use_stems=use_stems, stem_mode=stem_mode,  # type: ignore[arg-type]
+            fx_out=default_fx_for_style(style, old.beats, camelot),  # type: ignore[arg-type]
+            loop_a=loop_a, curves=curves,
+        )
+
+    @app.post("/api/plan/transitions/{idx}/ab-test")
+    def start_ab_test(idx: int) -> dict[str, Any]:
+        """Prepara duas versões da transição, uma com o estilo da regra e outra com o do modelo em uso.
+
+        A ordem (qual é A, qual é B) é sorteada e fica só no servidor até o voto: quem ouve não sabe qual
+        é qual. Avaliar regra × modelo pelo acordo com o LLM seria circular (o LLM segue as regras do
+        próprio prompt); a audição é a medida que interessa.
+        """
+        with studio._lock:
+            plan, _ = studio.snapshot_plan()
+            if plan is None or not (0 <= idx < len(plan.transitions)):
+                raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
+            model_path = studio.active_model_path
+            plan = copy.deepcopy(plan)
+        if not model_path or not Path(model_path).exists():
+            raise HTTPException(
+                status_code=400,
+                detail="Escolha um modelo treinado (em Modelo de IA) para comparar com a regra fixa.",
+            )
+        entry_a, entry_b = plan.tracks[idx], plan.tracks[idx + 1]
+        rec_a = studio.find_track_by_path(entry_a.file, studio.plan_base_dir)
+        rec_b = studio.find_track_by_path(entry_b.file, studio.plan_base_dir)
+        if rec_a is None or rec_b is None:
+            raise HTTPException(
+                status_code=400,
+                detail="As análises dessas duas músicas não foram encontradas. Analise as músicas de novo.",
+            )
+
+        def _run(job: Job) -> dict[str, Any]:
+            tr = plan.transitions[idx]
+            ka = rec_a.analysis.key.transpose(entry_a.pitch_shift_semitones)
+            kb = rec_b.analysis.key.transpose(entry_b.pitch_shift_semitones)
+            camelot = harmonic_compatibility(ka, kb, allow_pitch_shift=False).score
+            ctx = build_transition_context(
+                rec_a.analysis.profile, rec_b.analysis.profile, entry_a.cue_out, entry_b.cue_in, tr.beats,
+                bpm_a=entry_a.bpm, bpm_b=entry_b.bpm, camelot_score=camelot,
+            )
+            studio.jobs.update(job, progress=0.08, message=ab_test_step(0))
+            net_style, _, net_curves = TransitionPolicyNet.load_checkpoint(model_path).predict(ctx)
+            rule_style = rule_style_for_window(
+                rec_a.analysis, rec_b.analysis, entry_a.cue_out, entry_b.cue_in, tr.beats,
+                bpm_a=entry_a.bpm, bpm_b=entry_b.bpm,
+            )
+            if net_style == rule_style:
+                studio.jobs.update(job, message=AB_TEST_SAME_STYLE)
+                title = STYLE_TITLES.get(rule_style, rule_style)
+                return {"same_style": True, "style": rule_style, "style_title": title}
+
+            variants: dict[str, TransitionSpec] = {}
+            for who, style, init in (("rule", rule_style, None), ("net", net_style, net_curves)):
+                curves, _ = optimize_transition_ddsp(
+                    rec_a.analysis.profile, rec_b.analysis.profile,
+                    cue_out_a=entry_a.cue_out, cue_in_b=entry_b.cue_in, n_beats=tr.beats,
+                    style=style, bpm_a=entry_a.bpm, bpm_b=entry_b.bpm, camelot_score=camelot,
+                    steps=120, init_curves=init, should_cancel=job.should_cancel,
+                )
+                variants[who] = _style_variant(plan, idx, style, curves, camelot)
+            studio.jobs.update(job, progress=0.45, message=ab_test_step(1))
+
+            order = ["rule", "net"]
+            random.SystemRandom().shuffle(order)
+            test_id = uuid.uuid4().hex[:12]
+            pid = studio.active_project.id
+            clips: dict[str, dict[str, Any]] = {}
+            for n, (slot, who) in enumerate(zip(("a", "b"), order, strict=True)):
+                raise_if_cancelled(job.should_cancel)
+                out_wav = studio.workspace_dir / "previews" / f"abtest_{test_id}_{slot}.wav"
+                clip = _render_transition_clip(plan, idx, variants[who], out_wav)
+                clips[slot] = {
+                    "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir, pid),
+                    "total_duration_sec": clip["total_duration_sec"],
+                    "transition_start_sec": clip["transition_start_sec"],
+                    "transition_end_sec": clip["transition_end_sec"],
+                }
+                studio.jobs.update(job, progress=0.55 + 0.2 * (n + 1), message=ab_test_step(2 + n))
+
+            with studio._lock:
+                raise_if_cancelled(job.should_cancel)
+                studio.ab_tests[test_id] = {
+                    "test_id": test_id,
+                    "created_at": time.time(),
+                    "model_path": str(Path(model_path).expanduser().resolve()),
+                    "file_a": str(rec_a.path),
+                    "file_b": str(rec_b.path),
+                    "cue_out_a": int(entry_a.cue_out),
+                    "cue_in_b": int(entry_b.cue_in),
+                    "beats": int(tr.beats),
+                    "rule_style": rule_style,
+                    "net_style": net_style,
+                    "slots": {"a": order[0], "b": order[1]},
+                }
+            return {
+                "same_style": False,
+                "test_id": test_id,
+                "transition_index": idx,
+                "from_name": rec_a.name,
+                "to_name": rec_b.name,
+                "a": clips["a"],
+                "b": clips["b"],
+            }
+
+        job = studio.jobs.submit("ab_test", _run)
+        return {"job_id": job.id}
+
+    @app.post("/api/ab-tests/{test_id}/vote")
+    def vote_ab_test(test_id: str, req: AbVoteRequest) -> dict[str, Any]:
+        """Grava o voto do teste às cegas e só então revela qual versão era a regra e qual era o modelo."""
+        if req.choice not in ("a", "b", "same"):
+            raise HTTPException(status_code=400, detail="Voto inválido: escolha A, B ou tanto faz.")
+        with studio._lock:
+            test = studio.ab_tests.pop(test_id, None)
+        if test is None:
+            raise HTTPException(status_code=404, detail="Esse teste de escuta não existe mais. Prepare outro.")
+        winner = "tie" if req.choice == "same" else test["slots"][req.choice]
+        studio.append_listening_result({
+            "test_id": test["test_id"],
+            "created_at": test["created_at"],
+            "voted_at": time.time(),
+            "model_path": test["model_path"],
+            "file_a": test["file_a"],
+            "file_b": test["file_b"],
+            "cue_out_a": test["cue_out_a"],
+            "cue_in_b": test["cue_in_b"],
+            "beats": test["beats"],
+            "rule_style": test["rule_style"],
+            "net_style": test["net_style"],
+            "a_is": test["slots"]["a"],
+            "choice": req.choice,
+            "winner": winner,
+        })
+        return {
+            "winner": winner,
+            "a_is": test["slots"]["a"],
+            "b_is": test["slots"]["b"],
+            "rule_style": test["rule_style"],
+            "net_style": test["net_style"],
+            "rule_style_title": STYLE_TITLES.get(test["rule_style"], test["rule_style"]),
+            "net_style_title": STYLE_TITLES.get(test["net_style"], test["net_style"]),
+            "listening_tests": studio.listening_summary(studio.active_model_path),
+        }
+
     # --- Endpoints de Renderização Master & Prévia ---
 
     @app.post("/api/render")
-    def render_full_mix(req: RenderMixRequest) -> dict[str, Any]:
-        plan = studio.plan
+    def render_full_mix(req: RenderMixRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        plan, base_version = _begin_plan_edit(if_match)
         if plan is None:
             raise HTTPException(status_code=400, detail="Crie um mix antes de exportar.")
 
         if req.target_lufs is not None or req.true_peak_db is not None:
-            plan.master = MasterConfig(
+            # Novo volume-alvo/pico: plano novo gravado agora, pelo compare-and-set (nada de mutar no lugar)
+            master = MasterConfig(
                 sample_rate=plan.master.sample_rate,
                 target_lufs=req.target_lufs if req.target_lufs is not None else plan.master.target_lufs,
                 true_peak_db=req.true_peak_db if req.true_peak_db is not None else plan.master.true_peak_db,
@@ -1629,6 +2025,14 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 crossover_low_hz=plan.master.crossover_low_hz,
                 crossover_high_hz=plan.master.crossover_high_hz,
             )
+            if master != plan.master:
+                candidate = MixPlan(
+                    tracks=list(plan.tracks), transitions=list(plan.transitions), master=master, notes=list(plan.notes),
+                )
+                _commit_plan_edit(candidate, base_version, clear_auditions=())
+                plan = candidate
+        # O render trabalha numa cópia: edições feitas durante o export não mudam o áudio nem são sobrescritas
+        plan = copy.deepcopy(plan)
 
         def _run(job: Job) -> dict[str, Any]:
             step_counter = [0]
@@ -1636,6 +2040,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             track_ids = [t.id for t in plan.tracks]
 
             def _progress(msg: str) -> None:
+                raise_if_cancelled(job.should_cancel)  # ponto de checagem entre faixas/transições
                 step_counter[0] += 1
                 frac = min(0.88, step_counter[0] / max(1, est_steps))
                 studio.jobs.update(job, progress=frac, message=render_step(msg, track_ids), log=msg)
@@ -1647,6 +2052,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 progress=_progress,
             )
 
+            raise_if_cancelled(job.should_cancel)
             ts = int(time.time())
             ext = req.format.lower().lstrip(".")
             if ext not in ("wav", "flac", "mp3", "m4a", "ogg"):
@@ -1700,10 +2106,11 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 ],
                 "waveform": mix_waveform,
             }
-            studio.last_render = render_info
-            if studio.plan_path:
-                save_mixplan(plan, studio.plan_path)
-            studio.save_project()
+            # Não grava o plano aqui: esta cópia pode estar velha (o volume-alvo já foi gravado no pedido)
+            with studio._lock:
+                raise_if_cancelled(job.should_cancel)
+                studio.last_render = render_info
+                studio.save_project()
             studio.jobs.update(
                 job,
                 progress=1.0,
@@ -1779,8 +2186,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         return data
 
     @app.post("/api/fx/apply-to-plan")
-    def fx_apply_to_plan(req: FxApplyToPlanRequest) -> dict[str, Any]:
-        plan = studio.plan
+    def fx_apply_to_plan(req: FxApplyToPlanRequest, if_match: IfMatch = None) -> dict[str, Any]:
+        plan, base_version = _begin_plan_edit(if_match)
         if plan is None:
             raise HTTPException(status_code=400, detail="Crie um mix antes de adicionar efeitos a ele.")
         rec = studio.get_track(req.track_id)
@@ -1803,16 +2210,17 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Esta música não faz parte do mix atual.")
 
         old = plan.tracks[matched_idx]
-        plan.tracks[matched_idx] = TrackEntry(
+        new_tracks = list(plan.tracks)
+        new_tracks[matched_idx] = TrackEntry(
             id=old.id, file=old.file, bpm=old.bpm, key=old.key, lufs=old.lufs,
             cue_in=old.cue_in, cue_out=old.cue_out, analysis=old.analysis,
             pitch_shift_semitones=old.pitch_shift_semitones, gain_db=old.gain_db,
             fx=old.fx + (spec,), loops=old.loops, cuts=old.cuts,
         )
-        dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
-        save_mixplan(plan, dest)
-        studio.plan_path = dest
-        studio.save_project()
+        candidate = MixPlan(
+            tracks=new_tracks, transitions=list(plan.transitions), master=plan.master, notes=list(plan.notes),
+        )
+        _commit_plan_edit(candidate, base_version, clear_auditions=())
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/fx/export")
@@ -1908,22 +2316,43 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 progress=0.05,
                 message=f"Preparando exemplos de treino com {plural(len(selected), 'música', 'músicas')}…",
                 log=(
-                    f"Treinando TransitionPolicyNet ({req.epochs} épocas, "
+                    f"Treinando TransitionPolicyNet (até {req.epochs} épocas, "
                     f"{req.n_pairs} pares, lr={req.lr}, device={req.device}) + "
                     f"{len(reviewed)} transições revisadas pela IA"
+                    f"{' (com as trocas forçadas por bandeira)' if req.include_flag_forced else ''}"
                 ),
                 extra={"history": []},
             )
+            # Fases: validação cruzada das revisadas (se houver) e depois o treino do modelo salvo
+            phase = {"cv": False}
+
+            def _on_fold_epoch(fold: int, n_folds: int, ep: int, total_ep: int, val_loss: float) -> None:
+                phase["cv"] = True
+                done = ((fold - 1) * total_ep + ep) / max(1, n_folds * total_ep)
+                studio.jobs.update(
+                    job,
+                    progress=0.06 + 0.64 * done,
+                    message=(
+                        f"Testando em pares de músicas fora do treino: parte {fold} de {n_folds}, "
+                        f"rodada {ep} de {total_ep}"
+                    ),
+                    log=(
+                        f"  Dobra {fold}/{n_folds} · época {ep:02d}/{total_ep}: val_loss={val_loss:.4f}"
+                        if ep == total_ep
+                        else None
+                    ),
+                )
 
             def _on_epoch(ep: int, total_ep: int, loss: float, acc: float) -> None:
                 point = {"epoch": ep, "loss": round(loss, 4), "accuracy": round(acc * 100.0, 1)}
                 history.append(point)
                 should_log = ep == 1 or ep % max(1, total_ep // 8) == 0 or ep == total_ep
                 ep_log = f"  Época {ep:02d}/{total_ep}: loss={loss:.4f} | style_acc={acc * 100:.1f}%"
+                lo, span = (0.70, 0.28) if phase["cv"] else (0.08, 0.90)
                 studio.jobs.update(
                     job,
-                    progress=0.08 + 0.90 * (ep / max(1, total_ep)),
-                    message=f"Treinando: rodada {ep} de {total_ep} · acerto de estilo {acc * 100:.0f}%",
+                    progress=lo + span * (ep / max(1, total_ep)),
+                    message=f"Treinando o modelo final: rodada {ep} de {total_ep}",
                     log=ep_log if should_log else None,
                     extra={"history": list(history)},
                 )
@@ -1938,45 +2367,75 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 device=req.device,
                 on_epoch=_on_epoch,
                 reviewed_examples=reviewed,
+                include_flag_forced=req.include_flag_forced,
+                on_fold_epoch=_on_fold_epoch,
+                should_cancel=job.should_cancel,
             )
 
             def _pct(x: float | None) -> float | None:
                 return None if x is None else round(x * 100.0, 1)
 
+            def _pct_ci(ci: tuple[float, float] | None) -> list[float] | None:
+                return None if ci is None else [round(ci[0] * 100.0, 1), round(ci[1] * 100.0, 1)]
+
             summary: dict[str, Any] = {
                 "epochs": report.epochs,
+                "max_epochs": report.max_epochs,
+                "best_epoch": report.best_epoch,
+                "epoch_selection": report.epoch_selection,
                 "initial_loss": round(report.initial_loss, 4),
                 "final_loss": round(report.final_loss, 4),
                 "style_accuracy": _pct(report.style_accuracy),
+                # Imitação da regra fixa em pares de músicas fora do treino (não mede as revisões)
                 "val_loss": None if report.val_loss is None else round(report.val_loss, 4),
                 "val_style_accuracy": _pct(report.val_style_accuracy),
+                "rule_val_examples": report.rule_val_examples,
+                "rule_val_pairs": report.rule_val_pairs,
                 "reviewed_examples": report.reviewed_examples,
                 "reviewed_style_changed": report.reviewed_style_changed,
                 "reviewed_skipped": report.reviewed_skipped,
+                "reviewed_forced": report.reviewed_forced,
+                "reviewed_forced_excluded": report.reviewed_forced_excluded,
+                "reviewed_free": report.reviewed_free,
+                "reviewed_unknown": report.reviewed_unknown,
+                "reviewed_val_scheme": report.reviewed_val_scheme,
+                "reviewed_val_folds": report.reviewed_val_folds,
                 "reviewed_val_examples": report.reviewed_val_examples,
                 "reviewed_val_pairs": report.reviewed_val_pairs,
                 "reviewed_val_net_agreement": _pct(report.reviewed_val_net_agreement),
                 "reviewed_val_rule_agreement": _pct(report.reviewed_val_rule_agreement),
+                "reviewed_val_net_ci": _pct_ci(report.reviewed_val_net_ci),
+                "reviewed_val_rule_ci": _pct_ci(report.reviewed_val_rule_ci),
+                "reviewed_val_both": report.reviewed_val_both,
+                "reviewed_val_net_only": report.reviewed_val_net_only,
+                "reviewed_val_rule_only": report.reviewed_val_rule_only,
+                "reviewed_val_neither": report.reviewed_val_neither,
+                "class_weights": dict(report.class_weights),
                 "checkpoint_path": str(out_path),
             }
-            studio.last_train = summary
-            studio.save_training_state()
-            shown_acc = summary["val_style_accuracy"]
+            with studio._lock:
+                raise_if_cancelled(job.should_cancel)
+                studio.last_train = summary
+                studio.save_training_state()
             studio.jobs.update(
                 job,
                 message=train_done(
-                    shown_acc if shown_acc is not None else summary["style_accuracy"],
+                    summary["val_style_accuracy"],
                     reviewed_examples=report.reviewed_examples,
                     net_agreement_pct=summary["reviewed_val_net_agreement"],
                     rule_agreement_pct=summary["reviewed_val_rule_agreement"],
+                    net_ci_pct=summary["reviewed_val_net_ci"],
                 ),
                 log=(
-                    f"✓ Checkpoint salvo em: {out_path} | loss {report.initial_loss:.3f} → "
-                    f"{report.final_loss:.3f} | style_acc treino {summary['style_accuracy']}% · "
-                    f"validação {summary['val_style_accuracy']}% | revisadas: {report.reviewed_examples} "
-                    f"({report.reviewed_style_changed} com estilo mudado, {report.reviewed_skipped} descartadas) | "
-                    f"concordância com a revisão: rede {summary['reviewed_val_net_agreement']}% · "
-                    f"regra {summary['reviewed_val_rule_agreement']}%"
+                    f"✓ Checkpoint salvo em: {out_path} | {report.epochs} de {report.max_epochs} épocas "
+                    f"(escolha: {report.epoch_selection}) | loss {report.initial_loss:.3f} → "
+                    f"{report.final_loss:.3f} | imitação da regra (pares fora do treino): "
+                    f"{summary['val_style_accuracy']}% | revisadas: {report.reviewed_examples} "
+                    f"({report.reviewed_style_changed} com estilo mudado, {report.reviewed_forced} forçadas por "
+                    f"bandeira, {report.reviewed_forced_excluded} fora do treino, {report.reviewed_skipped} "
+                    f"descartadas) | acordo com a revisão ({report.reviewed_val_scheme}): rede "
+                    f"{summary['reviewed_val_net_agreement']}% {summary['reviewed_val_net_ci']} · regra "
+                    f"{summary['reviewed_val_rule_agreement']}% {summary['reviewed_val_rule_ci']}"
                 ),
             )
             return {**summary, "history": list(history), "models": studio.discover_models()}

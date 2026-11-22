@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from ..cancellation import CancelCheck
 from ..domain import (
     EFFECT_KINDS,
     TRANSITION_STYLES,
@@ -45,7 +46,7 @@ def _clone_plan(plan: MixPlan) -> MixPlan:
     return copy.deepcopy(plan)
 
 
-def _default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: float) -> EffectSpec | None:
+def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: float) -> EffectSpec | None:
     if style == "echo_out":
         dur = float(min(8, max(2, beats // 2)))
         return EffectSpec(
@@ -118,7 +119,9 @@ class ReviewSession:
         allow_reorder: bool = True,
         allow_audio_audit: bool = True,
         stem_cache_dir: Path | None = None,
+        should_cancel: CancelCheck | None = None,
     ) -> None:
+        self.should_cancel = should_cancel
         self.initial_plan = _clone_plan(plan)
         self.plan = _clone_plan(plan)
         self.analyses = dict(analyses)
@@ -172,6 +175,7 @@ class ReviewSession:
                 bpm_b=eb.bpm,
                 camelot_score=hm.score,
                 steps=steps or self.ddsp_steps,
+                should_cancel=self.should_cancel,
             )
             pa = ana_a.profile.slice_beats(ea.cue_out - tr.beats, ea.cue_out)
             pb = ana_b.profile.slice_beats(eb.cue_in, eb.cue_in + tr.beats)
@@ -222,6 +226,10 @@ class ReviewSession:
         reason: str,
         metrics_before: dict[str, Any],
         metrics_after: dict[str, Any],
+        pair: tuple[str, str] | None = None,
+        style_before: str | None = None,
+        style_after: str | None = None,
+        issue_codes: list[str] | None = None,
     ) -> dict[str, Any]:
         candidate.validate()
         new_audit = audit_mix_plan(candidate, self.analyses, base_dir=self.base_dir)
@@ -240,6 +248,10 @@ class ReviewSession:
             score_after=new_audit.overall_score,
             metrics_before=metrics_before,
             metrics_after=metrics_after,
+            pair=list(pair) if pair is not None else None,
+            style_before=style_before,
+            style_after=style_after,
+            issue_codes=list(issue_codes or []),
         )
         self.changes.append(change)
         return {
@@ -434,7 +446,7 @@ class ReviewSession:
                 return {"ok": False, "error": f"fx_out inválido: {exc}"}
         elif style is not None and style != old.style:
             if new_style in ("echo_out", "vinyl_brake_cut", "backspin_cut", "riser_drop_swap", "filter_sweep"):
-                new_fx_out = _default_fx_for_style(new_style, new_beats, old_audit.camelot_score)
+                new_fx_out = default_fx_for_style(new_style, new_beats, old_audit.camelot_score)
             elif new_style in ("bass_swap", "eq_blend", "drop_swap", "stem_vocal_bridge", "loop_out_blend"):
                 if new_fx_out is not None and new_fx_out.kind in (
                     "vinyl_brake", "backspin", "echo_out", "spiral_echo", "reverb_wash", "noise_riser",
@@ -560,12 +572,20 @@ class ReviewSession:
             changes_desc.append(f"re-otimização DDSP ({ddsp_steps or self.ddsp_steps} passos)")
 
         summary = f"Transição #{transition_index} ({ea.id}→{eb.id}): " + ", ".join(changes_desc)
+        # Problemas abertos nesta transição (e os do setlist inteiro) ANTES da mudança: o que pode tê-la motivado
+        open_codes = [
+            i.code for i in self.current_audit.issues if i.target in (f"transition:{transition_index}", "setlist")
+        ]
         return self._commit(
             candidate,
             tool="update_transition",
             target=f"transition:{transition_index}",
             summary=summary,
             reason=reason,
+            pair=(old.from_id, old.to_id),
+            style_before=old.style,
+            style_after=new_style,
+            issue_codes=open_codes,
             metrics_before={
                 "transition_score": old_audit.score,
                 "ddsp_loss": old_audit.ddsp_loss,
@@ -845,7 +865,7 @@ class ReviewSession:
                         + float(np.mean(ana_b.profile.slice_beats(b.cue_in, b.cue_in + n_beats).percussive_ratio))
                     )
                     style = infer_acoustic_style_target(
-                        a.bpm, b.bpm, hm.score, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
+                        a.bpm, b.bpm, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
                     )
                 else:
                     n_beats = max(4, min(16, a.cue_out - a.cue_in, b.cue_out - b.cue_in))
@@ -853,7 +873,7 @@ class ReviewSession:
 
                 bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
                 ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
-                fx_out = _default_fx_for_style(style, n_beats, hm.score)
+                fx_out = default_fx_for_style(style, n_beats, hm.score)
                 use_stems = style == "stem_vocal_bridge"
                 stem_mode = "vocal_duck_a" if use_stems else "none"
                 new_transitions.append(TransitionSpec(

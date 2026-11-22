@@ -48,6 +48,32 @@ SUGGESTED_GATEWAY_MODELS: tuple[dict[str, str], ...] = (
 )
 
 IssueSeverity = Literal["critical", "warning", "info"]
+
+# Estilos que o sistema manda o LLM usar para cada bandeira da auditoria: o protocolo do prompt do revisor
+# (`reviewer/agent.py`, `_SYSTEM_PROMPT`, passo 2) e o campo `suggestion` de cada problema, que o LLM também
+# lê na auditoria (`reviewer/audit.py`). Uma troca de estilo para um destes, com a bandeira aberta, é "forçada
+# por bandeira": o LLM aplicou a regra do próprio sistema, não um julgamento independente. Manter em sincronia
+# com o prompt e com as sugestões. Na dúvida, marcar como forçada é o lado seguro: a troca sai do treino em vez
+# de ensinar a regra do prompt como se fosse gosto.
+PROMPT_STYLE_RULES: dict[str, tuple[str, ...]] = {
+    "BASS_CLASH_HIGH": ("bass_swap",),  # prompt e sugestão
+    "BASS_CLASH_MODERATE": ("bass_swap",),  # prompt e sugestão
+    "HARMONIC_CLASH": ("echo_out", "filter_sweep", "drop_swap", "vinyl_brake_cut"),  # prompt e sugestão
+    "BPM_JUMP_LARGE": ("echo_out", "vinyl_brake_cut", "filter_sweep"),  # prompt e sugestão
+    "VOCAL_CLASH_HIGH": ("loop_out_blend",),  # sugestão: use estilo loop_out_blend com loop_a instrumental
+    "STYLE_FX_MISMATCH": ("bass_swap",),  # sugestão para loop_out_blend sem loop: mude para bass_swap
+    "REPETITIVE_STYLES": ("filter_sweep", "echo_out", "eq_blend"),  # sugestão do setlist inteiro
+}
+
+
+def style_flag_for(style: str, issue_codes: list[str] | tuple[str, ...]) -> str | None:
+    """A primeira bandeira entre `issue_codes` cuja regra (prompt ou sugestão) manda exatamente `style`."""
+    for code in issue_codes:
+        if style in PROMPT_STYLE_RULES.get(code, ()):
+            return code
+    return None
+
+
 ReviewVerdictKind = Literal["impeccable", "improved", "approved", "needs_attention"]
 
 
@@ -205,6 +231,12 @@ class ReviewChange(pydantic.BaseModel):
     score_after: float
     metrics_before: dict[str, Any] = pydantic.Field(default_factory=dict)
     metrics_after: dict[str, Any] = pydantic.Field(default_factory=dict)
+    # Só em mudanças de uma transição: o par (de, para), o estilo antes/depois e os códigos dos problemas
+    # da auditoria abertos naquela transição no momento da mudança (o que pode tê-la motivado).
+    pair: list[str] | None = None
+    style_before: str | None = None
+    style_after: str | None = None
+    issue_codes: list[str] = pydantic.Field(default_factory=list)
 
 
 class LLMReviewVerdict(pydantic.BaseModel):

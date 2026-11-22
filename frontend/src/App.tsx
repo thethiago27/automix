@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
-import { api, ApiError, getNativeBridge, pollJob } from './api/client';
+import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Loader2, X } from 'lucide-react';
+import { api, ApiError, getNativeBridge, isPlanConflict, pollJob } from './api/client';
 import { djConsole } from './audio/djConsole';
 import { audioEngine, type AudioSourceMeta, type PlayerState } from './audio/player';
 import { CamelotWheel } from './components/CamelotWheel';
@@ -16,15 +16,20 @@ import { ReviewModal } from './components/ReviewModal';
 import { TopBar } from './components/TopBar';
 import { TrainerView } from './components/TrainerView';
 import { TransportDock } from './components/TransportDock';
-import { IconButton } from './components/ui';
+import { Button, IconButton } from './components/ui';
 import { YamlEditorView } from './components/YamlEditorView';
 import type {
+  AbTestClip,
+  AbTestData,
+  AbVoteResult,
   HealthInfo,
   JobStatus,
+  ListeningSummary,
   MixAuditData,
   MixPlanData,
   MixSelection,
   ModelInfo,
+  PendingReviewData,
   ProjectSummary,
   ProjectUiState,
   RenderResultData,
@@ -80,6 +85,8 @@ export default function App() {
   const [plan, setPlan] = useState<MixPlanData | null>(null);
   const [lastRender, setLastRender] = useState<RenderResultData | null>(null);
   const [lastReview, setLastReview] = useState<ReviewReportData | null>(null);
+  const [pendingReview, setPendingReview] = useState<PendingReviewData | null>(null);
+  const [listening, setListening] = useState<ListeningSummary | null>(null);
   const [audit, setAudit] = useState<MixAuditData | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [activeModelPath, setActiveModelPath] = useState<string | null>(null);
@@ -139,6 +146,8 @@ export default function App() {
       setPlan(snap.plan);
       setLastRender(snap.last_render);
       setLastReview(snap.last_review ?? null);
+      setPendingReview(snap.pending_review ?? null);
+      setListening(snap.listening_tests ?? null);
       setModels(snap.models);
       setActiveModelPath(snap.active_model_path ?? null);
       setTrainHistory(snap.train_history);
@@ -288,6 +297,8 @@ export default function App() {
         });
         if (finalJob.status === 'error') {
           pushToast(finalJob.error ?? 'Erro no processamento', 'err');
+        } else if (finalJob.status === 'cancelled') {
+          pushToast(finalJob.message || 'Tarefa cancelada', 'ok');
         } else {
           pushToast(finalJob.message || 'Concluído', 'ok');
           onDone?.(finalJob);
@@ -298,6 +309,24 @@ export default function App() {
       } finally {
         setTimeout(() => setActiveJob((cur) => (cur?.id === jobId ? null : cur)), 1400);
       }
+    },
+    [pushToast, refreshState]
+  );
+
+  const cancelActiveJob = async () => {
+    if (!activeJob) return;
+    try {
+      setActiveJob(await api.cancelJob(activeJob.id));
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível cancelar a tarefa', 'err');
+    }
+  };
+
+  /** Erro numa mudança do plano. Em conflito de versão (412/409), recarrega o mix atual. */
+  const handlePlanError = useCallback(
+    (err: unknown, fallback: string) => {
+      pushToast(err instanceof Error ? err.message : fallback, 'err');
+      if (isPlanConflict(err)) void refreshState();
     },
     [pushToast, refreshState]
   );
@@ -420,6 +449,7 @@ export default function App() {
           project.id,
           modelPath ? { active_model_path: modelPath } : { clear_active_model: true }
         )
+        .then(() => refreshState())
         .catch(() => {});
     }
     pushToast(modelPath ? 'Modelo treinado ativado para este projeto' : 'Voltando ao modelo padrão');
@@ -592,7 +622,31 @@ export default function App() {
         setReviewOpen(true);
       });
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao iniciar a revisão com IA', 'err');
+      handlePlanError(err, 'Erro ao iniciar a revisão com IA');
+    }
+  };
+
+  const handleApplyPendingReview = async (overwrite: boolean) => {
+    try {
+      const res = await api.applyPendingReview(overwrite);
+      setPlan(res.plan);
+      setLastReview(res.review);
+      setPendingReview(null);
+      pushToast('Revisão da IA aplicada ao mix');
+      await refreshState();
+    } catch (err) {
+      // 409: o mix mudou de novo; o estado recarregado mostra a lista nova de mudanças
+      handlePlanError(err, 'Não foi possível aplicar a revisão');
+    }
+  };
+
+  const handleDiscardPendingReview = async () => {
+    try {
+      await api.discardPendingReview();
+      setPendingReview(null);
+      pushToast('Revisão descartada; o mix continua como está');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível descartar a revisão', 'err');
     }
   };
 
@@ -634,7 +688,7 @@ export default function App() {
       setPlan(res.plan);
       pushToast('Alterações do mix.yaml aplicadas');
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'mix.yaml inválido', 'err');
+      handlePlanError(err, 'mix.yaml inválido');
     }
   };
 
@@ -643,7 +697,7 @@ export default function App() {
       const res = await api.updatePlanTrack(trackIndex, patch);
       setPlan(res.plan);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao atualizar a música', 'err');
+      handlePlanError(err, 'Erro ao atualizar a música');
     }
   };
 
@@ -652,7 +706,7 @@ export default function App() {
       const res = await api.reorderPlanTracks(order);
       setPlan(res.plan);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao reordenar', 'err');
+      handlePlanError(err, 'Erro ao reordenar');
     }
   };
 
@@ -661,7 +715,7 @@ export default function App() {
       const res = await api.updateTransition(idx, patch);
       setPlan(res.plan);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao atualizar a transição', 'err');
+      handlePlanError(err, 'Erro ao atualizar a transição');
     }
   };
 
@@ -672,7 +726,7 @@ export default function App() {
       const imp = res.ddsp_metrics.improvement_pct ?? 0;
       pushToast(`Transição otimizada: ${imp >= 0 ? '+' : ''}${imp.toFixed(0)}% melhor que um crossfade simples`);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao otimizar a transição', 'err');
+      handlePlanError(err, 'Erro ao otimizar a transição');
     }
   };
 
@@ -708,7 +762,45 @@ export default function App() {
       const { job_id } = await api.renderMix(opts);
       void trackJob(job_id);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Erro ao exportar o mix', 'err');
+      handlePlanError(err, 'Erro ao exportar o mix');
+    }
+  };
+
+  const handleRunAbTest = (idx: number) =>
+    new Promise<AbTestData | null>((resolve) => {
+      api
+        .startAbTest(idx)
+        .then(({ job_id }) => trackJob(job_id, (job) => resolve((job.result as AbTestData | null) ?? null)))
+        .then(() => resolve(null))
+        .catch((err) => {
+          pushToast(err instanceof Error ? err.message : 'Não foi possível preparar a comparação', 'err');
+          resolve(null);
+        });
+    });
+
+  const handlePlayAbClip = (slot: 'a' | 'b', clip: AbTestClip, idx: number) => {
+    const tr = plan?.transitions[idx];
+    playSource({
+      id: `ab-${slot}-${clip.audio_url}`,
+      title: `Versão ${slot.toUpperCase()}`,
+      subtitle: tr ? `${tr.from_name} → ${tr.to_name} · comparação às cegas` : 'Comparação às cegas',
+      url: clip.audio_url,
+      badge: 'Às cegas',
+      deckLabel: slot.toUpperCase(),
+      accent: 'violet',
+      highlightStart: clip.transition_start_sec,
+      highlightEnd: clip.transition_end_sec,
+    });
+  };
+
+  const handleVoteAbTest = async (testId: string, choice: 'a' | 'b' | 'same'): Promise<AbVoteResult | null> => {
+    try {
+      const res = await api.voteAbTest(testId, choice);
+      setListening(res.listening_tests);
+      return res;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Não foi possível registrar o voto', 'err');
+      return null;
     }
   };
 
@@ -720,6 +812,7 @@ export default function App() {
     lr: number;
     device: string;
     use_reviewed: boolean;
+    include_flag_forced: boolean;
   }) => {
     try {
       setTrainHistory([]);
@@ -941,6 +1034,13 @@ export default function App() {
                 onOpenReview={() => setReviewOpen(true)}
                 onGoToExport={() => setTab('export')}
                 onGoToLibrary={() => setTab('library')}
+                abTest={{
+                  hasModel: Boolean(activeModelPath),
+                  isBusy,
+                  onRun: handleRunAbTest,
+                  onPlay: handlePlayAbClip,
+                  onVote: handleVoteAbTest,
+                }}
               />
             )}
 
@@ -1001,6 +1101,7 @@ export default function App() {
                 onSelectTrack={(tid) => setSelectedTrackId(tid)}
                 onPlayUrl={(meta) => playSource(meta, 0)}
                 onPlanUpdated={setPlan}
+                onPlanConflict={() => void refreshState()}
                 onToast={pushToast}
               />
             )}
@@ -1013,6 +1114,7 @@ export default function App() {
                 history={trainHistory}
                 lastTrain={lastTrain}
                 trainingData={trainingData}
+                listening={listening}
                 isTraining={isTraining}
                 trainProgress={activeJob?.progress ?? 0}
                 trainMessage={activeJob?.message ?? ''}
@@ -1047,6 +1149,8 @@ export default function App() {
                   <AlertCircle className="w-4 h-4 text-bad shrink-0" aria-hidden />
                 ) : activeJob.status === 'done' ? (
                   <CheckCircle2 className="w-4 h-4 text-ok shrink-0" aria-hidden />
+                ) : activeJob.status === 'cancelled' ? (
+                  <Ban className="w-4 h-4 text-muted shrink-0" aria-hidden />
                 ) : (
                   <Loader2 className="w-4 h-4 text-accent animate-spin shrink-0" aria-hidden />
                 )}
@@ -1060,6 +1164,19 @@ export default function App() {
                 style={{ width: `${Math.max(3, Math.round(activeJob.progress * 100))}%` }}
               />
             </div>
+            {(activeJob.status === 'queued' || activeJob.status === 'running') && (
+              <div className="mt-2.5 flex justify-end">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={activeJob.cancel_requested}
+                  onClick={() => void cancelActiveJob()}
+                  icon={<Ban className="w-3.5 h-3.5" />}
+                >
+                  {activeJob.cancel_requested ? 'Cancelando…' : 'Cancelar'}
+                </Button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1109,6 +1226,9 @@ export default function App() {
         isBusy={isBusy}
         llmHealth={health?.llm_review}
         lastReview={lastReview}
+        pendingReview={pendingReview}
+        onApplyPending={handleApplyPendingReview}
+        onDiscardPending={handleDiscardPendingReview}
         onClose={() => setReviewOpen(false)}
         onRunReview={(opts) => void handleReviewPlan(opts)}
       />

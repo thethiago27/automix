@@ -4,6 +4,11 @@ Cada linha do arquivo `.jsonl` é uma transição do mix final de uma revisão e
 O rótulo é o estilo que ficou no plano depois da revisão. O arquivo guarda só referências (caminhos,
 cues, duração, BPM, compatibilidade harmônica): o contexto espectral é montado de novo na hora do
 treino, a partir da análise das duas faixas, sempre com os cues e a duração FINAIS da revisão.
+
+Cada linha registra também quais problemas da auditoria estavam abertos na transição quando a IA trocou
+o estilo, e se algum deles é uma bandeira cujo protocolo no prompt do revisor manda exatamente o estilo
+escolhido (ex.: `BASS_CLASH_*` → `bass_swap`). Essas trocas "forçadas por bandeira" ensinam as regras do
+prompt e da auditoria, não o gosto de DJs; o treino as separa das trocas "livres" (`label_origin`).
 """
 
 from __future__ import annotations
@@ -12,15 +17,25 @@ import json
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+from typing import Literal
 
 from ..domain import TRANSITION_STYLES, TrackAnalysis, TransitionStyle
 from ..io import load_analysis
 
-DATASET_VERSION = 1
+# v2: `audit_flags`, `style_flag` e `flags_recorded` (linhas v1 continuam válidas, com origem desconhecida)
+DATASET_VERSION = 2
+
+LabelOrigin = Literal["unchanged", "forced", "free", "unknown"]
 
 
 def _norm(path: str) -> str:
     return str(Path(path).expanduser().resolve())
+
+
+def pair_group_key(file_a: str, file_b: str) -> str:
+    """Par de músicas sem ordem (A→B e B→A contam juntos): unidade das separações treino/validação."""
+    a, b = sorted((_norm(file_a), _norm(file_b)))
+    return f"{a}|{b}"
 
 
 @dataclass(frozen=True)
@@ -49,16 +64,30 @@ class ReviewedTransition:
     review_score_after: float = 0.0
     model_id: str = ""
     created_at: str = ""
+    # Problemas da auditoria abertos na transição no momento em que a IA trocou o estilo
+    audit_flags: tuple[str, ...] = ()
+    # Bandeira entre `audit_flags` cujo protocolo do prompt manda o estilo final (None = troca livre)
+    style_flag: str | None = None
+    # False nas linhas gravadas antes de o registro das bandeiras existir (origem desconhecida)
+    flags_recorded: bool = False
 
     @property
     def style_changed(self) -> bool:
         return self.original_style is not None and self.original_style != self.style
 
     @property
+    def label_origin(self) -> LabelOrigin:
+        """De onde vem o rótulo: estilo mantido, troca forçada por bandeira, troca livre ou desconhecida."""
+        if self.style_flag:
+            return "forced"
+        if not self.style_changed:
+            return "unchanged"
+        return "free" if self.flags_recorded else "unknown"
+
+    @property
     def pair_key(self) -> str:
         """Par de músicas sem ordem (A→B e B→A contam juntos): unidade da separação treino/validação."""
-        a, b = sorted((_norm(self.file_a), _norm(self.file_b)))
-        return f"{a}|{b}"
+        return pair_group_key(self.file_a, self.file_b)
 
     @property
     def key(self) -> str:
@@ -72,6 +101,8 @@ class ReviewedTransition:
     def from_dict(cls, raw: dict) -> ReviewedTransition:
         known = {f.name for f in fields(cls)}
         data = {k: v for k, v in raw.items() if k in known}
+        if "audit_flags" in data:
+            data["audit_flags"] = tuple(str(c) for c in (data["audit_flags"] or ()))
         ex = cls(**data)
         if ex.style not in TRANSITION_STYLES:
             raise ValueError(f"estilo desconhecido: {ex.style!r}")

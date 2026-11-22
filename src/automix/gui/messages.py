@@ -9,7 +9,12 @@ reconhecida nunca vai para a tela: cai num texto genérico.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ..domain import MixPlan
 
 # Mesmos nomes de `TRANSITION_STYLE_META` em frontend/src/utils/music.ts.
 STYLE_TITLES: dict[str, str] = {
@@ -20,6 +25,9 @@ STYLE_TITLES: dict[str, str] = {
     "stem_vocal_bridge": "Ponte vocal",
     "drop_swap": "Troca no drop",
     "vinyl_brake_cut": "Freio de vinil",
+    "loop_out_blend": "Loop na saída",
+    "backspin_cut": "Spinback no prato",
+    "riser_drop_swap": "Subida no drop",
 }
 
 # Mesmos rótulos de `VERDICT_LABEL` em frontend/src/components/ReviewModal.tsx.
@@ -54,7 +62,29 @@ _JOB_FAILURE_LEAD: dict[str, str] = {
     "render": "Não foi possível exportar o mix.",
     "train": "O treino do modelo não terminou.",
     "project_open": "Não foi possível abrir o projeto.",
+    "ab_test": "Não foi possível preparar o teste de escuta.",
 }
+
+# Mensagem final de cada tipo de tarefa cancelada pelo usuário.
+_JOB_CANCELLED: dict[str, str] = {
+    "analyze": "Análise cancelada. As músicas já analisadas continuam na biblioteca.",
+    "demo": "Criação das músicas de exemplo cancelada.",
+    "auto_plan": "Criação do mix cancelada. O mix anterior continua como estava.",
+    "review": "Revisão com IA cancelada. O mix continua como estava.",
+    "render": "Exportação cancelada.",
+    "train": "Treino cancelado. Nenhum modelo novo foi salvo.",
+    "ab_test": "Teste de escuta cancelado.",
+}
+
+# Avisos de conflito de versão do mix (ETag/If-Match → 412; mudança durante o cálculo → 409).
+PLAN_STALE_412 = (
+    "O mix mudou desde que esta tela foi carregada (talvez a revisão da IA tenha terminado). "
+    "A versão atual foi recarregada: confira e refaça a mudança."
+)
+PLAN_CHANGED_409 = "O mix mudou enquanto esta mudança era calculada. Nada foi gravado: tente de novo."
+PENDING_REVIEW_CONFLICT_409 = (
+    "O mix mudou depois que a revisão começou. Usar a revisão descarta estas mudanças suas:"
+)
 
 _RE_RENDER_TRACK = re.compile(r"^\s*\[(\d+)/(\d+)\]\s*Carregando")
 _RE_RENDER_TRANSITION = re.compile(r"^\s*Mixando transição (\S+) -> (\S+) \((\w+)")
@@ -96,28 +126,141 @@ def review_done(
 
 
 def train_done(
-    style_accuracy_pct: float,
+    style_accuracy_pct: float | None,
     *,
     reviewed_examples: int = 0,
     net_agreement_pct: float | None = None,
     rule_agreement_pct: float | None = None,
+    net_ci_pct: Sequence[float] | None = None,
 ) -> str:
     """Resumo de um treino concluído.
 
-    Com transições de teste revisadas pela IA, mostra se o modelo já escolhe como a revisão melhor
-    que a regra fixa; senão, só o acerto nos exemplos.
+    Com transições revisadas avaliadas fora do treino, mostra o acordo do modelo e o da regra fixa com a
+    revisão (com a margem de erro do modelo). É só indicação: com poucas revisões a margem é larga, e a
+    decisão de usar o modelo deve vir do teste de escuta. Sem revisadas, mostra quanto imita a regra.
     """
     if net_agreement_pct is not None and rule_agreement_pct is not None:
+        margin = ""
+        if net_ci_pct is not None and len(net_ci_pct) == 2:
+            margin = f" (margem: {net_ci_pct[0]:.0f}–{net_ci_pct[1]:.0f}%)"
         return (
-            f"Modelo treinado: escolhe o mesmo estilo que a revisão da IA em {net_agreement_pct:.0f}% "
-            f"das transições de teste (a regra fixa escolhe em {rule_agreement_pct:.0f}%)"
+            f"Modelo treinado: escolhe o mesmo estilo que a revisão da IA em {net_agreement_pct:.0f}%{margin} "
+            f"das transições de teste; a regra fixa, em {rule_agreement_pct:.0f}%"
         )
     if reviewed_examples:
-        return (
-            f"Modelo treinado com {plural(reviewed_examples, 'transição revisada', 'transições revisadas')} "
-            f"pela IA: acerta o estilo em {style_accuracy_pct:.0f}% dos exemplos"
+        return f"Modelo treinado com {plural(reviewed_examples, 'transição revisada', 'transições revisadas')} pela IA"
+    if style_accuracy_pct is not None:
+        return f"Modelo treinado: imita a regra fixa em {style_accuracy_pct:.0f}% dos exemplos de teste"
+    return "Modelo treinado"
+
+
+def review_conflict(n_user_changes: int) -> str:
+    """Revisão terminada sobre um mix que o usuário mudou no meio do caminho: guardada, não aplicada."""
+    what = plural(n_user_changes, "mudança sua", "mudanças suas") if n_user_changes else "mudanças suas"
+    return (
+        f"A revisão terminou, mas o mix mudou enquanto a IA trabalhava ({what}). "
+        "Nada foi sobrescrito: abra a revisão para escolher o que fazer."
+    )
+
+
+AB_TEST_SAME_STYLE = "A regra fixa e o modelo escolhem o mesmo estilo aqui: não há o que comparar."
+_AB_TEST_STEPS = (
+    "Perguntando ao modelo e à regra fixa qual estilo usar…",
+    "Ajustando as curvas das duas versões…",
+    "Preparando a versão A…",
+    "Preparando a versão B…",
+)
+
+
+def ab_test_step(step: int) -> str:
+    """Progresso do teste de escuta, sem revelar qual versão é a regra e qual é o modelo."""
+    return _AB_TEST_STEPS[max(0, min(step, len(_AB_TEST_STEPS) - 1))]
+
+
+def job_cancelling(kind: str) -> str:
+    return "Cancelando… a tarefa para no próximo ponto seguro."
+
+
+def job_cancelled(kind: str, extra: Mapping[str, Any] | None = None) -> str:
+    if kind == "auto_plan" and extra and extra.get("plan_created"):
+        return "Mix criado; a revisão com IA foi cancelada."
+    return _JOB_CANCELLED.get(kind, "Tarefa cancelada.")
+
+
+MIX_REPLACED = "O mix foi trocado por outro (as músicas não são mais as mesmas)."
+
+
+def _track_label(index: int, file: str) -> str:
+    return f"Música {index + 1} ({Path(file).stem})"
+
+
+def describe_plan_changes(base: MixPlan, current: MixPlan, *, limit: int = 12) -> list[str]:
+    """O que mudou de `base` para `current`, em frases curtas, por música (id) e por transição (par).
+
+    Serve para o usuário decidir o que fazer com uma revisão em conflito: ela foi calculada sobre `base`,
+    e o mix atual é `current`. Índices mudam ao reordenar, por isso a comparação é por id e por par.
+    """
+    out: list[str] = []
+    base_ids = [t.id for t in base.tracks]
+    cur_ids = [t.id for t in current.tracks]
+    # O planner numera as faixas por posição (t1…tN): um mix novo reaproveita os ids com outras músicas
+    base_files = {t.id: str(Path(t.file)) for t in base.tracks}
+    if set(base_ids) != set(cur_ids) or any(base_files[t.id] != str(Path(t.file)) for t in current.tracks):
+        return [MIX_REPLACED]
+    if base_ids != cur_ids:
+        out.append("A ordem das músicas mudou.")
+
+    base_tracks = {t.id: t for t in base.tracks}
+    for i, t in enumerate(current.tracks):
+        old = base_tracks[t.id]
+        label = _track_label(i, t.file)
+        if old.cue_in != t.cue_in:
+            out.append(f"{label}: ponto de entrada mudou ({old.cue_in} → {t.cue_in}).")
+        if old.cue_out != t.cue_out:
+            out.append(f"{label}: ponto de saída mudou ({old.cue_out} → {t.cue_out}).")
+        if old.pitch_shift_semitones != t.pitch_shift_semitones:
+            out.append(f"{label}: tom mudou ({old.pitch_shift_semitones:+d} → {t.pitch_shift_semitones:+d}).")
+        if abs(old.gain_db - t.gain_db) > 1e-6:
+            out.append(f"{label}: volume mudou ({old.gain_db:+.1f} → {t.gain_db:+.1f} dB).")
+        if old.fx != t.fx:
+            out.append(f"{label}: efeitos mudaram.")
+        if old.loops != t.loops or old.cuts != t.cuts:
+            out.append(f"{label}: loops ou cortes mudaram.")
+
+    names = {t.id: Path(t.file).stem for t in current.tracks}
+    base_trs = {(tr.from_id, tr.to_id): tr for tr in base.transitions}
+    cur_trs = {(tr.from_id, tr.to_id): tr for tr in current.transitions}
+    for pair, tr in cur_trs.items():
+        label = f"Transição {names.get(pair[0], pair[0])} → {names.get(pair[1], pair[1])}"
+        old_tr = base_trs.get(pair)
+        if old_tr is None:
+            continue  # par novo: já coberto por "A ordem das músicas mudou"
+        if old_tr.style != tr.style:
+            out.append(
+                f"{label}: estilo {STYLE_TITLES.get(old_tr.style, old_tr.style)} → "
+                f"{STYLE_TITLES.get(tr.style, tr.style)}."
+            )
+        if old_tr.beats != tr.beats:
+            out.append(f"{label}: duração {old_tr.beats} → {tr.beats} batidas.")
+        other = (
+            old_tr.tempo_ramp != tr.tempo_ramp
+            or (old_tr.use_stems, old_tr.stem_mode) != (tr.use_stems, tr.stem_mode)
+            or old_tr.fx_out != tr.fx_out
+            or old_tr.fx_in != tr.fx_in
+            or old_tr.loop_a != tr.loop_a
+            or old_tr.loop_b != tr.loop_b
         )
-    return f"Modelo treinado: acerta o estilo em {style_accuracy_pct:.0f}% dos exemplos"
+        if other:
+            out.append(f"{label}: efeitos, loops ou rampa de andamento mudaram.")
+        elif old_tr.curves != tr.curves and old_tr.style == tr.style and old_tr.beats == tr.beats:
+            out.append(f"{label}: curvas de volume e EQ mudaram.")
+
+    if base.master != current.master:
+        out.append("Os ajustes finais do mix (volume-alvo, pico) mudaram.")
+    if len(out) > limit:
+        rest = len(out) - (limit - 1)
+        out = out[: limit - 1] + [f"E mais {plural(rest, 'mudança', 'mudanças')}."]
+    return out
 
 
 def render_step(raw: str, track_ids: Sequence[str] = ()) -> str:

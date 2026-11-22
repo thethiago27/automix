@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import shutil
 import threading
@@ -16,13 +17,14 @@ from typing import Any
 import numpy as np
 
 from ..analysis import load_audio
+from ..cancellation import OperationCancelled
 from ..domain import MixPlan, TempoRamp, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
 from ..io import load_analysis, load_mixplan, save_analysis, save_mixplan
 from ..ml import load_reviewed_transitions
 from ..render import save_audio
-from .messages import job_failure
+from .messages import job_cancelled, job_cancelling, job_failure
 from .projects import (
     PROJECT_MANIFEST,
     PROJECT_SCHEMA_VERSION,
@@ -55,7 +57,7 @@ _UNSET: Any = object()
 class Job:
     id: str
     kind: str
-    status: str = "queued"  # queued | running | done | error
+    status: str = "queued"  # queued | running | done | error | cancelled
     progress: float = 0.0
     message: str = "Na fila..."
     logs: list[str] = field(default_factory=list)
@@ -64,6 +66,16 @@ class Job:
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    # Cancelamento cooperativo: o pedido só marca o evento; a tarefa confere nos pontos de checagem
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def should_cancel(self) -> bool:
+        """Função de checagem passada às tarefas longas (`automix.cancellation`)."""
+        return self.cancel_event.is_set()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,15 +90,22 @@ class Job:
             "error": self.error,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
+            "cancel_requested": self.cancel_requested,
         }
 
 
 class JobManager:
-    """Executa tarefas pesadas de DSP/ML em background sem travar a interface."""
+    """Executa tarefas pesadas de DSP/ML em background sem travar a interface.
+
+    As threads NÃO são daemon: uma thread daemon é parada de forma abrupta no encerramento do processo
+    e pode deixar um arquivo gravado pela metade. No encerramento, `shutdown()` pede o cancelamento de
+    todas as tarefas e espera cada uma chegar a um ponto de checagem.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._jobs: dict[str, Job] = {}
+        self._threads: dict[str, threading.Thread] = {}
 
     def submit(self, kind: str, fn: Callable[[Job], Any]) -> Job:
         job = Job(id=uuid.uuid4().hex[:10], kind=kind)
@@ -104,6 +123,12 @@ class JobManager:
                     job.progress = 1.0
                     job.status = "done"
                     job.finished_at = time.time()
+            except OperationCancelled:
+                with self._lock:
+                    job.status = "cancelled"
+                    job.message = job_cancelled(kind, job.extra)
+                    job.logs.append("Tarefa cancelada a pedido do usuário.")
+                    job.finished_at = time.time()
             except Exception as exc:
                 with self._lock:
                     job.error = job_failure(kind, exc)
@@ -111,10 +136,38 @@ class JobManager:
                     job.message = job.error
                     job.logs.append(f"ERRO: {type(exc).__name__}: {exc}")
                     job.finished_at = time.time()
+            finally:
+                with self._lock:
+                    self._threads.pop(job.id, None)
 
-        t = threading.Thread(target=_runner, name=f"automix-job-{kind}-{job.id}", daemon=True)
+        t = threading.Thread(target=_runner, name=f"automix-job-{kind}-{job.id}", daemon=False)
+        with self._lock:
+            self._threads[job.id] = t
         t.start()
         return job
+
+    def cancel(self, job_id: str) -> Job | None:
+        """Pede o cancelamento. A tarefa segue "running" até chegar a um ponto de checagem e sair."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status not in ("queued", "running"):
+                return job
+            if not job.cancel_event.is_set():
+                job.cancel_event.set()
+                job.message = job_cancelling(job.kind)
+                job.logs.append("Cancelamento pedido: a tarefa para no próximo ponto seguro.")
+            return job
+
+    def shutdown(self, timeout: float = 10.0) -> None:
+        """Pede o cancelamento de todas as tarefas e espera até `timeout` segundos por elas."""
+        with self._lock:
+            for job in self._jobs.values():
+                if job.status in ("queued", "running"):
+                    job.cancel_event.set()
+            threads = list(self._threads.values())
+        deadline = time.monotonic() + max(0.0, timeout)
+        for t in threads:
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def update(
         self,
@@ -128,7 +181,7 @@ class JobManager:
         with self._lock:
             if progress is not None:
                 job.progress = max(0.0, min(1.0, float(progress)))
-            if message is not None:
+            if message is not None and not job.cancel_event.is_set():
                 job.message = message
             if log is not None:
                 job.logs.append(log)
@@ -500,6 +553,17 @@ class StudioState:
         self.training_state_path = self.training_dir / TRAINING_STATE_FILE
         # Transições aprovadas nas revisões por IA, compartilhadas entre projetos
         self.reviewed_dataset_path = self.training_dir / "reviewed_transitions.jsonl"
+        # Votos dos testes de escuta às cegas regra × modelo, compartilhados entre projetos
+        self.listening_tests_path = self.training_dir / "listening_tests.jsonl"
+        # Testes A/B gerados e ainda sem voto (o que é A e o que é B fica só aqui até o voto)
+        self.ab_tests: dict[str, dict[str, Any]] = {}
+
+        # Versão do plano: contador que nunca volta (nem ao trocar de projeto) e sobe a cada troca de
+        # `self.plan`. É o validador do lost update: quem leu o plano na versão v só grava se ainda é v.
+        self._plan: MixPlan | None = None
+        self._plan_version = 0
+        # Revisão por IA que terminou com o plano já alterado pelo usuário: guardada, nunca aplicada sozinha
+        self.pending_review: dict[str, Any] | None = None
 
         self.jobs = JobManager()
         self._projects: dict[str, ProjectRef] = {}
@@ -509,7 +573,6 @@ class StudioState:
         self._tracks: dict[str, TrackRecord] = {}
         self._path_to_id: dict[str, str] = {}
         self._allowed_files: set[Path] = set()
-        self.plan: MixPlan | None = None
         self.plan_path: Path | None = None
         self.plan_base_dir: Path = self.studio_root
         self.last_render: dict[str, Any] | None = None
@@ -549,6 +612,37 @@ class StudioState:
                 self._open_fallback_or_create()
         else:
             self._open_fallback_or_create()
+
+    # --- Plano ativo e versão (compare-and-set) ---
+
+    @property
+    def plan(self) -> MixPlan | None:
+        return self._plan
+
+    @plan.setter
+    def plan(self, value: MixPlan | None) -> None:
+        with self._lock:
+            self._plan = value
+            self._plan_version += 1
+
+    @property
+    def plan_version(self) -> int:
+        with self._lock:
+            return self._plan_version
+
+    @staticmethod
+    def etag_for(version: int) -> str:
+        return f'"plan-{int(version)}"'
+
+    def plan_etag(self) -> str | None:
+        """Validador forte do plano (RFC 9110 §8.8.3), `None` quando não há plano."""
+        with self._lock:
+            return None if self._plan is None else self.etag_for(self._plan_version)
+
+    def snapshot_plan(self) -> tuple[MixPlan | None, int]:
+        """`(plano, versão)` lidos juntos, sob o lock."""
+        with self._lock:
+            return self._plan, self._plan_version
 
     @property
     def active_project(self) -> ProjectRef:
@@ -628,10 +722,49 @@ class StudioState:
     def training_data_summary(self) -> dict[str, int]:
         """Quantas transições revisadas pela IA estão guardadas para o treino (e quantas mudaram de estilo)."""
         examples = load_reviewed_transitions(self.reviewed_dataset_path)
+        origins = [ex.label_origin for ex in examples]
         return {
             "reviewed_transitions": len(examples),
             "style_changed": sum(1 for ex in examples if ex.style_changed),
+            "flag_forced": origins.count("forced"),
+            "free_changes": origins.count("free"),
+            "unknown_origin": origins.count("unknown"),
         }
+
+    # --- Testes de escuta às cegas (regra × modelo) ---
+
+    def append_listening_result(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            self.listening_tests_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.listening_tests_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"v": 1, **record}, ensure_ascii=False) + "\n")
+
+    def listening_summary(self, model_path: str | None = None) -> dict[str, Any]:
+        """Placar dos testes de escuta: todos e, com `model_path`, só os desse modelo."""
+        records: list[dict[str, Any]] = []
+        if self.listening_tests_path.exists():
+            for line in self.listening_tests_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    raw = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(raw, dict) and raw.get("winner") in ("rule", "net", "tie"):
+                    records.append(raw)
+
+        def _count(items: list[dict[str, Any]]) -> dict[str, int]:
+            winners = [r["winner"] for r in items]
+            return {
+                "total": len(items),
+                "net_wins": winners.count("net"),
+                "rule_wins": winners.count("rule"),
+                "ties": winners.count("tie"),
+            }
+
+        out: dict[str, Any] = {"all": _count(records), "model_path": model_path, "model": None}
+        if model_path:
+            key = str(Path(model_path).expanduser().resolve())
+            out["model"] = _count([r for r in records if r.get("model_path") == key])
+        return out
 
     # --- Persistência e ciclo de vida dos Projetos ---
 
@@ -731,11 +864,61 @@ class StudioState:
                 "stats": self._build_project_stats(),
                 "last_render": self.last_render,
                 "last_review": self.last_review,
+                "pending_review": self._persist_pending_review(proj_dir),
                 "fx_preview": self.fx_preview,
                 "transition_auditions": {str(k): v for k, v in self.transition_auditions.items()},
             }
             atomic_write_json(proj_dir / PROJECT_MANIFEST, manifest)
             self._save_registry()
+
+    def _persist_pending_review(self, proj_dir: Path) -> dict[str, Any] | None:
+        """Grava os planos da revisão pendente em `reviews/` e devolve a entrada do manifesto."""
+        pending = self.pending_review
+        if pending is None:
+            return None
+        reviews_dir = proj_dir / "reviews"
+        reviews_dir.mkdir(parents=True, exist_ok=True)
+        plan_file = reviews_dir / "pending_review.yaml"
+        base_file = reviews_dir / "pending_review_base.yaml"
+        if not pending.get("persisted"):
+            save_mixplan(pending["plan"], plan_file)
+            save_mixplan(pending["base_plan"], base_file)
+            pending["persisted"] = True
+        return {
+            "review": pending["review"],
+            "created_at": pending.get("created_at"),
+            "plan_file": plan_file.relative_to(proj_dir).as_posix(),
+            "base_plan_file": base_file.relative_to(proj_dir).as_posix(),
+        }
+
+    def _hydrate_pending_review(self, raw: Any, proj_dir: Path) -> dict[str, Any] | None:
+        if not isinstance(raw, dict) or not isinstance(raw.get("review"), dict):
+            return None
+        try:
+            plan = load_mixplan(proj_dir / str(raw["plan_file"]))
+            base_plan = load_mixplan(proj_dir / str(raw["base_plan_file"]))
+        except Exception:
+            return None
+        # Depois de reabrir, a versão em que a revisão começou não existe mais: aplicar exige confirmação
+        return {
+            "review": dict(raw["review"]),
+            "plan": plan,
+            "base_plan": base_plan,
+            "base_version": None,
+            "created_at": raw.get("created_at"),
+            "persisted": True,
+        }
+
+    def clear_pending_review(self) -> None:
+        with self._lock:
+            self.pending_review = None
+            if self._active_project_id and self._active_project_id in self._projects:
+                reviews_dir = self._projects[self._active_project_id].path / "reviews"
+                for name in ("pending_review.yaml", "pending_review_base.yaml"):
+                    try:
+                        (reviews_dir / name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _clear_active_memory(self) -> None:
         self._tracks.clear()
@@ -745,6 +928,8 @@ class StudioState:
         self.plan_path = None
         self.last_render = None
         self.last_review = None
+        self.pending_review = None
+        self.ab_tests.clear()
         self.transition_auditions.clear()
         self.fx_preview = None
         self.active_model_path = None
@@ -932,6 +1117,7 @@ class StudioState:
             self.last_render = self._hydrate_render_artifact(manifest.get("last_render"), proj_dir, ref.id)
             if isinstance(manifest.get("last_review"), dict):
                 self.last_review = dict(manifest["last_review"])
+            self.pending_review = self._hydrate_pending_review(manifest.get("pending_review"), proj_dir)
             self.transition_auditions = self._hydrate_auditions(
                 manifest.get("transition_auditions"), proj_dir, ref.id,
             )
