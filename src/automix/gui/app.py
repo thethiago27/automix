@@ -1,23 +1,25 @@
-"""Launcher do AutoMix Studio: janela desktop nativa macOS (pywebview) com fallback para navegador."""
+"""Launcher do AutoMix Studio: aplicativo desktop nativo macOS (SwiftUI) + servidor FastAPI."""
 
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
-import webbrowser
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 
 from ..cancellation import OperationCancelled, raise_if_cancelled
-from .server import STATIC_DIR, create_app
+from .server import create_app
 from .state import Job, StudioState
+
+MACOS_PACKAGE_DIR = Path(__file__).resolve().parents[3] / "macos" / "AutoMixStudio"
 
 
 def _find_free_port(host: str = "127.0.0.1") -> int:
@@ -39,119 +41,60 @@ def _wait_for_server(url: str, timeout: float = 10.0) -> bool:
     return False
 
 
-class NativeBridge:
-    """API nativa macOS/Desktop exposta ao JavaScript via `window.pywebview.api`."""
+def _find_or_build_native_app(
+    app_binary: str | Path | None = None,
+    *,
+    build_if_missing: bool = True,
+) -> Path:
+    """Localiza (ou compila via SwiftPM) o binário nativo macOS `AutoMixStudio`."""
+    explicit = app_binary or os.environ.get("AUTOMIX_APP_BINARY")
+    if explicit:
+        cand = Path(explicit).expanduser().resolve()
+        if cand.is_file():
+            return cand
+        raise FileNotFoundError(f"Binário AutoMixStudio não encontrado em {cand}")
 
-    def __init__(self) -> None:
-        self._window: Any = None
+    sources_dir = MACOS_PACKAGE_DIR / "Sources"
+    newest_swift_mtime = (
+        max((p.stat().st_mtime for p in sources_dir.rglob("*.swift")), default=0.0)
+        if sources_dir.exists()
+        else 0.0
+    )
 
-    def attach(self, window: Any) -> None:
-        self._window = window
+    release_bin = MACOS_PACKAGE_DIR / ".build" / "release" / "AutoMixStudio"
+    debug_bin = MACOS_PACKAGE_DIR / ".build" / "debug" / "AutoMixStudio"
+    candidates = [release_bin, debug_bin]
+    existing = [c for c in candidates if c.is_file()]
 
-    def is_native(self) -> bool:
-        return True
+    for cand in existing:
+        if cand.stat().st_mtime >= newest_swift_mtime:
+            return cand
 
-    def pick_audio_files(self) -> list[str]:
-        import webview
+    if not build_if_missing:
+        if existing:
+            return existing[0]
+        raise FileNotFoundError(f"Binário AutoMixStudio não encontrado em {MACOS_PACKAGE_DIR / '.build'}")
 
-        if self._window is None:
-            return []
-        result = self._window.create_file_dialog(
-            webview.FileDialog.OPEN,
-            allow_multiple=True,
-            file_types=("Arquivos de Áudio (*.wav;*.mp3;*.flac;*.m4a;*.ogg;*.aiff;*.aif)", "Todos (*.*)"),
-        )
-        return [str(p) for p in result] if result else []
+    try:
+        subprocess.run(["swift", "build", "-c", "release"], cwd=str(MACOS_PACKAGE_DIR), check=True)
+    except Exception:
+        if existing:
+            return existing[0]
+        raise
 
-    def pick_audio_folder(self) -> list[str]:
-        import webview
-
-        if self._window is None:
-            return []
-        result = self._window.create_file_dialog(webview.FileDialog.FOLDER)
-        return [str(p) for p in result] if result else []
-
-    def pick_project_folder(self) -> str | None:
-        import webview
-
-        if self._window is None:
-            return None
-        result = self._window.create_file_dialog(webview.FileDialog.FOLDER)
-        return str(result[0]) if result else None
-
-    def pick_mixplan(self) -> str | None:
-        import webview
-
-        if self._window is None:
-            return None
-        result = self._window.create_file_dialog(
-            webview.FileDialog.OPEN,
-            allow_multiple=False,
-            file_types=("Roteiro AutoMix (*.yaml;*.yml)",),
-        )
-        return str(result[0]) if result else None
-
-    def save_mixplan_dialog(self, default_name: str = "mix.yaml") -> str | None:
-        import webview
-
-        if self._window is None:
-            return None
-        result = self._window.create_file_dialog(
-            webview.FileDialog.SAVE,
-            save_filename=default_name,
-            file_types=("Roteiro AutoMix (*.yaml)",),
-        )
-        if not result:
-            return None
-        return str(result[0] if isinstance(result, (list, tuple)) else result)
-
-    def save_audio_dialog(self, default_name: str = "automix_set.wav") -> str | None:
-        import webview
-
-        if self._window is None:
-            return None
-        result = self._window.create_file_dialog(
-            webview.FileDialog.SAVE,
-            save_filename=default_name,
-            file_types=("Áudio (*.wav;*.flac;*.mp3;*.m4a;*.ogg)",),
-        )
-        if not result:
-            return None
-        return str(result[0] if isinstance(result, (list, tuple)) else result)
-
-    def pick_model_file(self) -> str | None:
-        import webview
-
-        if self._window is None:
-            return None
-        result = self._window.create_file_dialog(
-            webview.FileDialog.OPEN,
-            allow_multiple=False,
-            file_types=("Modelo PyTorch (*.pt)",),
-        )
-        return str(result[0]) if result else None
-
-    def reveal_in_finder(self, path: str) -> bool:
-        p = Path(path).expanduser().resolve()
-        if not p.exists():
-            return False
-        if sys.platform == "darwin":
-            subprocess.Popen(["open", "-R", str(p)])
-            return True
-        if sys.platform.startswith("linux"):
-            subprocess.Popen(["xdg-open", str(p.parent)])
-            return True
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", "/select,", str(p)])
-            return True
-        return False
+    if release_bin.is_file():
+        return release_bin
+    if existing:
+        return existing[0]
+    raise FileNotFoundError(f"Binário AutoMixStudio não encontrado após build em {release_bin}")
 
 
 def launch_gui(
     *,
     host: str = "127.0.0.1",
     port: int = 0,
-    browser: bool = False,
+    server_only: bool = False,
+    app_binary: str | Path | None = None,
     debug: bool = False,
     workspace: str | Path | None = None,
     project: str | Path | None = None,
@@ -159,14 +102,7 @@ def launch_gui(
     inputs: list[str] | None = None,
     no_open: bool = False,
 ) -> int:
-    """Inicia o servidor FastAPI do AutoMix Studio e abre a janela nativa (pywebview) ou navegador."""
-    if not (STATIC_DIR / "index.html").exists():
-        print(
-            "Aviso: assets do frontend não encontrados em src/automix/gui/static/. "
-            "Execute `npm --prefix frontend run build` para compilar a interface.",
-            file=sys.stderr,
-        )
-
+    """Inicia o servidor FastAPI do AutoMix Studio e abre o aplicativo nativo macOS (SwiftUI)."""
     # Se o usuário passou uma pasta de projeto AutoMix (com project.json) como único argumento, abre como projeto
     resolved_project = project
     resolved_inputs = list(inputs) if inputs else None
@@ -282,47 +218,39 @@ def launch_gui(
     url = f"http://{host}:{actual_port}"
     if not _wait_for_server(url, timeout=10.0):
         print("Erro: servidor AutoMix Studio não respondeu a tempo.", file=sys.stderr)
+        server.should_exit = True
+        server_thread.join(timeout=2.0)
+        state.jobs.shutdown(timeout=10.0)
         return 1
 
-    use_native = not browser
-    if use_native:
+    if server_only or no_open:
+        print(f"AutoMix Studio API rodando em {url} (pressione Ctrl+C para encerrar)", flush=True)
         try:
-            import webview
-        except ImportError:
-            print("pywebview não instalado — abrindo AutoMix Studio no navegador.", file=sys.stderr)
-            use_native = False
-
-    if use_native:
-        import webview
-
-        bridge = NativeBridge()
-        window = webview.create_window(
-            title="AutoMix Studio — AI DJ Engine",
-            url=url,
-            js_api=bridge,
-            width=1460,
-            height=920,
-            min_size=(1120, 720),
-            background_color="#0a0d14",
-            text_select=True,
-        )
-        bridge.attach(window)
-        try:
-            webview.start(debug=debug)
+            while server_thread.is_alive():
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            pass
         finally:
             server.should_exit = True
             server_thread.join(timeout=2.0)
-            # Tarefas em threads não-daemon: pede o cancelamento e espera cada uma parar num ponto seguro
             state.jobs.shutdown(timeout=10.0)
         return 0
 
-    print(f"AutoMix Studio rodando em {url} (pressione Ctrl+C para encerrar)")
-    if not no_open:
-        webbrowser.open(url)
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        while server_thread.is_alive():
-            time.sleep(0.25)
+        binary = _find_or_build_native_app(app_binary)
+        proc = subprocess.Popen([str(binary), "--backend-url", url])
+        proc.wait()
     except KeyboardInterrupt:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
         server.should_exit = True
         server_thread.join(timeout=2.0)
         state.jobs.shutdown(timeout=10.0)
@@ -336,17 +264,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--project", help="nome ou pasta do projeto AutoMix para abrir (ou criar)")
     parser.add_argument("--plan", help="arquivo mix.yaml para abrir inicialmente")
-    parser.add_argument("--browser", action="store_true", help="abre no navegador em vez da janela desktop nativa")
+    parser.add_argument(
+        "--server-only",
+        action="store_true",
+        help="inicia apenas o servidor FastAPI sem abrir o aplicativo macOS nativo",
+    )
+    parser.add_argument("--app-binary", help="caminho para o binário nativo AutoMixStudio")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="porta HTTP (0 = automática)")
     parser.add_argument("--workspace", help="diretório raiz do estúdio (projetos, modelos e cache)")
-    parser.add_argument("--debug", action="store_true", help="ativa logs detalhados e DevTools")
-    parser.add_argument("--no-open", action="store_true", help="não abre navegador automaticamente (modo --browser)")
+    parser.add_argument("--debug", action="store_true", help="ativa logs detalhados do servidor")
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="não abre o aplicativo nativo automaticamente (equivalente a --server-only)",
+    )
     args = parser.parse_args(argv)
     return launch_gui(
         host=args.host,
         port=args.port,
-        browser=args.browser,
+        server_only=args.server_only,
+        app_binary=args.app_binary,
         debug=args.debug,
         workspace=args.workspace,
         project=args.project,

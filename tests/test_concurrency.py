@@ -541,3 +541,41 @@ def test_audition_does_not_overwrite_cache_after_concurrent_plan_edit(
     r = client.post("/api/plan/transitions/0/audition")
     assert r.status_code == 200
     assert 0 not in state.transition_auditions
+
+
+def test_undo_redo_respects_if_match_and_clears_redo_on_new_edit(tmp_path: Path) -> None:
+    state, client = _studio(tmp_path)
+    etag0 = client.get("/api/plan").headers["ETag"]
+    assert client.post("/api/plan/undo", headers={"If-Match": etag0}).status_code == 400
+
+    e1 = client.put("/api/plan/transitions/0", json={"style": "eq_blend"}, headers={"If-Match": etag0})
+    assert e1.status_code == 200
+    etag1 = e1.json()["plan"]["etag"]
+    assert e1.json()["plan"]["can_undo"] is True
+    assert e1.json()["plan"]["can_redo"] is False
+
+    # If-Match velho em /undo retorna 412 sem alterar histórico
+    assert client.post("/api/plan/undo", headers={"If-Match": etag0}).status_code == 412
+    assert client.get("/api/plan").json()["plan"]["transitions"][0]["style"] == "eq_blend"
+
+    # Desfaz com If-Match atual
+    u1 = client.post("/api/plan/undo", headers={"If-Match": etag1})
+    assert u1.status_code == 200
+    assert u1.json()["plan"]["transitions"][0]["style"] == "bass_swap"
+    assert u1.json()["plan"]["can_redo"] is True
+    etag2 = u1.json()["plan"]["etag"]
+
+    # Nova edição apaga a pilha de refazer
+    e2 = client.put("/api/plan/transitions/0", json={"style": "filter_sweep"}, headers={"If-Match": etag2})
+    assert e2.status_code == 200
+    assert e2.json()["plan"]["can_redo"] is False
+    etag3 = e2.json()["plan"]["etag"]
+    assert client.post("/api/plan/redo", headers={"If-Match": etag3}).status_code == 400
+
+    # Desfazer + Refazer com Etgs válidos
+    u2 = client.post("/api/plan/undo", headers={"If-Match": etag3})
+    assert u2.status_code == 200
+    assert u2.json()["plan"]["transitions"][0]["style"] == "bass_swap"
+    r2 = client.post("/api/plan/redo", headers={"If-Match": u2.json()["plan"]["etag"]})
+    assert r2.status_code == 200
+    assert r2.json()["plan"]["transitions"][0]["style"] == "filter_sweep"

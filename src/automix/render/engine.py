@@ -15,8 +15,9 @@ from __future__ import annotations
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -137,6 +138,7 @@ class RenderResult:
     duration_seconds: float
     transitions: list[RenderedTransition]
     transition_offsets: list[tuple[int, int]]  # (sample_start, sample_end) no áudio final
+    track_offsets: list[int] = field(default_factory=list)  # amostra inicial de cada faixa no master
 
 
 def _resolve(path_str: str, base_dir: Path | None) -> Path:
@@ -725,6 +727,22 @@ def _build_looped_deck_b(
     return out
 
 
+def resolve_tempo_scale(bpm_a: float, bpm_b: float) -> float:
+    """Fator para alinhar B a A em half-time/double-time sem esticar 2x/0.5x.
+
+    Retorna 0.5 quando B está em dobro do BPM de A (1 batida de A = 2 de B),
+    2.0 quando B está na metade do BPM de A (2 batidas de A = 1 de B), ou 1.0.
+    """
+    if bpm_a <= 0 or bpm_b <= 0:
+        return 1.0
+    ratio = bpm_b / bpm_a
+    if ratio > 1.45:
+        return 0.5
+    if ratio < 0.68:
+        return 2.0
+    return 1.0
+
+
 def render_transition(
     audio_a: np.ndarray,
     grid_a: BeatGrid,
@@ -749,9 +767,14 @@ def render_transition(
     start_b = float(entry_b.cue_in)
     beats = float(spec.beats)
 
+    b_scale = resolve_tempo_scale(grid_a.local_bpm(start_a), grid_b.local_bpm(start_b))
+    if b_scale == 0.5 and (len(grid_b) < 4 or start_b + 2.0 * beats > float(entry_b.cue_out) + 1e-6):
+        b_scale = 1.0
+    b_span_beats = beats / b_scale
+
     # 1. Fase local de cada faixa ancorada nos ataques reais da janela da virada (kicks de A e B juntos)
     grid_a = grid_a.shifted(_local_phase_offset(audio_a, sr, grid_a, start_a, start_a + beats))
-    grid_b = grid_b.shifted(_local_phase_offset(audio_b, sr, grid_b, start_b, start_b + beats))
+    grid_b = grid_b.shifted(_local_phase_offset(audio_b, sr, grid_b, start_b, start_b + b_span_beats))
 
     # 1b. Loops de transição (Loop-Out no Deck A / Loop-In Teaser no Deck B) construídos antes do warp
     deck_a_src = (
@@ -760,15 +783,27 @@ def render_transition(
         else audio_a
     )
     deck_b_src = (
-        _build_looped_deck_b(audio_b, grid_b, start_b, beats, spec.loop_b, sr)
+        _build_looped_deck_b(audio_b, grid_b, start_b, b_span_beats, spec.loop_b, sr)
         if spec.loop_b is not None
         else audio_b
     )
 
+    # Re-escala grade efetiva de B quando half-time/double-time está ativo
+    if b_scale == 0.5:
+        phase = int(round(start_b)) % 2
+        grid_b_eff = grid_b.half_tempo(phase=phase)
+        start_b_eff = (start_b - phase) / 2.0
+    elif b_scale == 2.0:
+        grid_b_eff = grid_b.double_tempo()
+        start_b_eff = start_b * 2.0
+    else:
+        grid_b_eff = grid_b
+        start_b_eff = start_b
+
     # 2. Rampa de BPM ancorada no andamento LOCAL real das duas pontas (velocidade 1.0 nas emendas)
     ramp = TempoRamp(
         bpm_start=grid_a.local_bpm(start_a),
-        bpm_end=grid_b.local_bpm(start_b + beats - 1.0),
+        bpm_end=grid_b_eff.local_bpm(start_b_eff + beats - 1.0),
         beats=beats,
         curve=spec.tempo_ramp,
     )
@@ -778,7 +813,9 @@ def render_transition(
 
     # 3. Beatmatching: warp com contexto antes/depois (sem bordas silenciosas do stretcher)
     a_full = warp_to_tempo_ramp(deck_a_src, sr, grid_a, start_beat=start_a, ramp=ramp, pad_before=pad, pad_after=pad)
-    b_full = warp_to_tempo_ramp(deck_b_src, sr, grid_b, start_beat=start_b, ramp=ramp, pad_before=pad, pad_after=pad)
+    b_full = warp_to_tempo_ramp(
+        deck_b_src, sr, grid_b_eff, start_beat=start_b_eff, ramp=ramp, pad_before=pad, pad_after=pad,
+    )
 
     # 4. Compensa a latência residual do time-stretcher, que varia com a razão de velocidade (ex.: B
     #    entrando a 1.16x chega ~7 ms atrasado em relação a A em 1.0x). Medida com piloto sintético na
@@ -787,7 +824,7 @@ def render_transition(
     #    Aplicada pelo ponto de corte de B (o pad traz áudio real; nada de inserir silêncio).
     max_shift = max(0, min(int(round(0.030 * sr)), pad - warm))
     lat_a, conf_a = _stretcher_timing_error(grid_a, start_a, ramp, sr, pad)
-    lat_b, conf_b = _stretcher_timing_error(grid_b, start_b, ramp, sr, pad)
+    lat_b, conf_b = _stretcher_timing_error(grid_b_eff, start_b_eff, ramp, sr, pad)
     kick_conf = min(conf_a, conf_b)
     kick_shift = int(np.clip(int(round((lat_a - lat_b) * sr)), -max_shift, max_shift))
 
@@ -799,7 +836,7 @@ def render_transition(
         a_full[:, pad : pad + xf], take_samples(audio_a, int(round(a_handoff * sr)), xf),
     )
     relock, b_resume, b_coherence = _choose_b_switch(
-        b_full, pad - kick_shift + n, audio_b, grid_b, start_b, ramp, n - kick_shift, sr, xf,
+        b_full, pad - kick_shift + n, audio_b, grid_b_eff, start_b_eff, ramp, n - kick_shift, sr, xf,
     )
     n_ext = n + relock
 
@@ -968,6 +1005,7 @@ def render_mix(
     tr_spans = [span for span, is_tr in zip(spans, part_is_transition) if is_tr]
     # Span oficial da virada (sem o trecho final de B em razão 1.0 usado para re-travar a fase)
     tr_offsets = [(s0, max(s0, s1 - rtr.tail_samples)) for (s0, s1), rtr in zip(tr_spans, rendered_transitions)]
+    track_offsets = [0] + [int(s0) for s0, _ in tr_offsets]
 
     # Fade-in curto no início (30 ms) e fade-out musical no encerramento do set (1.2 s)
     n_tot = full_audio.shape[1]
@@ -994,7 +1032,73 @@ def render_mix(
         duration_seconds=full_audio.shape[1] / float(sr),
         transitions=rendered_transitions,
         transition_offsets=tr_offsets,
+        track_offsets=track_offsets,
     )
+
+
+def _format_human_timestamp(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _format_cue_timestamp(seconds: float) -> str:
+    total_frames = max(0, int(round(seconds * 75.0)))
+    frames = total_frames % 75
+    total_sec = total_frames // 75
+    mins, secs = divmod(total_sec, 60)
+    return f"{mins:02d}:{secs:02d}:{frames:02d}"
+
+
+def _clean_cue_text(text: str) -> str:
+    return text.replace('"', "'").replace("\r", " ").replace("\n", " ").strip() or "Untitled"
+
+
+def build_tracklist_and_cue(
+    plan: MixPlan,
+    res: RenderResult,
+    audio_filename: str,
+    *,
+    title: str = "AutoMix Set",
+) -> tuple[list[dict[str, Any]], str]:
+    """Gera a tracklist com timestamps e o conteúdo de CUE sheet para o master renderizado."""
+    offsets = list(res.track_offsets) if res.track_offsets else ([0] + [int(s0) for s0, _ in res.transition_offsets])
+    while len(offsets) < len(plan.tracks):
+        offsets.append(offsets[-1] if offsets else 0)
+
+    sr = max(1, int(res.sr))
+    ext = Path(audio_filename).suffix.lower()
+    file_type = "MP3" if ext == ".mp3" else "WAVE"
+    lines = [
+        'REM COMMENT "AutoMix Studio"',
+        'PERFORMER "AutoMix"',
+        f'TITLE "{_clean_cue_text(title)}"',
+        f'FILE "{_clean_cue_text(audio_filename)}" {file_type}',
+    ]
+    tracklist: list[dict[str, Any]] = []
+    for idx, entry in enumerate(plan.tracks):
+        start_sec = max(0.0, float(offsets[idx]) / float(sr))
+        name = Path(entry.file).stem
+        ts = _format_human_timestamp(start_sec)
+        cue_ts = _format_cue_timestamp(start_sec)
+        tracklist.append({
+            "index": idx + 1,
+            "id": entry.id,
+            "name": name,
+            "start_sec": round(start_sec, 2),
+            "timestamp": ts,
+            "bpm": round(float(entry.bpm), 1),
+            "key": entry.key,
+        })
+        lines.extend([
+            f"  TRACK {idx + 1:02d} AUDIO",
+            f'    TITLE "{_clean_cue_text(name)}"',
+            f"    REM BPM {entry.bpm:.2f}",
+            f"    REM KEY {entry.key}",
+            f"    INDEX 01 {cue_ts}",
+        ])
+    return tracklist, "\n".join(lines) + "\n"
 
 
 def save_audio(audio: np.ndarray, sr: int, path: str | Path) -> Path:

@@ -59,6 +59,9 @@ uv pip install -e ".[dev,gui]"
 
 # Opcional — modelos neurais SOTA (Beat This! + HTDemucs nativo no Apple Silicon):
 uv pip install -e ".[sota]"
+
+# Compilar o aplicativo desktop nativo macOS (SwiftUI + AVAudioEngine):
+cd macos/AutoMixStudio && swift build -c release
 ```
 
 ---
@@ -74,7 +77,7 @@ uv pip install -e ".[sota]"
 | `automix preview mix.yaml` | Gera áudio curto só das viradas (`mix_preview.wav`) + gráfico espectral e curvas (`mix_preview.png`) |
 | `automix fx musica.mp3 --effect beat_repeat` | Aplica um efeito DJ sincronizado ao BPM em uma música individual |
 | `automix train musicas/ -o policy.pt` | Treina a rede neural `TransitionPolicyNet` via DDSP na sua biblioteca de músicas |
-| `automix gui [projeto_ou_musicas]` | Abre o **AutoMix Studio GUI** retomando o último projeto (use `--project <nome_ou_pasta>` ou `--browser`) |
+| `automix-gui [projeto_ou_musicas]` | Inicia o servidor FastAPI e abre o app nativo macOS **AutoMix Studio** (`--project <nome_ou_pasta>` ou `--server-only`) |
 
 ### Exemplos práticos
 
@@ -115,8 +118,8 @@ Espelhando a separação limpa do `reelbeat`:
 | `src/automix/reviewer/` | Auditor determinístico + Agente Revisor LLM via `ai-sdk-python` & Vercel AI Gateway com ferramentas DJ reais |
 | `src/automix/render/` | Renderizador multi-faixa com micro-crossfades de emenda, prévia das viradas e painel diagnóstico PNG |
 | `src/automix/io/` | Serialização JSON/YAML |
-| `src/automix/gui/` | AutoMix Studio GUI: servidor FastAPI, streaming de áudio Range, waveforms RGB 3-bandas e launcher nativo `pywebview` |
-| `frontend/` | Interface React + TypeScript + Canvas + Web Audio API (compilada em `src/automix/gui/static/`) |
+| `src/automix/gui/` | AutoMix Studio API & Launcher: servidor FastAPI, streaming de áudio Range, waveforms RGB 3-bandas e launcher do app nativo macOS (`automix-gui`) |
+| `macos/AutoMixStudio/` | Aplicativo desktop nativo macOS (Swift 6 + SwiftUI + AppKit + `AVAudioEngine` dual-deck com crossfader A/B e EQ 3 bandas) |
 | `src/automix/cli.py` | Interface CLI |
 
 ---

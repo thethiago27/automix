@@ -143,6 +143,28 @@ class BeatGrid:
             beats_per_bar=self.beats_per_bar,
         )
 
+    def half_tempo(self, phase: int = 0) -> BeatGrid:
+        """Subamostra a grade para metade do andamento (1 batida a cada 2 originais)."""
+        p = phase % 2
+        times = self.times[p::2]
+        if len(times) < 2:
+            raise ValueError("grade muito curta para reduzir andamento pela metade")
+        downbeats = tuple((d - p) // 2 for d in self.downbeats if d >= p and (d - p) % 2 == 0)
+        return BeatGrid(times=times, downbeats=downbeats, beats_per_bar=self.beats_per_bar)
+
+    def double_tempo(self) -> BeatGrid:
+        """Duplica a densidade de batidas interpolando o ponto médio entre batidas adjacentes."""
+        t = np.asarray(self.times, dtype=np.float64)
+        doubled = np.empty(2 * len(t) - 1, dtype=np.float64)
+        doubled[0::2] = t
+        doubled[1::2] = 0.5 * (t[:-1] + t[1:])
+        downbeats = tuple(d * 2 for d in self.downbeats if d * 2 < len(doubled))
+        return BeatGrid(
+            times=tuple(float(v) for v in doubled),
+            downbeats=downbeats,
+            beats_per_bar=self.beats_per_bar,
+        )
+
     def regularized(
         self,
         half_window: int = 12,

@@ -1,4 +1,4 @@
-"""AutoMix Studio GUI — janela desktop nativa (pywebview) + servidor FastAPI."""
+"""AutoMix Studio GUI — aplicativo desktop nativo macOS (SwiftUI) + servidor FastAPI."""
 
 from .app import launch_gui
 from .server import create_app

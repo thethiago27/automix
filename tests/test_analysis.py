@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from automix.analysis import (
@@ -116,6 +118,55 @@ def test_dsp_stems_exact_additive_reconstruction() -> None:
     stems = separate_stems_dsp(audio, sr=sr)
     rebuilt = stems.mix(1.0, 1.0, 1.0, 1.0)
     assert np.max(np.abs(rebuilt - audio)) < 1e-5
+
+    # Filtro fase-zero extrai o tom central de 600 Hz sem deslocamento de fase / sangramento em `other`
+    mid_in = 0.5 * (audio[0] + audio[1])
+    other_mid = 0.5 * (stems.other[0] + stems.other[1])
+    win = slice(2048, -2048)
+    basis_600 = np.exp(-2j * np.pi * 600 * t[win])
+    amp_in = float(np.abs(np.mean(mid_in[win] * basis_600)))
+    amp_voc = float(np.abs(np.mean(stems.vocals[0, win] * basis_600)))
+    amp_other = float(np.abs(np.mean(other_mid[win] * basis_600)))
+    assert amp_voc > 0.85 * amp_in
+    assert amp_other < 0.15 * amp_in
+
+
+def test_separate_stems_cache_separates_effective_backends(tmp_path: Path, monkeypatch) -> None:
+    import automix.analysis.stems as stems_mod
+
+    sr = 22050
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    audio = np.stack([0.2 * np.sin(2 * np.pi * 440 * t)] * 2, axis=0).astype(np.float32)
+
+    # Força modo sem backends neurais instalados -> cache grava com prefixo stems_dsp_
+    monkeypatch.setattr(stems_mod, "_try_demucs_mlx", lambda a, s: None)
+    monkeypatch.setattr(stems_mod, "_try_demucs_torch", lambda a, s: None)
+    monkeypatch.setattr(stems_mod, "_resolve_backend", lambda b: "dsp")
+
+    s1 = stems_mod.separate_stems(audio, sr=sr, backend="auto", cache_dir=tmp_path)
+    dsp_files = list(tmp_path.glob("stems_dsp_*.npz"))
+    assert len(dsp_files) == 1
+
+    # Segunda chamada com DSP lê do cache sem recalcular
+    monkeypatch.setattr(
+        stems_mod, "separate_stems_dsp",
+        lambda a, s: (_ for _ in ()).throw(AssertionError("deveria ler do cache DSP")),
+    )
+    s2 = stems_mod.separate_stems(audio, sr=sr, backend="auto", cache_dir=tmp_path)
+    assert np.allclose(s1.vocals, s2.vocals)
+
+    # Se um backend neural passar a estar disponível depois, não reutiliza o arquivo do fallback DSP
+    sentinel = stems_mod.Stems(
+        drums=np.ones_like(audio) * 0.11,
+        bass=np.zeros_like(audio),
+        vocals=np.zeros_like(audio),
+        other=np.zeros_like(audio),
+    )
+    monkeypatch.setattr(stems_mod, "_resolve_backend", lambda b: "demucs-mlx")
+    monkeypatch.setattr(stems_mod, "_try_demucs_mlx", lambda a, s: sentinel)
+    s3 = stems_mod.separate_stems(audio, sr=sr, backend="auto", cache_dir=tmp_path)
+    assert np.allclose(s3.drums, 0.11)
+    assert len(list(tmp_path.glob("stems_demucs-mlx_*.npz"))) == 1
 
 
 def test_refine_beat_grid_anchors_phase_on_real_kicks() -> None:

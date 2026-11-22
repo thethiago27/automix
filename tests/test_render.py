@@ -9,7 +9,7 @@ import soundfile as sf
 from scipy import signal
 
 from automix.domain import BeatCut, EffectSpec, LoopSpec, MasterConfig, MixPlan, TrackEntry, TransitionSpec
-from automix.render import TimelinePart, assemble_timeline, render_mix
+from automix.render import TimelinePart, assemble_timeline, build_tracklist_and_cue, render_mix
 
 
 def test_assemble_timeline_is_lossless_for_identical_overlaps() -> None:
@@ -132,3 +132,73 @@ def test_render_mix_with_cuts_solo_loops_and_transition_loops(tmp_path: Path) ->
     beat_sec = 60.0 / 124.0
     delta_sec = (res_smart.audio.shape[1] - res_base.audio.shape[1]) / sr
     assert abs(delta_sec - (-12.0 * beat_sec)) < 1.2, f"variação de duração inesperada: {delta_sec:.2f}s"
+
+
+def test_render_mix_half_time_and_double_time_no_extreme_stretch(tmp_path: Path) -> None:
+    """Pares 140<->70 BPM casam em metade/dobro sem esticar áudio por 2x/0.5x."""
+    a_140 = _track(tmp_path / "a140.wav", 140.0, pad_hz=550.0, seconds=34.0)
+    b_70 = _track(tmp_path / "b70.wav", 70.0, pad_hz=740.0, seconds=34.0)
+
+    # 140 BPM -> 70 BPM (B em half-time: b_scale = 2.0 => bpm_b_eff ≈ 140)
+    plan_down = MixPlan(
+        tracks=[
+            TrackEntry(id="a", file=str(a_140), bpm=140.0, key="8A", lufs=-14.0, cue_in=0, cue_out=60),
+            TrackEntry(id="b", file=str(b_70), bpm=70.0, key="8A", lufs=-14.0, cue_in=4, cue_out=32),
+        ],
+        transitions=[TransitionSpec(from_id="a", to_id="b", style="eq_blend", beats=8, tempo_ramp="s_curve")],
+        master=MasterConfig(),
+    )
+    res_down = render_mix(plan_down, stem_cache_dir=None)
+    rtr_down = res_down.transitions[0]
+    assert abs(rtr_down.ramp.bpm_start - 140.0) < 1.0
+    assert abs(rtr_down.ramp.bpm_end - 140.0) < 1.0
+    assert rtr_down.a_seam_coherence > 0.90
+    assert rtr_down.b_seam_coherence > 0.75
+    assert np.all(np.isfinite(res_down.audio))
+
+    # 70 BPM -> 140 BPM (B em double-time: b_scale = 0.5 => bpm_b_eff ≈ 70)
+    plan_up = MixPlan(
+        tracks=[
+            TrackEntry(id="b", file=str(b_70), bpm=70.0, key="8A", lufs=-14.0, cue_in=0, cue_out=32),
+            TrackEntry(id="a", file=str(a_140), bpm=140.0, key="8A", lufs=-14.0, cue_in=4, cue_out=60),
+        ],
+        transitions=[TransitionSpec(from_id="b", to_id="a", style="eq_blend", beats=8, tempo_ramp="s_curve")],
+        master=MasterConfig(),
+    )
+    res_up = render_mix(plan_up, stem_cache_dir=None)
+    rtr_up = res_up.transitions[0]
+    assert abs(rtr_up.ramp.bpm_start - 70.0) < 1.0
+    assert abs(rtr_up.ramp.bpm_end - 70.0) < 1.0
+    assert rtr_up.a_seam_coherence > 0.90
+    assert rtr_up.b_seam_coherence > 0.75
+    assert np.all(np.isfinite(res_up.audio))
+
+
+def test_build_tracklist_and_cue_offsets(tmp_path: Path) -> None:
+    """RenderResult registra track_offsets e build_tracklist_and_cue gera CUE sheet padrão."""
+    a = _track(tmp_path / "01_First_Tune.wav", 124.0, pad_hz=550.0, seconds=26.0)
+    b = _track(tmp_path / "02_Second_Tune.wav", 124.0, pad_hz=720.0, seconds=26.0)
+    plan = MixPlan(
+        tracks=[
+            TrackEntry(id="t1", file=str(a), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=40),
+            TrackEntry(id="t2", file=str(b), bpm=124.0, key="9A", lufs=-14.0, cue_in=4, cue_out=44),
+        ],
+        transitions=[TransitionSpec(from_id="t1", to_id="t2", style="bass_swap", beats=8)],
+        master=MasterConfig(),
+    )
+    res = render_mix(plan, stem_cache_dir=None)
+    assert len(res.track_offsets) == 2
+    assert res.track_offsets[0] == 0
+    assert res.track_offsets[1] == res.transition_offsets[0][0]
+
+    tracklist, cue_text = build_tracklist_and_cue(plan, res, "my_set.wav", title="Club Night")
+    assert len(tracklist) == 2
+    assert tracklist[0]["timestamp"] == "00:00"
+    assert tracklist[1]["start_sec"] > 0.0
+    assert 'TITLE "Club Night"' in cue_text
+    assert 'FILE "my_set.wav" WAVE' in cue_text
+    assert "TRACK 01 AUDIO" in cue_text
+    assert "INDEX 01 00:00:00" in cue_text
+    assert "TRACK 02 AUDIO" in cue_text
+    assert "REM BPM 124.00" in cue_text
+    assert "REM KEY 9A" in cue_text

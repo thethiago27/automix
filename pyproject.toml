@@ -30,7 +30,6 @@ gui = [
     "fastapi>=0.115",
     "uvicorn>=0.30",
     "python-multipart>=0.0.9",
-    "pywebview>=5.0",
 ]
 sota = [
     "beat-this",

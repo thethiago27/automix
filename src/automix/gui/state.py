@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -51,6 +52,7 @@ from .projects import (
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aiff", ".aif"}
 _UNSET: Any = object()
+MAX_PLAN_HISTORY = 40
 
 
 @dataclass
@@ -583,6 +585,8 @@ class StudioState:
         # `self.plan`. É o validador do lost update: quem leu o plano na versão v só grava se ainda é v.
         self._plan: MixPlan | None = None
         self._plan_version = 0
+        self._undo_stack: list[tuple[MixPlan, str]] = []
+        self._redo_stack: list[tuple[MixPlan, str]] = []
         # Revisão por IA que terminou com o plano já alterado pelo usuário: guardada, nunca aplicada sozinha
         self.pending_review: dict[str, Any] | None = None
 
@@ -664,6 +668,56 @@ class StudioState:
         """`(plano, versão)` lidos juntos, sob o lock."""
         with self._lock:
             return self._plan, self._plan_version
+
+    def push_undo(self, prev_plan: MixPlan | None, label: str = "Edição no mix") -> None:
+        """Empilha o estado anterior do MixPlan para Desfazer e limpa o Refazer."""
+        if prev_plan is None:
+            return
+        with self._lock:
+            self._undo_stack.append((copy.deepcopy(prev_plan), label))
+            if len(self._undo_stack) > MAX_PLAN_HISTORY:
+                del self._undo_stack[:-MAX_PLAN_HISTORY]
+            self._redo_stack.clear()
+
+    def clear_plan_history(self) -> None:
+        with self._lock:
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+
+    def history_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "can_undo": bool(self._undo_stack and self._plan is not None),
+                "can_redo": bool(self._redo_stack and self._plan is not None),
+                "undo_label": self._undo_stack[-1][1] if self._undo_stack else None,
+                "redo_label": self._redo_stack[-1][1] if self._redo_stack else None,
+                "undo_count": len(self._undo_stack),
+                "redo_count": len(self._redo_stack),
+            }
+
+    def undo_plan(self) -> tuple[MixPlan, str] | None:
+        """Volta para o snapshot anterior no histórico do projeto ativo."""
+        with self._lock:
+            if not self._undo_stack or self._plan is None:
+                return None
+            prev_plan, label = self._undo_stack.pop()
+            self._redo_stack.append((copy.deepcopy(self._plan), label))
+            if len(self._redo_stack) > MAX_PLAN_HISTORY:
+                del self._redo_stack[:-MAX_PLAN_HISTORY]
+            self.plan = prev_plan
+            return prev_plan, label
+
+    def redo_plan(self) -> tuple[MixPlan, str] | None:
+        """Reaplica um snapshot recém-desfeito."""
+        with self._lock:
+            if not self._redo_stack or self._plan is None:
+                return None
+            next_plan, label = self._redo_stack.pop()
+            self._undo_stack.append((copy.deepcopy(self._plan), label))
+            if len(self._undo_stack) > MAX_PLAN_HISTORY:
+                del self._undo_stack[:-MAX_PLAN_HISTORY]
+            self.plan = next_plan
+            return next_plan, label
 
     @property
     def active_project(self) -> ProjectRef:
@@ -954,6 +1008,8 @@ class StudioState:
         self._tracks.clear()
         self._path_to_id.clear()
         self._allowed_files.clear()
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self.plan = None
         self.plan_path = None
         self.last_render = None
@@ -1016,6 +1072,11 @@ class StudioState:
         data["diagnostic_url"] = build_artifact_url(str(diag_rel), proj_dir, project_id) if diag_rel else None
         if diag_rel and data["diagnostic_url"]:
             data["diagnostic_rel_path"] = str(diag_rel)
+
+        cue_rel = raw.get("cue_rel_path") or extract_artifact_rel_path(raw.get("cue_url"))
+        data["cue_url"] = build_artifact_url(str(cue_rel), proj_dir, project_id) if cue_rel else None
+        if cue_rel and data["cue_url"]:
+            data["cue_rel_path"] = str(cue_rel)
 
         return data
 

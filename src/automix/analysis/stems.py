@@ -10,20 +10,26 @@ Ordem automática de backends:
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from scipy import signal
 
-from ..dsp.crossover import split_3band
 from ..dsp.stretch import ensure_stereo
 
 logger = logging.getLogger(__name__)
 
 StemBackend = Literal["auto", "demucs-mlx", "demucs", "dsp"]
+ResolvedStemBackend = Literal["demucs-mlx", "demucs", "dsp"]
+
+_MODEL_LOCK = threading.Lock()
+_DEMUCS_MLX_SEP: Any = None
+_DEMUCS_TORCH_MODELS: dict[str, Any] = {}
 
 
 @dataclass(frozen=True)
@@ -69,8 +75,15 @@ def separate_stems_dsp(audio: np.ndarray, sr: int) -> Stems:
     import librosa
 
     x = ensure_stereo(audio)
-    low, mid, high = split_3band(x, sr, low_hz=210.0, high_hz=3600.0)
-    upper = mid + high
+    x_f64 = x.astype(np.float64)
+    # Linkwitz-Riley LR4 fase-zero: Butterworth 2ª ordem em ida-e-volta via sosfiltfilt (|B2|^2, fase 0)
+    sos_lp = signal.butter(2, min(210.0 / (0.5 * sr), 0.45), btype="lowpass", output="sos")
+    padlen_lp = 3 * (2 * sos_lp.shape[0] + 1)
+    if x_f64.shape[1] > padlen_lp:
+        bass = signal.sosfiltfilt(sos_lp, x_f64, axis=-1).astype(np.float32)
+    else:
+        bass = signal.sosfilt(sos_lp, x_f64, axis=-1).astype(np.float32)
+    upper = (x - bass).astype(np.float32)
 
     # HPSS estéreo sobre a porção acima do sub-grave
     drums = np.empty_like(upper)
@@ -80,29 +93,53 @@ def separate_stems_dsp(audio: np.ndarray, sr: int) -> Stems:
         harm[ch] = h_c.astype(np.float32)
         drums[ch] = p_c.astype(np.float32)
 
-    # Canal central (Mid) na região vocal (280..3600 Hz)
-    mid_ch = 0.5 * (harm[0] + harm[1])
+    # Canal central (Mid) na região vocal (280..3600 Hz) com filtro fase-zero (sem deslocamento de fase)
+    mid_f64 = 0.5 * (harm[0].astype(np.float64) + harm[1].astype(np.float64))
     sos_bp = signal.butter(
         3,
         [min(280.0 / (0.5 * sr), 0.4), min(3600.0 / (0.5 * sr), 0.46)],
         btype="bandpass",
         output="sos",
     )
-    voc_mono = signal.sosfilt(sos_bp, mid_ch.astype(np.float64)).astype(np.float32)
+    padlen = 3 * (2 * sos_bp.shape[0] + 1)
+    if len(mid_f64) > padlen:
+        voc_mono = signal.sosfiltfilt(sos_bp, mid_f64).astype(np.float32)
+    else:
+        voc_mono = signal.sosfilt(sos_bp, mid_f64).astype(np.float32)
     vocals = np.stack([voc_mono, voc_mono], axis=0)
 
-    bass = low
+    bass = bass.astype(np.float32)
     other = (x - bass - drums - vocals).astype(np.float32)
     return Stems(drums=drums, bass=bass, vocals=vocals, other=other)
 
 
+def _get_demucs_mlx_separator() -> Any:  # pragma: no cover
+    global _DEMUCS_MLX_SEP
+    with _MODEL_LOCK:
+        if _DEMUCS_MLX_SEP is None:
+            from demucs_mlx import Separator  # type: ignore[import-not-found]
+
+            _DEMUCS_MLX_SEP = Separator(model="htdemucs")
+        return _DEMUCS_MLX_SEP
+
+
+def _get_demucs_torch_model(device: str) -> Any:  # pragma: no cover
+    with _MODEL_LOCK:
+        model = _DEMUCS_TORCH_MODELS.get(device)
+        if model is None:
+            from demucs.pretrained import get_model  # type: ignore[import-not-found]
+
+            model = get_model("htdemucs")
+            model.to(device)
+            _DEMUCS_TORCH_MODELS[device] = model
+        return model
+
+
 def _try_demucs_mlx(audio: np.ndarray, sr: int) -> Stems | None:
-    try:
-        from demucs_mlx import Separator  # type: ignore[import-not-found]
-    except ImportError:
+    if importlib.util.find_spec("demucs_mlx") is None:
         return None
     try:  # pragma: no cover
-        sep = Separator(model="htdemucs")
+        sep = _get_demucs_mlx_separator()
         _, stems_dict = sep.separate_array(audio, sr=sr)
         return Stems(
             drums=ensure_stereo(stems_dict["drums"]),
@@ -116,16 +153,14 @@ def _try_demucs_mlx(audio: np.ndarray, sr: int) -> Stems | None:
 
 
 def _try_demucs_torch(audio: np.ndarray, sr: int) -> Stems | None:
-    try:
-        import torch
-        from demucs.apply import apply_model  # type: ignore[import-not-found]
-        from demucs.pretrained import get_model  # type: ignore[import-not-found]
-    except ImportError:
+    if importlib.util.find_spec("demucs") is None:
         return None
     try:  # pragma: no cover
+        import torch
+        from demucs.apply import apply_model  # type: ignore[import-not-found]
+
         device = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
-        model = get_model("htdemucs")
-        model.to(device)
+        model = _get_demucs_torch_model(device)
         wav = torch.from_numpy(ensure_stereo(audio)).unsqueeze(0).to(device)
         with torch.no_grad():
             sources = apply_model(model, wav, split=True, progress=False)[0].cpu().numpy()
@@ -142,6 +177,23 @@ def _try_demucs_torch(audio: np.ndarray, sr: int) -> Stems | None:
         return None
 
 
+def _resolve_backend(backend: StemBackend) -> ResolvedStemBackend:
+    """Resolve o backend efetivo disponível para evitar colisão de cache entre DSP e Demucs."""
+    if backend == "dsp":
+        return "dsp"
+    has_mlx = importlib.util.find_spec("demucs_mlx") is not None
+    has_torch = importlib.util.find_spec("demucs") is not None
+    if backend == "demucs-mlx":
+        return "demucs-mlx" if has_mlx else "dsp"
+    if backend == "demucs":
+        return "demucs" if has_torch else "dsp"
+    if has_mlx:
+        return "demucs-mlx"
+    if has_torch:
+        return "demucs"
+    return "dsp"
+
+
 def _audio_hash(audio: np.ndarray, sr: int, backend: str) -> str:
     h = hashlib.sha256()
     h.update(f"{sr}:{audio.shape}:{backend}".encode())
@@ -152,6 +204,23 @@ def _audio_hash(audio: np.ndarray, sr: int, backend: str) -> str:
     return h.hexdigest()[:16]
 
 
+def _cache_file_for(cache_dir: str | Path, audio: np.ndarray, sr: int, backend: str) -> Path:
+    key = _audio_hash(audio, sr, backend)
+    return Path(cache_dir) / f"stems_{backend}_{key}.npz"
+
+
+def _load_cached_stems(path: Path) -> Stems | None:
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        return Stems(
+            drums=data["drums"].copy(),
+            bass=data["bass"].copy(),
+            vocals=data["vocals"].copy(),
+            other=data["other"].copy(),
+        )
+
+
 def separate_stems(
     audio: np.ndarray,
     sr: int = 44100,
@@ -160,29 +229,34 @@ def separate_stems(
 ) -> Stems:
     """Separa o áudio estéreo `(2, N)` em `{drums, bass, vocals, other}` com cache opcional."""
     x = ensure_stereo(audio)
+    preferred = _resolve_backend(backend)
 
-    cache_path: Path | None = None
     if cache_dir is not None:
-        key = _audio_hash(x, sr, backend)
-        cache_path = Path(cache_dir) / f"stems_{key}.npz"
-        if cache_path.exists():
-            data = np.load(cache_path)
-            return Stems(
-                drums=data["drums"],
-                bass=data["bass"],
-                vocals=data["vocals"],
-                other=data["other"],
-            )
+        cached = _load_cached_stems(_cache_file_for(cache_dir, x, sr, preferred))
+        if cached is not None:
+            return cached
 
     stems: Stems | None = None
+    actual_backend: ResolvedStemBackend = "dsp"
+
     if backend in ("auto", "demucs-mlx"):
         stems = _try_demucs_mlx(x, sr)
+        if stems is not None:
+            actual_backend = "demucs-mlx"
     if stems is None and backend in ("auto", "demucs"):
         stems = _try_demucs_torch(x, sr)
+        if stems is not None:
+            actual_backend = "demucs"
     if stems is None:
+        actual_backend = "dsp"
+        if cache_dir is not None and preferred != "dsp":
+            cached_dsp = _load_cached_stems(_cache_file_for(cache_dir, x, sr, "dsp"))
+            if cached_dsp is not None:
+                return cached_dsp
         stems = separate_stems_dsp(x, sr)
 
-    if cache_path is not None:
+    if cache_dir is not None:
+        cache_path = _cache_file_for(cache_dir, x, sr, actual_backend)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             cache_path,

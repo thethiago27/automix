@@ -27,7 +27,7 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     app = create_app(state)
     client = TestClient(app)
 
-    # 1. Health & SPA index
+    # 1. Health & API root
     r = client.get("/api/health")
     assert r.status_code == 200
     health = r.json()
@@ -36,9 +36,10 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert "backspin" in health["effects"]
     assert "club" in health["mix_modes"]
 
-    spa = client.get("/")
-    assert spa.status_code == 200
-    assert "AutoMix Studio" in spa.text
+    root = client.get("/")
+    assert root.status_code == 200
+    assert root.json()["ui"] == "macos-native"
+    assert "AutoMix Studio" in root.json()["name"]
 
     # 2. Gerar Pack Demo (4 faixas musicais estéreo)
     demo_res = client.post("/api/tracks/demo")
@@ -104,7 +105,8 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert tr0_data["loop_a"] is not None
     assert "ddsp_loss" in tr0_data["metrics"]
 
-    # 5b. Testar limpeza de loop_a + estilo backspin_cut coerente
+    # 5b. Testar limpeza de loop_a + estilo backspin_cut coerente + metadados de cues
+    assert "cue_out_a" in tr0_data and "cue_in_b" in tr0_data
     upd_tr2 = client.put(
         "/api/plan/transitions/0",
         json={"style": "backspin_cut", "clear_loop_a": True},
@@ -113,10 +115,26 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert upd_tr2.json()["plan"]["transitions"][0]["loop_a"] is None
     assert upd_tr2.json()["plan"]["transitions"][0]["fx_out"]["kind"] == "backspin"
 
+    # 5c. Troca para vinyl_brake_cut substitui fx_out incompatível;
+    #     para bass_swap limpa exit FX; para stem_vocal_bridge ativa stems
+    upd_tr_vb = client.put("/api/plan/transitions/0", json={"style": "vinyl_brake_cut"})
+    assert upd_tr_vb.status_code == 200
+    assert upd_tr_vb.json()["plan"]["transitions"][0]["fx_out"]["kind"] == "vinyl_brake"
+
+    upd_tr_bs = client.put("/api/plan/transitions/0", json={"style": "bass_swap"})
+    assert upd_tr_bs.status_code == 200
+    assert upd_tr_bs.json()["plan"]["transitions"][0]["fx_out"] is None
+
+    upd_tr_sv = client.put("/api/plan/transitions/0", json={"style": "stem_vocal_bridge"})
+    assert upd_tr_sv.status_code == 200
+    sv_data = upd_tr_sv.json()["plan"]["transitions"][0]
+    assert sv_data["use_stems"] is True
+    assert sv_data["stem_mode"] in ("vocal_bridge_a", "vocal_duck_a")
+
     # Restaura filter_sweep para seguir o fluxo
     upd_tr3 = client.put(
         "/api/plan/transitions/0",
-        json={"style": "filter_sweep", "beats": 16, "clear_fx_out": True},
+        json={"style": "filter_sweep", "beats": 16, "use_stems": False, "clear_fx_out": True},
     )
     assert upd_tr3.status_code == 200
 
@@ -173,13 +191,40 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert cam.status_code == 200
     assert len(cam.json()["tracks"]) == 4
 
-    # 12. Renderizar Mix Masterizado + Prévia + Diagnóstico PNG
+    # 12. Renderizar Mix Masterizado + Prévia + Diagnóstico PNG + Tracklist + CUE
     rend_res = client.post("/api/render", json={"format": "wav", "include_preview": True})
     assert rend_res.status_code == 200
     rend_job = _wait_job(client, rend_res.json()["job_id"], timeout=60.0)
     assert rend_job["status"] == "done", rend_job.get("error")
-    assert rend_job["result"]["diagnostic_url"] is not None
-    assert rend_job["result"]["true_peak_db"] <= -0.5
+    rend_out = rend_job["result"]
+    assert rend_out["diagnostic_url"] is not None
+    assert rend_out["true_peak_db"] <= -0.5
+    assert len(rend_out["tracklist"]) == 4
+    assert rend_out["tracklist"][0]["timestamp"] == "00:00"
+    assert rend_out["cue_url"].startswith("/api/audio/artifact/")
+    cue_resp = client.get(rend_out["cue_url"])
+    assert cue_resp.status_code == 200
+    assert "TRACK 01 AUDIO" in cue_resp.text and "TRACK 04 AUDIO" in cue_resp.text
+
+    # 12b. Testar Desfazer / Refazer e criação com subconjunto de músicas (`track_ids`)
+    before_undo_style = client.get("/api/plan").json()["plan"]["transitions"][0]["style"]
+    u1 = client.post("/api/plan/undo")
+    assert u1.status_code == 200
+    assert u1.json()["plan"]["can_redo"] is True
+    r1 = client.post("/api/plan/redo")
+    assert r1.status_code == 200
+    assert r1.json()["plan"]["transitions"][0]["style"] == before_undo_style
+
+    subset_ids = [t["track_id"] for t in st["tracks"][:2]]
+    sub_res = client.post("/api/plan/auto", json={"track_ids": subset_ids, "ddsp_steps": 20})
+    assert sub_res.status_code == 200
+    sub_job = _wait_job(client, sub_res.json()["job_id"])
+    assert sub_job["status"] == "done", sub_job.get("error")
+    assert len(client.get("/api/plan").json()["plan"]["tracks"]) == 2
+    # Restaura o mix completo via undo antes das próximas etapas
+    restore = client.post("/api/plan/undo")
+    assert restore.status_code == 200
+    assert len(restore.json()["plan"]["tracks"]) == 4
 
     # 13. Treinamento rápido da Rede Neural com histórico por época
     tr_res = client.post(
@@ -228,3 +273,68 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
         vote = client.post(f"/api/ab-tests/{ab_res['test_id']}/vote", json={"choice": "same"}).json()
         assert vote["winner"] == "tie" and {vote["a_is"], vote["b_is"]} == {"rule", "net"}
         assert client.get("/api/state").json()["listening_tests"]["model"]["ties"] == 1
+
+
+def test_gui_native_launcher_and_server_only(tmp_path: Path, monkeypatch) -> None:
+    import urllib.request
+
+    import automix.gui.app as gui_app
+    from automix.gui.app import _find_or_build_native_app, launch_gui, main
+
+    fake_bin = tmp_path / "AutoMixStudio"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n")
+
+    assert _find_or_build_native_app(fake_bin) == fake_bin.resolve()
+    monkeypatch.setenv("AUTOMIX_APP_BINARY", str(fake_bin))
+    assert _find_or_build_native_app() == fake_bin.resolve()
+    monkeypatch.delenv("AUTOMIX_APP_BINARY", raising=False)
+
+    launched_cmds: list[list[str]] = []
+
+    class _DummyProc:
+        def __init__(self, cmd: list[str], *args, **kwargs) -> None:
+            launched_cmds.append(list(cmd))
+            self._cmd = list(cmd)
+
+        def wait(self, timeout: float | None = None) -> int:
+            # Enquanto o processo nativo está "aberto", o backend FastAPI deve responder em --backend-url
+            backend_url = self._cmd[2]
+            with urllib.request.urlopen(f"{backend_url}/api/health", timeout=2.0) as resp:
+                assert resp.status == 200
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(gui_app.subprocess, "Popen", _DummyProc)
+
+    rc = launch_gui(
+        host="127.0.0.1",
+        port=0,
+        app_binary=fake_bin,
+        workspace=tmp_path / "ws_native",
+    )
+    assert rc == 0
+    assert len(launched_cmds) == 1
+    assert launched_cmds[0][0] == str(fake_bin.resolve())
+    assert launched_cmds[0][1] == "--backend-url"
+    assert launched_cmds[0][2].startswith("http://127.0.0.1:")
+
+    # Testa CLI main() com --server-only encerrando via KeyboardInterrupt
+    orig_sleep = gui_app.time.sleep
+
+    def _interrupt_on_loop(seconds: float) -> None:
+        if seconds >= 0.2:
+            raise KeyboardInterrupt
+        orig_sleep(seconds)
+
+    monkeypatch.setattr(gui_app.time, "sleep", _interrupt_on_loop)
+    rc_srv = main(["--server-only", "--workspace", str(tmp_path / "ws_srv")])
+    assert rc_srv == 0
+

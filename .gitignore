@@ -10,6 +10,7 @@ build/
 .automix-gui/
 frontend/node_modules/
 *.wav
+macos/AutoMixStudio/.build
 *.flac
 *.mp3
 *.m4a
