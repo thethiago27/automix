@@ -25,6 +25,7 @@ import type {
   HealthInfo,
   JobStatus,
   ListeningSummary,
+  LlmReviewHealth,
   MixAuditData,
   MixPlanData,
   MixSelection,
@@ -213,10 +214,22 @@ export default function App() {
     [applySnapshot, pushToast]
   );
 
+  const refreshHealth = useCallback(async () => {
+    try {
+      setHealth(await api.health());
+    } catch {
+      // ignora erro silencioso ao atualizar status
+    }
+  }, []);
+
+  const handleLlmHealthChange = useCallback((next: LlmReviewHealth) => {
+    setHealth((prev) => (prev ? { ...prev, llm_review: next } : prev));
+  }, []);
+
   useEffect(() => {
-    void api.health().then(setHealth).catch(() => {});
+    void refreshHealth();
     void refreshState({ restoreUi: true, useUrlTab: true });
-  }, [refreshState]);
+  }, [refreshHealth, refreshState]);
 
   // Salva automaticamente a aba e seleção no projeto ativo (debounced)
   const activeProjectId = project?.id ?? null;
@@ -600,6 +613,9 @@ export default function App() {
   const handleCreateMix = async (opts: CreateMixOptions) => {
     try {
       const { job_id } = await api.createAutoPlan(opts);
+      if (opts.auto_review && opts.save_review_api_key && opts.review_api_key) {
+        void refreshHealth();
+      }
       void trackJob(job_id, (doneJob) => {
         setMixSelection({ kind: 'transition', index: 0 });
         setTab('mix');
@@ -615,6 +631,7 @@ export default function App() {
   const handleReviewPlan = async (opts: {
     model_id: string | null;
     api_key: string | null;
+    save_api_key?: boolean;
     max_turns: number;
     ddsp_steps: number;
     allow_reorder: boolean;
@@ -624,6 +641,9 @@ export default function App() {
   }) => {
     try {
       const { job_id } = await api.reviewPlan(opts);
+      if (opts.save_api_key && opts.api_key) {
+        void refreshHealth();
+      }
       void trackJob(job_id, () => {
         setReviewOpen(true);
       });
@@ -999,6 +1019,7 @@ export default function App() {
                 models={models}
                 activeModelPath={activeModelPath}
                 llmHealth={health?.llm_review}
+                onLlmHealthChange={handleLlmHealthChange}
                 onPlayTrack={(t) => handlePlayTrack(t)}
                 onDeleteTrack={(tid) => void handleDeleteTrack(tid)}
                 onPickFiles={() => void handlePickFiles()}
@@ -1235,6 +1256,7 @@ export default function App() {
         llmHealth={health?.llm_review}
         lastReview={lastReview}
         pendingReview={pendingReview}
+        onLlmHealthChange={handleLlmHealthChange}
         onApplyPending={handleApplyPendingReview}
         onDiscardPending={handleDiscardPendingReview}
         onClose={() => setReviewOpen(false)}

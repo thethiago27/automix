@@ -37,6 +37,7 @@ PROJECT_SUBDIRS = (
     "renders",
     "previews",
     "fx",
+    "reviews",
     "demo_tracks",
     "cache/waveforms",
     "cache/analyses",

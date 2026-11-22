@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
@@ -23,6 +24,10 @@ from fastapi.testclient import TestClient
 from automix.analysis import analyze_track
 from automix.cli import main as cli_main
 from automix.domain import (
+    EFFECT_KINDS,
+    LOOP_MODES,
+    LOOP_ROLES,
+    TRANSITION_STYLES,
     AutomationCurves,
     BeatGrid,
     BeatSpectralProfile,
@@ -41,18 +46,32 @@ from automix.io import load_mixplan, save_mixplan
 from automix.ml import load_reviewed_transitions
 from automix.reviewer import (
     DEFAULT_REVIEW_MODEL,
+    PROMPT_STYLE_RULES,
     SUGGESTED_GATEWAY_MODELS,
     LLMReviewVerdict,
     ReviewOptions,
     ReviewSession,
     audit_mix_plan,
     audit_rendered_transition,
+    delete_saved_gateway_key,
+    delete_saved_review,
     get_gateway_status,
     is_allowed_review_model,
+    list_saved_reviews,
+    load_saved_gateway_key,
+    load_saved_review,
+    mask_api_key,
+    resolve_gateway_api_key,
     resolve_gateway_model,
     resolve_model_id,
     review_mix_plan,
+    save_gateway_key,
+    save_review_archive,
+    style_flag_for,
 )
+from automix.reviewer.agent import _SYSTEM_PROMPT, _build_initial_prompt, _build_session_tools
+from automix.reviewer.session import VALID_RAMPS, VALID_STEM_MODES
+from automix.reviewer.storage import serialize_ai_messages
 
 # --- Helper: Scripted deterministic AI SDK Provider (sem chamadas de rede) ---
 
@@ -484,7 +503,8 @@ def test_agentic_review_fallback_structured_generate() -> None:
     assert prov._calls[2]["tool_names"] == []
 
 
-def test_gateway_resolution_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gateway_resolution_and_missing_key_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUTOMIX_HOME", str(tmp_path / "automix_home"))
     monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
@@ -581,7 +601,12 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     assert "overall_score" in parsed
 
     # 4. CLI `automix review` com modelo mockado (via monkeypatch em resolve_gateway_model)
-    def _fake_resolve(model_id: str | None = None, *, api_key: str | None = None) -> ai.Model:
+    def _fake_resolve(
+        model_id: str | None = None,
+        *,
+        api_key: str | None = None,
+        studio_root: Path | None = None,
+    ) -> ai.Model:
         m, _ = _make_scripted_model([
             _assistant_tool_msg([
                 ("update_transition", {
@@ -599,6 +624,7 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
         ])
         return m
 
+    monkeypatch.setenv("AUTOMIX_HOME", str(tmp_path / "automix_home"))
     monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _fake_resolve)
     out_reviewed = tmp_path / "mix_reviewed.yaml"
     cli_dataset = tmp_path / "training" / "reviewed.jsonl"
@@ -611,8 +637,12 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     assert rc_rev == 0
     reloaded = load_mixplan(out_reviewed)
     assert any("[LLM Review" in n for n in reloaded.notes)
-    # Só uma revisão que não piorou a nota vira exemplo de treino
+    # Só uma revisão que não piorou a nota vira exemplo de treino; arquivo em reviews/ + transcript no --json-report
     cli_rev = json.loads(cli_report.read_text(encoding="utf-8"))
+    assert len(cli_rev.get("transcript", [])) >= 4
+    assert cli_rev.get("saved_log_path") and Path(cli_rev["saved_log_path"]).exists()
+    assert cli_rev.get("saved_markdown_path") and Path(cli_rev["saved_markdown_path"]).exists()
+    assert len(list_saved_reviews(tmp_path / "reviews")) == 1
     cli_examples = load_reviewed_transitions(cli_dataset)
     if cli_rev["score_after"] < cli_rev["score_before"]:
         assert cli_examples == []
@@ -669,7 +699,12 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
 
     # 6. Auto-plan com `auto_review=True` em uma única chamada (CLI + GUI).
     # A IA aprova sem ajustes: a nota não cai, então a transição vira exemplo de treino.
-    def _approve_only(model_id: str | None = None, *, api_key: str | None = None) -> ai.Model:
+    def _approve_only(
+        model_id: str | None = None,
+        *,
+        api_key: str | None = None,
+        studio_root: Path | None = None,
+    ) -> ai.Model:
         m, _ = _make_scripted_model([
             _assistant_tool_msg([
                 ("finalize_review", {"verdict": "impeccable", "summary": "Set aprovado sem ajustes."}),
@@ -702,6 +737,393 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
 
     # Garante que o áudio ainda renderiza perfeitamente após revisão
     assert sf.info(str(paths[0])).samplerate == 44100
+
+
+def test_saved_gateway_key_storage_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
+
+    studio_root = tmp_path / "studio_ws"
+    monkeypatch.setenv("AUTOMIX_HOME", str(studio_root))
+
+    assert load_saved_gateway_key(studio_root) is None
+    assert resolve_gateway_api_key(None, studio_root=studio_root) == (None, "none")
+    assert mask_api_key("vck_saved_secret_1234") == "vck_••••1234"
+    assert mask_api_key("short") == "••••"
+
+    # Salva chave com permissão 0o600
+    secret_path = save_gateway_key("  vck_saved_secret_1234  ", studio_root=studio_root)
+    assert secret_path == studio_root / "secrets.json"
+    assert secret_path.exists()
+    if os.name == "posix":
+        assert (secret_path.stat().st_mode & 0o777) == 0o600
+    assert load_saved_gateway_key(studio_root) == "vck_saved_secret_1234"
+
+    # Precedência: explicit > saved > env
+    monkeypatch.setenv("AI_GATEWAY_API_KEY", "vck_env_fallback_9999")
+    assert resolve_gateway_api_key("vck_explicit_0000", studio_root=studio_root) == ("vck_explicit_0000", "explicit")
+    assert resolve_gateway_api_key(None, studio_root=studio_root) == ("vck_saved_secret_1234", "saved")
+    assert delete_saved_gateway_key(studio_root) is True
+    assert not secret_path.exists()
+    assert resolve_gateway_api_key(None, studio_root=studio_root) == ("vck_env_fallback_9999", "env")
+    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+
+    # Endpoints REST da GUI
+    state = StudioState(workspace_dir=studio_root)
+    client = TestClient(create_app(state))
+
+    h0 = client.get("/api/health").json()["llm_review"]
+    assert h0["configured"] is False
+    assert h0["key_source"] == "none"
+    assert h0["has_saved_key"] is False
+
+    bad_put = client.put("/api/settings/ai-gateway-key", json={"api_key": "   "})
+    assert bad_put.status_code == 400
+
+    put_res = client.put("/api/settings/ai-gateway-key", json={"api_key": "vck_gui_secret_5678"})
+    assert put_res.status_code == 200
+    h1 = put_res.json()["llm_review"]
+    assert h1["configured"] is True
+    assert h1["key_source"] == "saved"
+    assert h1["key_hint"] == "vck_••••5678"
+    assert h1["has_saved_key"] is True
+
+    health_resp = client.get("/api/health")
+    assert "vck_gui_secret_5678" not in health_resp.text
+    assert health_resp.json()["llm_review"]["key_hint"] == "vck_••••5678"
+
+    # resolve_gateway_model usa automaticamente a chave salva em studio_root
+    resolved = resolve_gateway_model("anthropic/claude-sonnet-5.5", studio_root=studio_root)
+    assert resolved.provider.is_configured() is True
+
+    del_res = client.delete("/api/settings/ai-gateway-key")
+    assert del_res.status_code == 200
+    h2 = del_res.json()["llm_review"]
+    assert h2["configured"] is False
+    assert h2["has_saved_key"] is False
+
+
+def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan, analyses = _make_flawed_plan()
+
+    # Mensagem com ReasoningPart + TextPart + ToolCallPart, seguida por síntese fallback
+    reasoning_and_tool = ai_messages.Message(
+        role="assistant",
+        parts=[
+            ai_messages.ReasoningPart(text="Analisando choque de graves e alinhamento de compasso."),
+            ai_messages.TextPart(text="Vou corrigir a transição 1 primeiro."),
+            ai_messages.ToolCallPart(
+                tool_call_id="call_r1",
+                tool_name="update_transition",
+                tool_args=json.dumps({
+                    "transition_index": 1,
+                    "style": "bass_swap",
+                    "beats": 16,
+                    "reason": "Corrigir echo_out sem fx_out",
+                }),
+            ),
+        ],
+        usage=ai_usage.Usage(input_tokens=400, output_tokens=110, reasoning_tokens=60),
+    )
+    fallback_json = LLMReviewVerdict(
+        verdict="improved",
+        summary="Transição 1 corrigida com bass_swap e DDSP.",
+        highlights=["Bass swap aplicado na transição 1"],
+        remaining_recommendations=[],
+    ).model_dump_json()
+
+    model, _ = _make_scripted_model([
+        reasoning_and_tool,
+        _assistant_text_msg("Concluído, pronto para consolidar."),
+        _assistant_text_msg(fallback_json),
+    ])
+
+    res = review_mix_plan(
+        plan,
+        analyses,
+        options=ReviewOptions(
+            ddsp_steps=40,
+            max_turns=5,
+            allow_audio_audit=False,
+            user_instructions="Priorize viradas limpas",
+        ),
+        model=model,
+    )
+
+    assert res.user_instructions == "Priorize viradas limpas"
+    assert len(res.progress_logs) >= 3
+    assert any(m["phase"] == "synthesis" for m in res.transcript)
+    all_parts = [p for m in res.transcript for p in m["parts"]]
+    assert any(p["kind"] == "reasoning" and "choque de graves" in p["text"] for p in all_parts)
+    assert any(p["kind"] == "text" and "Vou corrigir a transição 1" in p["text"] for p in all_parts)
+    assert any(p["kind"] == "tool_call" and p["tool_name"] == "update_transition" for p in all_parts)
+    assert any(p["kind"] == "tool_result" and p["tool_name"] == "update_transition" for p in all_parts)
+
+    # Resumo leve omite transcript; arquivo completo preserva tudo
+    light = res.to_dict()
+    assert "transcript" not in light
+    assert light["has_reasoning"] is True
+    assert light["tool_calls_count"] == 1
+    assert light["assistant_messages_count"] >= 2
+
+    # FilePart serializa somente metadados (nunca bytes crus)
+    file_msg = ai.user_message("Analise", ai.file_part(b"PNGDATA", media_type="image/png", filename="diag.png"))
+    serialized_file = serialize_ai_messages([file_msg])[0]["parts"][1]
+    assert serialized_file == {"kind": "file", "media_type": "image/png", "filename": "diag.png", "size_bytes": 7}
+
+    # Salva arquivo .json + .md, lista, carrega e remove (com bloqueio de path traversal)
+    reviews_dir = tmp_path / "manual_reviews"
+    json_path, md_path = save_review_archive(res, reviews_dir, extra_meta={"project_name": "Teste"})
+    assert json_path.exists() and md_path.exists()
+    assert "Analisando choque de graves" in md_path.read_text(encoding="utf-8")
+    assert len(list_saved_reviews(reviews_dir)) == 1
+    loaded = load_saved_review(reviews_dir, res.review_id)
+    assert loaded is not None and len(loaded["transcript"]) == len(res.transcript)
+    assert load_saved_review(reviews_dir, "../secrets") is None
+    assert delete_saved_review(reviews_dir, "../secrets") is False
+    assert delete_saved_review(reviews_dir, res.review_id) is True
+    assert not json_path.exists() and not md_path.exists()
+
+    # Integração GUI: save_api_key=True + revisão + conflito pendente + /api/reviews CRUD + CLI --save-api-key
+    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    studio_root = tmp_path / "gui_studio"
+    monkeypatch.setenv("AUTOMIX_HOME", str(studio_root))
+    demo_paths = generate_demo_tracks(tmp_path / "demo")[:2]
+    state = StudioState(workspace_dir=studio_root)
+    client = TestClient(create_app(state))
+
+    imp = client.post("/api/tracks/import", json={"paths": [str(demo_paths[0]), str(demo_paths[1])], "no_neural": True})
+    _wait_job(client, imp.json()["job_id"])
+    auto_r = client.post("/api/plan/auto", json={"ddsp_steps": 30})
+    _wait_job(client, auto_r.json()["job_id"])
+
+    def _scripted_gateway(
+        model_id: str | None = None,
+        *,
+        api_key: str | None = None,
+        studio_root: Path | None = None,
+    ) -> ai.Model:
+        assert api_key == "vck_gui_inline_9876" or load_saved_gateway_key(studio_root) == "vck_gui_inline_9876"
+        m, _ = _make_scripted_model([
+            ai_messages.Message(
+                role="assistant",
+                parts=[
+                    ai_messages.ReasoningPart(text="Verificando fase e graves."),
+                    ai_messages.ToolCallPart(
+                        tool_call_id="call_fin",
+                        tool_name="finalize_review",
+                        tool_args=json.dumps({
+                            "verdict": "impeccable",
+                            "summary": "Set validado com raciocínio salvo.",
+                            "highlights": ["Graves limpos"],
+                        }),
+                    ),
+                ],
+                usage=ai_usage.Usage(input_tokens=150, output_tokens=50),
+            ),
+        ])
+        return m
+
+    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _scripted_gateway)
+    rev_r = client.post(
+        "/api/plan/review",
+        json={
+            "api_key": "vck_gui_inline_9876",
+            "save_api_key": True,
+            "ddsp_steps": 30,
+            "allow_audio_audit": False,
+        },
+    )
+    assert rev_r.status_code == 200
+    rev_job = _wait_job(client, rev_r.json()["job_id"])
+    assert rev_job["status"] == "done", rev_job.get("error")
+    assert load_saved_gateway_key(studio_root) == "vck_gui_inline_9876"
+
+    listed = client.get("/api/reviews")
+    assert listed.status_code == 200
+    items = listed.json()["reviews"]
+    assert len(items) == 1
+    rid = items[0]["review_id"]
+    assert items[0]["has_reasoning"] is True
+
+    detail = client.get(f"/api/reviews/{rid}")
+    assert detail.status_code == 200
+    detail_json = detail.json()
+    assert detail_json["review_id"] == rid
+    assert any(
+        p["kind"] == "reasoning" and "Verificando fase" in p["text"]
+        for m in detail_json["transcript"]
+        for p in m["parts"]
+    )
+    assert "vck_gui_inline_9876" not in detail.text
+
+    assert client.get("/api/reviews/..%2Fsecrets").status_code == 404
+    assert client.delete(f"/api/reviews/{rid}").status_code == 200
+    assert client.get(f"/api/reviews/{rid}").status_code == 404
+    assert client.get("/api/reviews").json()["reviews"] == []
+
+    # Conflito (pending_review) também arquiva o output completo do LLM com `conflict=True`
+    def _conflict_gateway(
+        model_id: str | None = None,
+        *,
+        api_key: str | None = None,
+        studio_root: Path | None = None,
+    ) -> ai.Model:
+        state.plan = state.plan  # incrementa plan_version simulando edição concorrente
+        m, _ = _make_scripted_model([
+            _assistant_tool_msg([("finalize_review", {"verdict": "approved", "summary": "Conflito arquivado."})]),
+        ])
+        return m
+
+    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _conflict_gateway)
+    conf_r = client.post("/api/plan/review", json={"ddsp_steps": 30, "allow_audio_audit": False})
+    assert conf_r.status_code == 200
+    conf_job = _wait_job(client, conf_r.json()["job_id"])
+    assert conf_job["status"] == "done"
+    assert conf_job["result"]["conflict"] is True
+    conf_items = client.get("/api/reviews").json()["reviews"]
+    assert len(conf_items) == 1
+    assert conf_items[0]["conflict"] is True
+
+    # CLI com --api-key e --save-api-key também salva a chave localmente
+    cli_mix = tmp_path / "cli_mix.yaml"
+    save_mixplan(state.plan, cli_mix)
+    monkeypatch.setattr(
+        "automix.reviewer.agent.resolve_gateway_model",
+        lambda model_id=None, *, api_key=None, studio_root=None: _make_scripted_model([
+            _assistant_tool_msg([("finalize_review", {"verdict": "approved", "summary": "CLI ok."})]),
+        ])[0],
+    )
+    rc = cli_main([
+        "review", str(cli_mix),
+        "--api-key", "vck_cli_saved_5555", "--save-api-key",
+        "--ddsp-steps", "30", "--no-audio-audit", "--no-neural",
+    ])
+    assert rc == 0
+    assert load_saved_gateway_key(studio_root) == "vck_cli_saved_5555"
+    assert len(list_saved_reviews(tmp_path / "reviews")) == 1
+
+
+def test_prompt_and_tool_schemas_stay_in_sync_with_domain_and_audit() -> None:
+    # 1. _SYSTEM_PROMPT cobre todos os estilos, efeitos, loops, rampas, stems e códigos de auditoria
+    for token in (
+        *TRANSITION_STYLES,
+        *EFFECT_KINDS,
+        *LOOP_MODES,
+        *LOOP_ROLES,
+        *VALID_RAMPS,
+        *VALID_STEM_MODES,
+        "BASS_CLASH_HIGH",
+        "BASS_CLASH_MODERATE",
+        "VOCAL_CLASH_HIGH",
+        "HARMONIC_CLASH",
+        "TEMPO_RAMP_MISMATCH",
+        "BPM_JUMP_LARGE",
+        "CUE_IN_NOT_BAR_ALIGNED",
+        "CUE_OUT_NOT_BAR_ALIGNED",
+        "PITCH_SHIFT_EXCESSIVE",
+        "SOLO_TOO_SHORT",
+        "FX_OUT_OF_BOUNDS",
+        "LOOP_OUT_OF_BOUNDS",
+        "STYLE_FX_MISMATCH",
+        "MISSING_DDSP_CURVES",
+        "DDSP_UNDERPERFORMING",
+        "LOUDNESS_CONTINUITY_DIP",
+        "ENERGY_ARC_MISMATCH",
+        "REPETITIVE_STYLES",
+    ):
+        assert token in _SYSTEM_PROMPT, f"{token!r} ausente de _SYSTEM_PROMPT"
+
+    # 2. PROMPT_STYLE_RULES sincronizado com os estilos recomendados no protocolo e na auditoria
+    assert style_flag_for("backspin_cut", ("HARMONIC_CLASH",)) == "HARMONIC_CLASH"
+    assert style_flag_for("riser_drop_swap", ("BPM_JUMP_LARGE",)) == "BPM_JUMP_LARGE"
+    assert style_flag_for("loop_out_blend", ("VOCAL_CLASH_HIGH",)) == "VOCAL_CLASH_HIGH"
+    assert style_flag_for("stem_vocal_bridge", ("VOCAL_CLASH_HIGH",)) == "VOCAL_CLASH_HIGH"
+    assert "loop_out_blend" in PROMPT_STYLE_RULES["REPETITIVE_STYLES"]
+    assert "riser_drop_swap" in PROMPT_STYLE_RULES["REPETITIVE_STYLES"]
+
+    # 3. _build_initial_prompt inclui configurações de master e ferramentas habilitadas/desabilitadas
+    plan, analyses = _make_flawed_plan()
+    plan.master = MasterConfig(energy_arc="ascending", mix_mode="festival", creativity="festival", target_lufs=-12.5)
+    sess_full = ReviewSession(plan, analyses, ddsp_steps=40, allow_reorder=True, allow_audio_audit=True)
+    prompt_full = _build_initial_prompt(
+        sess_full,
+        ReviewOptions(ddsp_steps=40, allow_reorder=True, allow_audio_audit=True, include_diagnostic_image=True),
+    )
+    assert "mix_mode=festival" in prompt_full
+    assert "creativity=festival" in prompt_full
+    assert "target_lufs=-12.5" in prompt_full
+    assert "ddsp_steps=40" in prompt_full
+    assert "reorder_setlist" in prompt_full
+    assert "audit_transition_audio" in prompt_full
+    assert "mix_diagnostic.png" in prompt_full
+
+    sess_restr = ReviewSession(plan, analyses, ddsp_steps=40, allow_reorder=False, allow_audio_audit=False)
+    prompt_restr = _build_initial_prompt(
+        sess_restr,
+        ReviewOptions(ddsp_steps=40, allow_reorder=False, allow_audio_audit=False, include_diagnostic_image=False),
+    )
+    assert "reorder_setlist" not in prompt_restr
+    assert "audit_transition_audio" not in prompt_restr
+
+    # 4. Schemas JSON de ferramentas expõem enums completos de estilos, efeitos, loops, rampas, stems e cortes
+    tools_by_name = {t.name: t for t in _build_session_tools(sess_full, {"verdict": None})}
+    ut_params = tools_by_name["update_transition"].tool.model_dump()["spec"]["params"]
+    ut_defs = ut_params["$defs"]
+    assert set(ut_params["properties"]["style"]["anyOf"][0]["enum"]) == set(TRANSITION_STYLES)
+    assert set(ut_params["properties"]["tempo_ramp"]["anyOf"][0]["enum"]) == set(VALID_RAMPS)
+    assert set(ut_params["properties"]["stem_mode"]["anyOf"][0]["enum"]) == set(VALID_STEM_MODES)
+    assert set(ut_defs["EffectToolArg"]["properties"]["kind"]["enum"]) == set(EFFECT_KINDS)
+    assert set(ut_defs["LoopToolArg"]["properties"]["mode"]["enum"]) == set(LOOP_MODES)
+    assert set(ut_defs["LoopToolArg"]["properties"]["role"]["anyOf"][0]["enum"]) == set(LOOP_ROLES)
+
+    trk_params = tools_by_name["update_track_settings"].tool.model_dump()["spec"]["params"]
+    trk_defs = trk_params["$defs"]
+    assert set(trk_defs["BeatCutToolArg"]["required"]) == {"start_beat", "end_beat"}
+
+    # 5. Validação ponta a ponta das ferramentas tipadas via loop agêntico
+    model, _ = _make_scripted_model([
+        _assistant_tool_msg([
+            ("update_track_settings", {
+                "track_id": "t1",
+                "cue_out": 56,
+                "gain_db": 0.5,
+                "solo_fx": [{"kind": "sub_drop", "at_beat": 16.0, "duration_beats": 2.0, "params": {"level": 0.35}}],
+                "solo_loops": [{"at_beat": 20.0, "length_beats": 4.0, "repeats": 2, "mode": "roll_halving"}],
+                "cuts": [{"start_beat": 28, "end_beat": 36, "reason": "pular trecho parado"}],
+                "reason": "Testar parâmetros tipados na faixa",
+            }),
+            ("update_transition", {
+                "transition_index": 0,
+                "style": "loop_out_blend",
+                "beats": 8,
+                "tempo_ramp": "linear",
+                "loop_a": {"at_beat": 48.0, "length_beats": 4.0, "repeats": 2, "mode": "ramp_hpf"},
+                "fx_out": {"kind": "filter_sweep", "at_beat": 4.0, "duration_beats": 4.0, "params": {"mode": "hp"}},
+                "reason": "Testar parâmetros tipados na transição",
+            }),
+        ]),
+        _assistant_tool_msg([
+            ("finalize_review", {"verdict": "improved", "summary": "Ferramentas tipadas validadas."}),
+        ]),
+    ])
+    res = review_mix_plan(
+        plan,
+        analyses,
+        options=ReviewOptions(ddsp_steps=30, max_turns=4, allow_audio_audit=False),
+        model=model,
+    )
+    assert res.verdict == "improved"
+    assert res.plan.tracks[0].gain_db == 0.5
+    assert res.plan.tracks[0].fx[0].kind == "sub_drop"
+    assert res.plan.tracks[0].loops[0].role == "solo_hook"
+    assert res.plan.tracks[0].cuts[0].skipped_beats == 8
+    assert res.plan.transitions[0].style == "loop_out_blend"
+    assert res.plan.transitions[0].loop_a is not None
+    assert res.plan.transitions[0].loop_a.role == "loop_out"
+    assert res.plan.transitions[0].fx_out is not None
+    assert res.plan.transitions[0].fx_out.kind == "filter_sweep"
 
 
 def _wait_job(client: TestClient, job_id: str, timeout: float = 45.0) -> dict:

@@ -76,11 +76,17 @@ from ..reviewer import (
     ReviewOptions,
     ReviewResult,
     audit_mix_plan,
+    delete_saved_gateway_key,
+    delete_saved_review,
     get_gateway_status,
+    list_saved_reviews,
+    load_saved_review,
     record_review_for_training,
     resolve_model_id,
     review_mix_plan,
     reviewed_transitions_from_result,
+    save_gateway_key,
+    save_review_archive,
 )
 from ..reviewer.session import default_fx_for_style
 from .messages import (
@@ -153,6 +159,7 @@ class AutoPlanRequest(BaseModel):
     auto_review: bool = False
     review_model: str | None = None
     review_api_key: str | None = None
+    save_review_api_key: bool = False
     review_instructions: str | None = None
     review_allow_reorder: bool = True
     review_audio_audit: bool = False
@@ -162,12 +169,17 @@ class AutoPlanRequest(BaseModel):
 class ReviewPlanRequest(BaseModel):
     model_id: str | None = None
     api_key: str | None = None
+    save_api_key: bool = False
     max_turns: int = Field(default=10, ge=1, le=20)
     ddsp_steps: int = Field(default=120, ge=30, le=300)
     allow_reorder: bool = True
     allow_audio_audit: bool = True
     include_diagnostic_image: bool = False
     user_instructions: str | None = None
+
+
+class SaveGatewayKeyRequest(BaseModel):
+    api_key: str
 
 
 class LoadPlanRequest(BaseModel):
@@ -701,15 +713,31 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         Optimistic Offline Lock: a versão lida no início é conferida e o plano é trocado na mesma seção
         crítica. A revisão trabalhou numa cópia; aplicar por cima de um plano mudado perderia as edições.
         """
-        review_data = rev.to_dict()
         with studio._lock:
             raise_if_cancelled(job.should_cancel)  # obrigatório antes de aplicar qualquer resultado
-            if studio.plan_version == base_version:
+            is_conflict = studio.plan_version != base_version
+            dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
+            try:
+                json_path, _ = save_review_archive(
+                    rev,
+                    studio.workspace_dir / "reviews",
+                    extra_meta={
+                        "conflict": is_conflict,
+                        "project_id": studio.active_project.id,
+                        "project_name": studio.active_project.name,
+                        "plan_path": str(dest),
+                    },
+                )
+                studio.jobs.update(job, log=f"✓ Output completo do LLM salvo em {json_path}")
+            except Exception as exc:
+                studio.jobs.update(job, log=f"! Não foi possível salvar o output completo da revisão: {exc}")
+
+            review_data = rev.to_dict()
+            if not is_conflict:
                 review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir)
                 studio.plan = rev.plan
                 studio.transition_auditions.clear()
                 studio.clear_pending_review()
-                dest = studio.plan_path or (studio.workspace_dir / "mix.yaml")
                 save_mixplan(rev.plan, dest)
                 studio.plan_path = dest
                 studio.last_review = review_data
@@ -792,8 +820,42 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "effects": list(EFFECT_KINDS),
             "mix_modes": list(MIX_MODES),
             "creativity_levels": list(CREATIVITY_LEVELS),
-            "llm_review": get_gateway_status(),
+            "llm_review": get_gateway_status(studio_root=studio.studio_root),
         }
+
+    @app.put("/api/settings/ai-gateway-key")
+    def put_ai_gateway_key(req: SaveGatewayKeyRequest) -> dict[str, Any]:
+        try:
+            save_gateway_key(req.api_key, studio_root=studio.studio_root)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"llm_review": get_gateway_status(studio_root=studio.studio_root)}
+
+    @app.delete("/api/settings/ai-gateway-key")
+    def remove_ai_gateway_key() -> dict[str, Any]:
+        delete_saved_gateway_key(studio_root=studio.studio_root)
+        return {"llm_review": get_gateway_status(studio_root=studio.studio_root)}
+
+    @app.get("/api/reviews")
+    def list_project_reviews() -> dict[str, Any]:
+        reviews_dir = studio.workspace_dir / "reviews"
+        return {
+            "reviews_dir": str(reviews_dir),
+            "reviews": list_saved_reviews(reviews_dir),
+        }
+
+    @app.get("/api/reviews/{review_id}")
+    def get_project_review(review_id: str) -> dict[str, Any]:
+        data = load_saved_review(studio.workspace_dir / "reviews", review_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail="Output de revisão não encontrado.")
+        return data
+
+    @app.delete("/api/reviews/{review_id}")
+    def remove_project_review(review_id: str) -> dict[str, Any]:
+        if not delete_saved_review(studio.workspace_dir / "reviews", review_id):
+            raise HTTPException(status_code=404, detail="Output de revisão não encontrado.")
+        return {"deleted": review_id}
 
     @app.get("/api/state")
     def get_state() -> dict[str, Any]:
@@ -1101,6 +1163,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 resolve_model_id(req.review_model)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if req.auto_review and req.review_api_key and req.review_api_key.strip() and req.save_review_api_key:
+            save_gateway_key(req.review_api_key, studio_root=studio.studio_root)
 
         def _run(job: Job) -> dict[str, Any]:
             studio.jobs.update(
@@ -1179,6 +1243,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                         allow_audio_audit=req.review_audio_audit,
                         user_instructions=req.review_instructions,
                         base_dir=studio.workspace_dir,
+                        studio_root=studio.studio_root,
                     ),
                     progress=_rev_log,
                     stem_cache_dir=studio.stem_cache_dir,
@@ -1252,6 +1317,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             plan, base_version = studio.snapshot_plan()
             if plan is None:
                 raise HTTPException(status_code=400, detail="Crie um mix antes de pedir a revisão da IA.")
+            if req.api_key and req.api_key.strip() and req.save_api_key:
+                save_gateway_key(req.api_key, studio_root=studio.studio_root)
             plan_snapshot = copy.deepcopy(plan)
             analyses_map = _collect_plan_analyses_from_studio()
             base_dir = studio.plan_base_dir
@@ -1283,6 +1350,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     include_diagnostic_image=req.include_diagnostic_image,
                     user_instructions=req.user_instructions,
                     base_dir=base_dir,
+                    studio_root=studio.studio_root,
                 ),
                 progress=_progress,
                 stem_cache_dir=studio.stem_cache_dir,

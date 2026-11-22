@@ -1488,6 +1488,16 @@ class StudioState:
                 d = dst_dir / sub
                 if s.exists():
                     shutil.copytree(s, d, dirs_exist_ok=True)
+            src_reviews = src_dir / "reviews"
+            if src_reviews.exists():
+                dst_reviews = dst_dir / "reviews"
+                dst_reviews.mkdir(parents=True, exist_ok=True)
+                for item in src_reviews.iterdir():
+                    if item.is_file() and item.suffix.lower() in (".json", ".md"):
+                        try:
+                            shutil.copy2(item, dst_reviews / item.name)
+                        except OSError:
+                            pass
 
             src_manifest = read_json_safe(src_dir / PROJECT_MANIFEST) or {}
             remap_prefixes = [

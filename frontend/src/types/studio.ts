@@ -445,6 +445,9 @@ export interface LlmReviewHealth {
   provider: string;
   configured: boolean;
   env_var: string;
+  key_source?: 'saved' | 'env' | 'oidc' | 'none';
+  key_hint?: string | null;
+  has_saved_key?: boolean;
   default_model: string;
   suggested_models: LlmModelOption[];
 }
@@ -485,6 +488,15 @@ export interface ReviewChangeData {
 }
 
 export interface ReviewReportData {
+  review_id?: string;
+  created_at?: number;
+  duration_seconds?: number;
+  user_instructions?: string | null;
+  saved_log_path?: string | null;
+  saved_markdown_path?: string | null;
+  assistant_messages_count?: number;
+  tool_calls_count?: number;
+  has_reasoning?: boolean;
   model_id: string;
   verdict: 'impeccable' | 'improved' | 'approved' | 'needs_attention';
   summary: string;
@@ -513,6 +525,90 @@ export interface ReviewReportData {
     cache_read_tokens?: number;
   };
   notes_added: string[];
+}
+
+export type LlmTranscriptPart =
+  | { kind: 'text' | 'reasoning'; text: string }
+  | {
+      kind: 'tool_call' | 'builtin_tool_call';
+      tool_call_id: string;
+      tool_name: string;
+      tool_args: unknown;
+      tool_args_raw?: string;
+    }
+  | {
+      kind: 'tool_result' | 'builtin_tool_return';
+      tool_call_id: string;
+      tool_name: string;
+      is_error: boolean;
+      result: unknown;
+    }
+  | {
+      kind: 'file';
+      media_type: string;
+      filename?: string | null;
+      size_bytes: number;
+    };
+
+export interface LlmTranscriptMessage {
+  index: number;
+  id?: string;
+  role: 'system' | 'user' | 'assistant' | 'tool' | 'internal';
+  phase: string;
+  turn: number;
+  parts: LlmTranscriptPart[];
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+    reasoning_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+  };
+}
+
+export interface SavedReviewSummary {
+  review_id: string;
+  created_at: number;
+  duration_seconds: number;
+  model_id: string;
+  verdict: 'impeccable' | 'improved' | 'approved' | 'needs_attention';
+  summary: string;
+  score_before: number;
+  score_after: number;
+  score_delta: number;
+  critical_before: number;
+  critical_after: number;
+  warning_before: number;
+  warning_after: number;
+  changes_count: number;
+  turns_used: number;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+    reasoning_tokens?: number;
+    cache_read_tokens?: number;
+  };
+  user_instructions?: string | null;
+  assistant_messages_count: number;
+  tool_calls_count: number;
+  has_reasoning: boolean;
+  conflict: boolean;
+  saved_log_path?: string | null;
+  saved_markdown_path?: string | null;
+}
+
+export interface SavedReviewDetail extends ReviewReportData {
+  review_id: string;
+  created_at: number;
+  duration_seconds: number;
+  conflict?: boolean;
+  project_id?: string;
+  project_name?: string;
+  plan_path?: string;
+  transcript: LlmTranscriptMessage[];
+  progress_logs: string[];
 }
 
 export interface ProjectUiState {

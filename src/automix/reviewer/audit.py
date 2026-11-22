@@ -506,7 +506,8 @@ def audit_mix_plan(
                     f"com estilo '{tr.style}' de {tr.beats} batidas."
                 ),
                 suggestion=(
-                    "Encurte para 8 batidas e use 'echo_out', 'filter_sweep', 'drop_swap' ou 'vinyl_brake_cut', "
+                    "Encurte para 8 batidas e use 'echo_out', 'filter_sweep', 'drop_swap', "
+                    "'vinyl_brake_cut', 'backspin_cut' ou 'riser_drop_swap', "
                     f"ou considere reordenar o setlist.{pitch_hint}"
                 ),
             ))
@@ -533,8 +534,8 @@ def audit_mix_plan(
                     f"espalhado em transição longa ({tr.beats} batidas)."
                 ),
                 suggestion=(
-                    "Reduza duração para 8 batidas com 'echo_out', 'vinyl_brake_cut' ou 'filter_sweep', "
-                    "ou reordene o set."
+                    "Reduza duração para 8 batidas com 'echo_out', 'vinyl_brake_cut', 'filter_sweep', "
+                    "'backspin_cut', 'drop_swap' ou 'riser_drop_swap', ou reordene o set."
                 ),
             ))
 
@@ -749,8 +750,8 @@ def audit_mix_plan(
                 code="REPETITIVE_STYLES",
                 message=f"Todas as {len(styles)} transições usam o mesmo estilo ('{styles[0]}').",
                 suggestion=(
-                    "Se fizer sentido musical, varie estilos (ex.: filter_sweep, echo_out, eq_blend) "
-                    "para dar dinâmica de DJ ao vivo."
+                    "Se fizer sentido musical, varie estilos (ex.: filter_sweep, echo_out, eq_blend, "
+                    "loop_out_blend, riser_drop_swap) para dar dinâmica de DJ ao vivo."
                 ),
             ))
 

@@ -30,6 +30,7 @@ interface LibraryViewProps {
   models: ModelInfo[];
   activeModelPath: string | null;
   llmHealth?: LlmReviewHealth;
+  onLlmHealthChange?: (next: LlmReviewHealth) => void;
   onPlayTrack: (track: TrackSummary) => void;
   onDeleteTrack: (trackId: string) => void;
   onPickFiles: () => void;
@@ -54,6 +55,7 @@ export function LibraryView({
   models,
   activeModelPath,
   llmHealth,
+  onLlmHealthChange,
   onPlayTrack,
   onDeleteTrack,
   onPickFiles,
@@ -425,6 +427,7 @@ export function LibraryView({
             models={models}
             activeModelPath={activeModelPath}
             llmHealth={llmHealth}
+            onLlmHealthChange={onLlmHealthChange}
             onSubmit={onCreateMix}
             onGoToMix={onGoToMix}
           />

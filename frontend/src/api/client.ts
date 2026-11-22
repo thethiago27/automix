@@ -8,6 +8,7 @@ import type {
   FxPreviewData,
   HealthInfo,
   JobStatus,
+  LlmReviewHealth,
   MixAuditData,
   MixMode,
   MixPlanData,
@@ -16,6 +17,8 @@ import type {
   ProjectSummary,
   ProjectUiState,
   RampCurve,
+  SavedReviewDetail,
+  SavedReviewSummary,
   StemMode,
   StudioSnapshot,
   TrackWaveformData,
@@ -215,6 +218,7 @@ export const api = {
     auto_review?: boolean;
     review_model?: string | null;
     review_api_key?: string | null;
+    save_review_api_key?: boolean;
     review_instructions?: string | null;
     review_allow_reorder?: boolean;
     review_audio_audit?: boolean;
@@ -229,6 +233,7 @@ export const api = {
   reviewPlan: (payload: {
     model_id?: string | null;
     api_key?: string | null;
+    save_api_key?: boolean;
     max_turns?: number;
     ddsp_steps?: number;
     allow_reorder?: boolean;
@@ -240,6 +245,28 @@ export const api = {
       method: 'POST',
       ifMatch: true,
       body: JSON.stringify(payload),
+    }),
+
+  saveAiGatewayKey: (apiKey: string) =>
+    request<{ llm_review: LlmReviewHealth }>('/api/settings/ai-gateway-key', {
+      method: 'PUT',
+      body: JSON.stringify({ api_key: apiKey }),
+    }),
+
+  deleteAiGatewayKey: () =>
+    request<{ llm_review: LlmReviewHealth }>('/api/settings/ai-gateway-key', {
+      method: 'DELETE',
+    }),
+
+  listReviews: () =>
+    request<{ reviews_dir: string; reviews: SavedReviewSummary[] }>('/api/reviews'),
+
+  getReview: (reviewId: string) =>
+    request<SavedReviewDetail>(`/api/reviews/${encodeURIComponent(reviewId)}`),
+
+  deleteReview: (reviewId: string) =>
+    request<{ deleted: string }>(`/api/reviews/${encodeURIComponent(reviewId)}`, {
+      method: 'DELETE',
     }),
 
   loadPlan: (path: string) =>

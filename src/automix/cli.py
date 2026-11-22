@@ -33,6 +33,8 @@ from .reviewer import (
     load_plan_analyses,
     record_review_for_training,
     review_mix_plan,
+    save_gateway_key,
+    save_review_archive,
 )
 
 AUDIO_EXTS = {".wav", ".flac", ".mp3", ".m4a", ".ogg", ".aiff", ".aif"}
@@ -123,6 +125,9 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
     if args.review:
         print("\nIniciando revisão automática com LLM via Vercel AI Gateway...")
+        if args.save_review_api_key and args.review_api_key and args.review_api_key.strip():
+            saved_key_path = save_gateway_key(args.review_api_key)
+            print(f"Chave AI Gateway salva em: {saved_key_path}")
         analyses_by_file = {a.file: a for a in analyses}
         rev_opts = ReviewOptions(
             model_id=args.review_model,
@@ -137,8 +142,18 @@ def cmd_auto(args: argparse.Namespace) -> int:
         )
         rev = review_mix_plan(plan, analyses_by_file, options=rev_opts, progress=print)
         plan = rev.plan
+        reviews_dir = out_yaml.parent.resolve() / "reviews"
+        try:
+            json_out, md_out = save_review_archive(
+                rev, reviews_dir, extra_meta={"plan_path": str(out_yaml.resolve())},
+            )
+        except Exception as exc:
+            json_out, md_out = None, None
+            print(f"Aviso: falha ao salvar output completo da revisão: {exc}", file=sys.stderr)
         save_mixplan(plan, out_yaml)
         _print_review_summary(rev)
+        if json_out and md_out:
+            print(f"Output completo do LLM salvo em: {json_out} (Markdown: {md_out})")
         print(f"Roteiro revisado salvo em: {out_yaml}")
         _save_training_examples(rev, args.training_data, out_yaml.parent.resolve())
 
@@ -214,6 +229,10 @@ def cmd_review(args: argparse.Namespace) -> int:
             print(f"Relatório JSON salvo em: {args.json_report}")
         return 0
 
+    if args.save_api_key and args.api_key and args.api_key.strip():
+        saved_key_path = save_gateway_key(args.api_key)
+        print(f"Chave AI Gateway salva em: {saved_key_path}")
+
     opts = ReviewOptions(
         model_id=args.model,
         api_key=args.api_key,
@@ -226,16 +245,26 @@ def cmd_review(args: argparse.Namespace) -> int:
         base_dir=base_dir,
     )
     rev = review_mix_plan(plan, analyses, options=opts, progress=print)
-    _print_review_summary(rev)
-
     out_yaml = Path(args.output) if args.output else plan_path
+    reviews_dir = out_yaml.parent.resolve() / "reviews"
+    try:
+        json_out, md_out = save_review_archive(
+            rev, reviews_dir, extra_meta={"plan_path": str(out_yaml.resolve())},
+        )
+    except Exception as exc:
+        json_out, md_out = None, None
+        print(f"Aviso: falha ao salvar output completo da revisão: {exc}", file=sys.stderr)
+    _print_review_summary(rev)
+    if json_out and md_out:
+        print(f"Output completo do LLM salvo em: {json_out} (Markdown: {md_out})")
+
     save_mixplan(rev.plan, out_yaml)
     print(f"Roteiro revisado salvo em: {out_yaml}")
     _save_training_examples(rev, args.training_data, base_dir)
 
     if args.json_report:
         Path(args.json_report).write_text(
-            json.dumps(rev.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8",
+            json.dumps(rev.to_dict(include_transcript=True), ensure_ascii=False, indent=2), encoding="utf-8",
         )
         print(f"Relatório JSON salvo em: {args.json_report}")
 
@@ -468,7 +497,9 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--review-model", default=None,
                     help=f"modelo Anthropic ou Google Gemini no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
     au.add_argument("--review-api-key", default=None,
-                    help="chave AI_GATEWAY_API_KEY (opcional; usa variável de ambiente por padrão)")
+                    help="chave AI_GATEWAY_API_KEY (opcional; usa chave salva ou variável de ambiente)")
+    au.add_argument("--save-review-api-key", action="store_true",
+                    help="salva a chave informada em --review-api-key localmente (~/.automix/secrets.json)")
     au.add_argument("--review-instructions", default=None,
                     help="instruções criativas extras para o revisor LLM (ex.: 'viradas curtas de club')")
     au.add_argument("--review-max-turns", type=int, default=10, help="máximo de turnos agênticos da revisão LLM")
@@ -495,7 +526,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"modelo Anthropic ou Google Gemini no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})",
     )
-    rv.add_argument("--api-key", default=None, help="chave AI_GATEWAY_API_KEY (padrão: env AI_GATEWAY_API_KEY)")
+    rv.add_argument("--api-key", default=None, help="chave AI_GATEWAY_API_KEY (padrão: salva ou env)")
+    rv.add_argument(
+        "--save-api-key",
+        action="store_true",
+        help="salva a chave informada em --api-key localmente (~/.automix/secrets.json)",
+    )
     rv.add_argument("--instructions", default=None, help="instruções criativas opcionais para a revisão")
     rv.add_argument("--max-turns", type=int, default=10, help="limite de turnos do agente revisor")
     rv.add_argument("--ddsp-steps", type=int, default=120, help="iterações DDSP ao re-otimizar transições")

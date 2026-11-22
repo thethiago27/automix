@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 import pydantic
 
 from ..domain import MixPlan
+from .storage import make_review_id
 
 # Modelo padrão roteado automaticamente pelo Vercel AI Gateway (ai.get_model)
 DEFAULT_REVIEW_MODEL = "anthropic/claude-sonnet-5.5"
@@ -81,11 +83,31 @@ IssueSeverity = Literal["critical", "warning", "info"]
 PROMPT_STYLE_RULES: dict[str, tuple[str, ...]] = {
     "BASS_CLASH_HIGH": ("bass_swap",),  # prompt e sugestão
     "BASS_CLASH_MODERATE": ("bass_swap",),  # prompt e sugestão
-    "HARMONIC_CLASH": ("echo_out", "filter_sweep", "drop_swap", "vinyl_brake_cut"),  # prompt e sugestão
-    "BPM_JUMP_LARGE": ("echo_out", "vinyl_brake_cut", "filter_sweep"),  # prompt e sugestão
-    "VOCAL_CLASH_HIGH": ("loop_out_blend",),  # sugestão: use estilo loop_out_blend com loop_a instrumental
+    "HARMONIC_CLASH": (
+        "echo_out",
+        "filter_sweep",
+        "drop_swap",
+        "vinyl_brake_cut",
+        "backspin_cut",
+        "riser_drop_swap",
+    ),  # prompt e sugestão
+    "BPM_JUMP_LARGE": (
+        "echo_out",
+        "vinyl_brake_cut",
+        "filter_sweep",
+        "backspin_cut",
+        "drop_swap",
+        "riser_drop_swap",
+    ),  # prompt e sugestão
+    "VOCAL_CLASH_HIGH": ("loop_out_blend", "stem_vocal_bridge"),  # prompt e sugestão
     "STYLE_FX_MISMATCH": ("bass_swap",),  # sugestão para loop_out_blend sem loop: mude para bass_swap
-    "REPETITIVE_STYLES": ("filter_sweep", "echo_out", "eq_blend"),  # sugestão do setlist inteiro
+    "REPETITIVE_STYLES": (
+        "filter_sweep",
+        "echo_out",
+        "eq_blend",
+        "loop_out_blend",
+        "riser_drop_swap",
+    ),  # prompt e sugestão do setlist inteiro
 }
 
 
@@ -303,6 +325,7 @@ class ReviewOptions:
     language: str = "pt-BR"
     base_dir: Path | None = None
     turn_timeout: float = 120.0
+    studio_root: Path | None = None
 
 
 @dataclass
@@ -324,12 +347,20 @@ class ReviewResult:
     usage: dict[str, int]
     notes_added: list[str]
     initial_plan: MixPlan | None = None  # plano recebido pela revisão, antes de qualquer ajuste
+    review_id: str = field(default_factory=make_review_id)
+    created_at: float = field(default_factory=time.time)
+    duration_seconds: float = 0.0
+    user_instructions: str | None = None
+    transcript: list[dict[str, Any]] = field(default_factory=list)
+    progress_logs: list[str] = field(default_factory=list)
+    saved_log_path: str | None = None
+    saved_markdown_path: str | None = None
 
     @property
     def score_delta(self) -> float:
         return round(self.score_after - self.score_before, 2)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_transcript: bool = False) -> dict[str, Any]:
         resolved_codes = {
             (i.target, i.code) for i in self.audit_before.issues
         } - {
@@ -339,7 +370,28 @@ class ReviewResult:
             i.model_copy(update={"resolved": (i.target, i.code) in resolved_codes}).model_dump()
             for i in self.audit_before.issues
         ]
-        return {
+        assistant_messages_count = sum(1 for m in self.transcript if m.get("role") == "assistant")
+        tool_calls_count = sum(
+            1
+            for m in self.transcript
+            for p in (m.get("parts") or [])
+            if p.get("kind") in ("tool_call", "builtin_tool_call")
+        )
+        has_reasoning = any(
+            p.get("kind") == "reasoning" and str(p.get("text") or "").strip()
+            for m in self.transcript
+            for p in (m.get("parts") or [])
+        )
+        out: dict[str, Any] = {
+            "review_id": self.review_id,
+            "created_at": self.created_at,
+            "duration_seconds": round(float(self.duration_seconds), 3),
+            "user_instructions": self.user_instructions,
+            "saved_log_path": self.saved_log_path,
+            "saved_markdown_path": self.saved_markdown_path,
+            "assistant_messages_count": assistant_messages_count,
+            "tool_calls_count": tool_calls_count,
+            "has_reasoning": has_reasoning,
             "model_id": self.model_id,
             "verdict": self.verdict,
             "summary": self.summary,
@@ -361,3 +413,7 @@ class ReviewResult:
             "usage": dict(self.usage),
             "notes_added": list(self.notes_added),
         }
+        if include_transcript:
+            out["transcript"] = list(self.transcript)
+            out["progress_logs"] = list(self.progress_logs)
+        return out

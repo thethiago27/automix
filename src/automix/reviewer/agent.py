@@ -15,15 +15,29 @@ import concurrent.futures
 import json
 import os
 import tempfile
+import time
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import ai
+import pydantic
 from ai.types import usage as ai_usage
 
 from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
-from ..domain import EFFECT_KINDS, TRANSITION_STYLES, MixPlan, TrackAnalysis
+from ..domain import (
+    EFFECT_KINDS,
+    LOOP_MODES,
+    LOOP_ROLES,
+    TRANSITION_STYLES,
+    EffectKind,
+    LoopMode,
+    LoopRole,
+    MixPlan,
+    RampCurve,
+    TrackAnalysis,
+    TransitionStyle,
+)
 from ..render import render_diagnostic_sheet, render_mix
 from .audit import load_plan_analyses
 from .models import (
@@ -35,52 +49,169 @@ from .models import (
     ReviewVerdictKind,
     is_allowed_review_model,
 )
-from .session import ReviewSession
+from .session import VALID_RAMPS, VALID_STEM_MODES, ReviewSession
+from .storage import (
+    load_saved_gateway_key,
+    make_review_id,
+    mask_api_key,
+    resolve_gateway_api_key,
+    serialize_ai_messages,
+)
 
 ProgressCallback = Callable[[str], None]
+StemMode = Literal["none", "vocal_duck_a", "vocal_bridge_a", "drum_swap"]
+
+
+class EffectToolArg(pydantic.BaseModel):
+    """Especificação de efeito DJ beat-synced (Pioneer DJM-A9) para transição ou trecho solo."""
+
+    kind: EffectKind = pydantic.Field(description="Tipo do efeito beat-synced.")
+    at_beat: float = pydantic.Field(
+        description=(
+            "Batida inicial: relativa à transição [0..beats] em `fx_out`/`fx_in`, "
+            "ou absoluta na faixa dentro de [solo_start_beat..solo_end_beat] em `solo_fx`."
+        ),
+    )
+    duration_beats: float = pydantic.Field(gt=0.0, description="Duração do efeito em batidas (> 0).")
+    params: dict[str, Any] = pydantic.Field(
+        default_factory=dict,
+        description="Parâmetros opcionais do efeito (ex.: mode, subdivision, feedback, q, room_size, level).",
+    )
+
+
+class LoopToolArg(pydantic.BaseModel):
+    """Especificação de loop DJ sincronizado à grade de batidas (sempre em batidas absolutas da faixa)."""
+
+    at_beat: float = pydantic.Field(ge=0.0, description="Batida inicial absoluta do loop na faixa.")
+    length_beats: float = pydantic.Field(gt=0.0, description="Tamanho de cada repetição em batidas (ex.: 2, 4, 8).")
+    repeats: int = pydantic.Field(default=2, ge=2, description="Número total de ciclos tocados (>= 2).")
+    mode: LoopMode = pydantic.Field(default="repeat", description="Comportamento sonoro durante as repetições.")
+    role: LoopRole | None = pydantic.Field(
+        default=None,
+        description="Papel do loop (padrão automático: loop_out para loop_a, loop_in para loop_b, solo_hook em solo).",
+    )
+    params: dict[str, Any] = pydantic.Field(default_factory=dict, description="Parâmetros opcionais do loop.")
+
+
+class BeatCutToolArg(pydantic.BaseModel):
+    """Corte interno alinhado ao compasso (pula trecho morto de `start_beat` direto para `end_beat`)."""
+
+    start_beat: int = pydantic.Field(ge=0, description="Batida inicial absoluta do trecho saltado (na zona solo).")
+    end_beat: int = pydantic.Field(gt=0, description="Batida final absoluta (> start_beat, dentro da zona solo).")
+    reason: str = pydantic.Field(default="", description="Motivo musical do corte (ex.: pular breakdown longo).")
+
+
+def _dump_opt(arg: pydantic.BaseModel | dict[str, Any] | None) -> dict[str, Any] | None:
+    if arg is None:
+        return None
+    if isinstance(arg, pydantic.BaseModel):
+        return arg.model_dump(exclude_none=True)
+    return dict(arg)
+
 
 _SYSTEM_PROMPT = f"""Você é o Engenheiro de Som Master & DJ Residente sênior do AutoMix Studio.
 Sua missão é revisar automaticamente o roteiro de mixagem (`MixPlan`) gerado pelo motor heurístico/DDSP e corrigir
 tudo o que for necessário para deixar o set **impecável** — digno de um DJ profissional de clube/festival.
 
-### Arquitetura DSP que você controla
+### Arquitetura DSP e recursos que você controla
 - **Isolador LR4 3 bandas (24 dB/oit) + All-Pass**: reconstrução plana 0.00 dB, Bass Swap limpo sem comb filtering.
-- **Cytomic TPT-SVF Color FX**: filtro ressonante HPF/LPF estável em varreduras rápidas.
-- **TempoRamp analítico (Weierstrass S-curve / linear / constant)** + Rubber Band R3 + Kick Phase Sync (<150 Hz).
+- **Cytomic TPT-SVF Color FX**: filtro ressonante HPF/LPF/Color estável em varreduras rápidas.
+- **TempoRamp analítico**: curvas {", ".join(VALID_RAMPS)} + Rubber Band R3 + Kick Phase Sync (<150 Hz).
 - **Otimizador DDSP PyTorch**: otimiza continuamente curvas de Fader, EQ Low/Mid/High e Filter minimizando:
-  `loudness`, `bass_clash`, `vocal_clash`, `spectral_masking` (ponderado por Tonnetz), `band_balance` e `smoothness`.
-- **Stems (`vocal_duck_a`, `vocal_bridge_a`, `drum_swap`)**: elimina choques vocais mantendo o groove.
-- **Loops & Cortes DJ**: `loop_a` (Loop-Out instrumental na saída de A para viradas sem choque vocal),
-  `loop_b` (Loop-In teaser em B), `solo_loops` (ganchos e roll_halving pré-drop) e `cuts` (saltos no compasso).
-- **Estilos de transição**: {", ".join(TRANSITION_STYLES)}.
-- **Efeitos beat-synced (estilo Pioneer DJM-A9)**: {", ".join(EFFECT_KINDS)}.
+  `loudness`, `bass_clash`, `vocal_clash`, `spectral_masking` (Tonnetz), `band_balance` e `smoothness`.
+- **Stems (`stem_mode` em {", ".join(VALID_STEM_MODES)})**:
+  - `vocal_duck_a`: atenua a voz de A mantendo o instrumental quando B entra com vocal.
+  - `vocal_bridge_a`: carrega a frase vocal/melódica de A sobre a entrada instrumental de B.
+  - `drum_swap`: troca percusiva limpa entre baterias de A e B preservando o groove.
+  - `none`: desativado (`use_stems=False`).
+- **Estilos de transição (`TRANSITION_STYLES`)**: {", ".join(TRANSITION_STYLES)}.
+  - Blends contínuos (melhor em compatibilidade harmônica >= 0.60): `bass_swap`, `eq_blend`, `filter_sweep`,
+    `loop_out_blend`, `stem_vocal_bridge`.
+  - Viradas de impacto/defensivas (ideais em 8 batidas para choque harmônico ou salto de BPM > 8%):
+    `echo_out`, `vinyl_brake_cut`, `backspin_cut`, `drop_swap`, `riser_drop_swap`.
+- **Efeitos beat-synced Pioneer DJM-A9 (`EFFECT_KINDS`)**: {", ".join(EFFECT_KINDS)}.
+  - Saída/corte de virada: `echo_out` (`subdivision`, `feedback`, `wet_mix`, `dry_fade_start`),
+    `spiral_echo` (`subdivision`, `feedback`, `pitch_ratio`, `wet_mix`), `vinyl_brake` (`curve_power`),
+    `backspin` (`speed_end`, `curve_power`), `reverb_wash` (`room_size`, `wet_start`, `wet_end`, `dry_end`).
+  - Build-up & impacto: `noise_riser` (`mode`: up/down, `start_hz`, `end_hz`, `q`, `level`),
+    `beat_repeat` (`divisions`, `hpf_start_hz`, `hpf_end_hz`), `slip_roll` (`loop_beats`, `hpf_*`),
+    `sub_drop` (`start_hz`, `end_hz`, `level`, `decay_beats`).
+  - Textura, filtro & EQ: `filter_sweep` (`mode`: hp/lp/color, `start_hz`, `end_hz`, `q`, `knob_start`/`knob_end`),
+    `trans_gate` (`subdivision`, `duty`, `depth`, `pattern`), `phaser` (`period_beats`, `stages`, `feedback`, `mix`),
+    `flanger` (`period_beats`, `feedback`, `mix`), `bitcrush` (`bits`, `downsample`, `mix`),
+    `eq_kill` (`band`: low/mid/high, `gain`).
+- **Loops & Cortes DJ**:
+  - `loop_a` / `loop_b` nas transições: Loop-Out instrumental em A (evita choque vocal) e Loop-In teaser em B.
+  - `solo_loops` e `cuts` (`BeatCut`) nas faixas: ganchos, rolls pré-drop e saltos alinhados ao compasso na zona solo.
+  - Modos de loop (`LOOP_MODES`): {", ".join(LOOP_MODES)}.
+  - Papéis de loop (`LOOP_ROLES`): {", ".join(LOOP_ROLES)}.
+
+### Coordenadas, auto-coerência e limites seguros (OBRIGATÓRIO)
+- **`fx_out` / `fx_in` (em `update_transition`)**: `at_beat` é **relativo** ao início da janela de transição
+  (`0.0` até `beats`, com `at_beat + duration_beats <= beats`).
+- **`loop_a` / `loop_b` (em `update_transition`)**: `at_beat` é em **batidas absolutas da faixa** (A ou B).
+- **Auto-coerência em `update_transition`**:
+  - Ao mudar `style` para `echo_out`, `vinyl_brake_cut`, `backspin_cut`, `riser_drop_swap` ou `filter_sweep` sem passar
+    `fx_out`, o motor gera o `fx_out` padrão automaticamente; ao mudar para `bass_swap`, `eq_blend`, `drop_swap`,
+    `stem_vocal_bridge` ou `loop_out_blend`, limpa `fx_out` de saída incompatível automaticamente.
+  - Ao mudar para `loop_out_blend` sem `loop_a`, o motor escolhe o melhor Loop-Out instrumental (`find_best_loop_out`).
+  - Passar `stem_mode` diferente de `"none"` liga `use_stems=True`; `style="stem_vocal_bridge"` ativa stems
+    automaticamente; `use_stems=False` limpa `stem_mode="none"`.
+- **`solo_fx`, `solo_loops` e `cuts` (em `update_track_settings`)**: usam **batidas absolutas da faixa** e DEVEM ficar
+  estritamente dentro da zona solo `[solo_start_beat .. solo_end_beat]` (fora das zonas de transição).
+  - Atenção: passar `solo_fx`, `solo_loops` ou `cuts` **substitui** a lista inteira daquele campo na faixa; se omitir
+    (`None`), os itens atuais compatíveis com a zona solo são preservados. Use `clear_solo_fx`, `clear_loops` ou
+    `clear_cuts` para limpar explicitamente.
+- **Faixas e ajuste tonal**: `pitch_shift_semitones` idealmente em `-1`, `0` ou `+1`; `gain_db` em `[-3.0, +3.0]` dB.
+- **Respeite o perfil do set (`master`)**: preserve a intenção de `mix_mode` (`full`/`club`/`quick_mix`/`festival`),
+  `creativity` (`subtle`/`club`/`festival`), `target_lufs` e `energy_arc`. Em `subtle`, evite poluir faixas com FX/loops
+  excessivos; em `festival`, impactos (`riser_drop_swap`, `sub_drop`, `backspin_cut`) são bem-vindos quando musicais.
 
 ### Protocolo rigoroso de revisão (siga nesta ordem)
-1. **Analise a auditoria inicial** fornecida no prompt (score 0..100, issues `critical`/`warning`/`info`,
-   métricas por transição e por faixa).
+1. **Analise a auditoria inicial** (e a imagem espectral `mix_diagnostic.png`, se anexada):
+   - Confira `overall_score`, issues `critical`/`warning`/`info`, métricas por transição e por faixa.
 2. **Priorize problemas críticos e graves primeiro**:
    - `BASS_CLASH_HIGH` / `BASS_CLASH_MODERATE`: prefira `bass_swap`, ajuste duração/cues e re-otimize DDSP
      (140–180 passos).
    - `VOCAL_CLASH_HIGH`: ative `use_stems=True` com `stem_mode="vocal_duck_a"` (quando B também tem vocal) ou
-     `"vocal_bridge_a"` (quando B entra instrumental), ou mova `cue_out`/`cue_in` via `inspect_transition_window`.
-   - `HARMONIC_CLASH`: teste pitch-shift ±1 semitom (nunca exceda ±1st salvo necessidade extrema), OU reduza para
-     8 batidas com `echo_out`, `filter_sweep`, `drop_swap` ou `vinyl_brake_cut`, OU considere `reorder_setlist`.
-   - `TEMPO_RAMP_MISMATCH` / `BPM_JUMP_LARGE`: nunca use `constant` se BPM mudar > 0.8%; em saltos > 8%, prefira
-     8 batidas com `echo_out`/`vinyl_brake_cut`/`filter_sweep` ou reordene.
-   - `CUE_IN_NOT_BAR_ALIGNED` / `CUE_OUT_NOT_BAR_ALIGNED`: alinhe cues aos downbeats / frases (`beats_per_bar`)
-     usando `inspect_track_structure`.
-   - `SOLO_TOO_SHORT` / `FX_OUT_OF_BOUNDS` / `STYLE_FX_MISMATCH`: corrija os limites e garanta coerência estilo ↔ FX.
-   - `DDSP_UNDERPERFORMING` / `LOUDNESS_CONTINUITY_DIP`: re-otimize DDSP ou ajuste estilo/cues.
+     `"vocal_bridge_a"` (quando B entra instrumental), OU use `style="loop_out_blend"` com `loop_a` instrumental, OU
+     mova `cue_out`/`cue_in` via `inspect_transition_window`.
+   - `HARMONIC_CLASH`: teste `pitch_shift_semitones` ±1 semitom (considere `recommended_pitch_shift_b`, nunca
+     exceda ±1st), OU reduza para 8 batidas com `echo_out`, `filter_sweep`, `drop_swap`, `vinyl_brake_cut`,
+     `backspin_cut` ou `riser_drop_swap`, OU considere `reorder_setlist` (se habilitado).
+   - `TEMPO_RAMP_MISMATCH` / `BPM_JUMP_LARGE`: nunca use `constant` se BPM variar > 0.8% (use `s_curve` >= 12B ou
+     `linear` < 12B); em saltos > 8%, reduza para 8 batidas com `echo_out`, `vinyl_brake_cut`, `filter_sweep`,
+     `backspin_cut`, `drop_swap` ou `riser_drop_swap`, ou reordene.
+   - `CUE_IN_NOT_BAR_ALIGNED` / `CUE_OUT_NOT_BAR_ALIGNED`: alinhe cues aos downbeats / frases (`beats_per_bar`) usando
+     `inspect_track_structure`.
+   - `PITCH_SHIFT_EXCESSIVE`: traga `pitch_shift_semitones` para `-1`, `0` ou `+1`.
+   - `SOLO_TOO_SHORT`: amplie o trecho útil (`cue_in`/`cue_out`), remova cortes excessivos ou reduza `beats` das
+     transições adjacentes.
+   - `FX_OUT_OF_BOUNDS` / `LOOP_OUT_OF_BOUNDS`: reposicione dentro de `[0..beats]` (transição) ou
+     `[solo_start_beat..solo_end_beat]` (faixa), ou limpe com `clear_*`.
+   - `STYLE_FX_MISMATCH`: mantenha as 6 invariantes estilo ↔ FX/loop/stems:
+     `echo_out` exige `fx_out` `echo_out`/`spiral_echo`; `vinyl_brake_cut` exige `vinyl_brake`;
+     `backspin_cut` exige `backspin`; `riser_drop_swap` exige `noise_riser`/`beat_repeat`/`slip_roll`/`filter_sweep`;
+     `loop_out_blend` exige `loop_a` ou `loop_b` (ou mude para `bass_swap`);
+     `stem_vocal_bridge` exige `use_stems=True`.
+   - `MISSING_DDSP_CURVES` / `DDSP_UNDERPERFORMING` / `LOUDNESS_CONTINUITY_DIP`: re-otimize DDSP (140–200 passos),
+     ajuste `style` ou escolha janela melhor com `inspect_transition_window`.
+   - `ENERGY_ARC_MISMATCH` / `REPETITIVE_STYLES`: se `allow_reorder=True` e aderência ao arco estiver baixa, avalie
+     `reorder_setlist`; com 3+ transições idênticas, considere variar estilos (`filter_sweep`, `echo_out`, `eq_blend`,
+     `loop_out_blend`, `riser_drop_swap`) quando fizer sentido musical.
 3. **Verifique o impacto de CADA mudança**:
    - Toda ferramenta de edição retorna `overall_score_before` vs `overall_score_after` e métricas antes/depois.
    - Se uma edição PIORAR o score ou as métricas sem ganho musical claro (e não for exigência explícita do usuário),
      chame `revert_last_change` imediatamente!
-4. **Auditoria física opcional**:
-   - Em transições sensíveis (salto de BPM, clash harmônico/vocal ou baixa melhoria DDSP), se `audit_transition_audio`
-     estiver habilitado, use-o para medir o áudio DSP real (`loudness_dip_db`, `low_band_surge_db`, `kick_shift_ms`,
-     `a_seam_coherence`, `b_seam_coherence`) e confirmar perfeição!
-5. **Se o set já estiver impecável (score >= 90, zero críticos, zero warnings relevantes)** e não houver instruções
-   pendentes do usuário, NÃO faça mudanças desnecessárias apenas por fazer — aprove diretamente.
+4. **Auditoria física DSP (quando `audit_transition_audio` estiver habilitada)**:
+   - Em transições sensíveis (salto de BPM, clash harmônico/vocal, `ddsp_improvement_pct` baixo ou pós-ajuste crítico),
+     chame `audit_transition_audio` e confirme metas físicas saudáveis:
+     `loudness_dip_db >= -2.8`, `loudness_surge_db <= +2.5`, `low_band_surge_db <= +2.2` (<250 Hz),
+     `true_peak_db <= -0.2`, `a_seam_coherence >= 0.72` e `b_seam_coherence >= 0.72`.
+5. **Economia de turnos e não-intervenção**:
+   - Se o set já estiver impecável (score >= 90, zero críticos, zero warnings relevantes) e não houver instruções
+     pendentes do usuário, NÃO faça mudanças desnecessárias apenas por fazer — aprove diretamente.
+   - Agrupe chamadas de inspeção independentes no mesmo turno e reserve o último turno para `finalize_review`.
 6. **Finalização obrigatória**:
    - Quando terminar todas as inspeções e correções, chame `finalize_review` com o veredito, resumo claro e objetivo
      no idioma solicitado, destaques das correções e eventuais recomendações artísticas.
@@ -118,41 +249,55 @@ def resolve_gateway_model(
     model_id: str | None = None,
     *,
     api_key: str | None = None,
+    studio_root: Path | None = None,
 ) -> ai.Model:
     """Instancia `ai.Model` roteado pelo Vercel AI Gateway (`ai-sdk-python`).
 
     Por padrão, `ai.get_model("anthropic/claude-sonnet-5.5")` roteia via Vercel AI Gateway usando
-    `AI_GATEWAY_API_KEY` (ou `VERCEL_OIDC_TOKEN` em ambiente Vercel). Quando `api_key` é passada
-    explicitamente, cria um `GatewayProvider` dedicado com essa chave sem poluir `os.environ`.
+    chave explícita, chave salva na aplicação (`secrets.json`), `AI_GATEWAY_API_KEY` ou
+    `VERCEL_OIDC_TOKEN`. Quando uma chave explícita ou salva é usada, cria um `GatewayProvider`
+    dedicado sem poluir `os.environ`.
     """
     resolved_id = resolve_model_id(model_id)
-    if api_key and api_key.strip():
+    effective_key, source = resolve_gateway_api_key(api_key, studio_root=studio_root)
+    if effective_key and source in ("explicit", "saved"):
         clean_id = resolved_id.split(":", 1)[1] if resolved_id.startswith("gateway:") else resolved_id
-        provider = ai.get_provider("gateway", api_key=api_key.strip())
+        provider = ai.get_provider("gateway", api_key=effective_key)
         return ai.Model(id=clean_id, provider=provider)
     return ai.get_model(resolved_id)
 
 
-def get_gateway_status(model_id: str | None = None) -> dict[str, Any]:
+def get_gateway_status(
+    model_id: str | None = None,
+    *,
+    studio_root: Path | None = None,
+) -> dict[str, Any]:
     """Retorna status de configuração do Vercel AI Gateway sem expor segredos."""
     try:
         resolved_id = resolve_model_id(model_id)
     except ValueError:
         resolved_id = DEFAULT_REVIEW_MODEL
-    configured = False
+    effective_key, key_source = resolve_gateway_api_key(None, studio_root=studio_root)
+    saved_key = load_saved_gateway_key(studio_root=studio_root)
+    configured = key_source != "none"
     provider_name = "ai-gateway"
     try:
         model = ai.get_model(resolved_id)
         provider_name = model.provider.name
-        configured = bool(model.provider.is_configured())
+        if not configured:
+            configured = bool(model.provider.is_configured())
     except Exception:
-        configured = bool(os.environ.get("AI_GATEWAY_API_KEY") or os.environ.get("VERCEL_OIDC_TOKEN"))
+        pass
 
+    key_hint = mask_api_key(effective_key) if key_source in ("saved", "env") else None
     return {
         "available": True,
         "provider": provider_name,
         "configured": configured,
         "env_var": "AI_GATEWAY_API_KEY",
+        "key_source": key_source,
+        "key_hint": key_hint,
+        "has_saved_key": saved_key is not None,
         "default_model": resolved_id,
         "suggested_models": [dict(m) for m in SUGGESTED_GATEWAY_MODELS],
     }
@@ -162,12 +307,42 @@ def _build_initial_prompt(
     session: ReviewSession,
     options: ReviewOptions,
 ) -> str:
+    master = session.plan.master
+    active_tools = [
+        "get_mix_audit",
+        "inspect_track_structure",
+        "inspect_transition_window",
+        "update_transition",
+        "update_track_settings",
+    ]
+    if session.allow_reorder:
+        active_tools.append("reorder_setlist")
+    if session.allow_audio_audit:
+        active_tools.append("audit_transition_audio")
+    active_tools.extend(["revert_last_change", "finalize_review"])
+
     audit_json = json.dumps(session.initial_audit.model_dump(), ensure_ascii=False, indent=2)
     lines = [
         f"Idioma do relatório final: {options.language}.",
-        f"Permissões desta sessão: allow_reorder={options.allow_reorder}, "
-        f"allow_audio_audit={options.allow_audio_audit}, max_turns={options.max_turns}.",
+        (
+            f"Configuração do MixPlan (`master`): energy_arc={master.energy_arc}, "
+            f"mix_mode={master.mix_mode}, creativity={master.creativity}, "
+            f"target_lufs={master.target_lufs:.1f}, true_peak_db={master.true_peak_db:.1f}, "
+            f"crossover={master.crossover_low_hz:.0f}–{master.crossover_high_hz:.0f} Hz."
+        ),
+        (
+            f"Permissões e orçamento da sessão: allow_reorder={options.allow_reorder}, "
+            f"allow_audio_audit={options.allow_audio_audit}, "
+            f"include_diagnostic_image={options.include_diagnostic_image}, "
+            f"max_turns={options.max_turns}, ddsp_steps={session.ddsp_steps}."
+        ),
+        f"Ferramentas ativas nesta sessão: {', '.join(active_tools)}.",
     ]
+    if options.include_diagnostic_image:
+        lines.append(
+            "Imagem espectral anexada (`mix_diagnostic.png`): use-a para conferir visualmente curvas de "
+            "fader/EQ/filtro, continuidade de energia e equilíbrio entre grave, médio e agudo nas viradas."
+        )
     if options.user_instructions:
         lines.append(f"\nInstruções criativas do usuário (PRIORIDADE ALTA):\n{options.user_instructions.strip()}")
     lines.append(
@@ -228,12 +403,12 @@ def _build_session_tools(
 
     @ai.tool
     async def get_mix_audit() -> dict[str, Any]:
-        """Retorna a auditoria objetiva completa atual do MixPlan (scores, faixas, transições e issues pendentes)."""
+        """Retorna a auditoria atual completa do MixPlan (overall_score, tracks, transitions e issues)."""
         return session.get_mix_audit()
 
     @ai.tool
     async def inspect_track_structure(track_id: str) -> dict[str, Any]:
-        """Inspeciona seções musicais, drops, risers, hits, downbeats e candidatos de cue_in/cue_out de uma faixa."""
+        """Inspeciona seções, drop, risers, hits, downbeats, loop_candidates, highlights e cues de uma faixa."""
         try:
             return session.inspect_track_structure(track_id)
         except ValueError as exc:
@@ -258,15 +433,15 @@ def _build_session_tools(
     async def update_transition(
         transition_index: int,
         reason: str,
-        style: str | None = None,
+        style: TransitionStyle | None = None,
         beats: int | None = None,
-        tempo_ramp: str | None = None,
+        tempo_ramp: RampCurve | None = None,
         use_stems: bool | None = None,
-        stem_mode: str | None = None,
-        fx_out: dict[str, Any] | None = None,
-        fx_in: dict[str, Any] | None = None,
-        loop_a: dict[str, Any] | None = None,
-        loop_b: dict[str, Any] | None = None,
+        stem_mode: StemMode | None = None,
+        fx_out: EffectToolArg | None = None,
+        fx_in: EffectToolArg | None = None,
+        loop_a: LoopToolArg | None = None,
+        loop_b: LoopToolArg | None = None,
         clear_fx_out: bool = False,
         clear_fx_in: bool = False,
         clear_loop_a: bool = False,
@@ -274,7 +449,7 @@ def _build_session_tools(
         reoptimize_ddsp: bool = True,
         ddsp_steps: int | None = None,
     ) -> dict[str, Any]:
-        """Atualiza estilo, batidas, rampa, stems, loops (loop_a/loop_b) ou FX da transição e re-otimiza DDSP."""
+        """Atualiza transição (fx_out/fx_in em [0..beats], loop_a/loop_b absolutos) e re-otimiza DDSP."""
         return session.update_transition(
             transition_index,
             reason=reason,
@@ -283,10 +458,10 @@ def _build_session_tools(
             tempo_ramp=tempo_ramp,
             use_stems=use_stems,
             stem_mode=stem_mode,
-            fx_out=fx_out,
-            fx_in=fx_in,
-            loop_a=loop_a,
-            loop_b=loop_b,
+            fx_out=_dump_opt(fx_out),
+            fx_in=_dump_opt(fx_in),
+            loop_a=_dump_opt(loop_a),
+            loop_b=_dump_opt(loop_b),
             clear_fx_out=clear_fx_out,
             clear_fx_in=clear_fx_in,
             clear_loop_a=clear_loop_a,
@@ -303,15 +478,15 @@ def _build_session_tools(
         cue_out: int | None = None,
         pitch_shift_semitones: int | None = None,
         gain_db: float | None = None,
-        solo_fx: list[dict[str, Any]] | None = None,
+        solo_fx: list[EffectToolArg] | None = None,
         clear_solo_fx: bool = False,
-        solo_loops: list[dict[str, Any]] | None = None,
+        solo_loops: list[LoopToolArg] | None = None,
         clear_loops: bool = False,
-        cuts: list[dict[str, Any]] | None = None,
+        cuts: list[BeatCutToolArg] | None = None,
         clear_cuts: bool = False,
         reoptimize_adjacent: bool = True,
     ) -> dict[str, Any]:
-        """Ajusta cues, pitch (-1/0/+1), gain_db, solo_fx, solo_loops ou cortes internos (cuts) e re-otimiza viradas."""
+        """Ajusta cues, pitch (-1/0/+1), gain_db (-3..+3) ou substitui solo_fx/solo_loops/cuts na zona solo."""
         return session.update_track_settings(
             track_id,
             reason=reason,
@@ -319,11 +494,15 @@ def _build_session_tools(
             cue_out=cue_out,
             pitch_shift_semitones=pitch_shift_semitones,
             gain_db=gain_db,
-            solo_fx=solo_fx,
+            solo_fx=[_dump_opt(x) for x in solo_fx if _dump_opt(x) is not None] if solo_fx is not None else None,
             clear_solo_fx=clear_solo_fx,
-            solo_loops=solo_loops,
+            solo_loops=(
+                [_dump_opt(x) for x in solo_loops if _dump_opt(x) is not None]
+                if solo_loops is not None
+                else None
+            ),
             clear_loops=clear_loops,
-            cuts=cuts,
+            cuts=[_dump_opt(x) for x in cuts if _dump_opt(x) is not None] if cuts is not None else None,
             clear_cuts=clear_cuts,
             reoptimize_adjacent=reoptimize_adjacent,
         )
@@ -334,7 +513,7 @@ def _build_session_tools(
         reason: str,
         reoptimize_transitions: bool = True,
     ) -> dict[str, Any]:
-        """Reordena o setlist (ex.: ['t1','t3','t2']) e re-otimiza as transições alteradas."""
+        """Reordena o setlist (permutação completa dos track_ids) e re-otimiza as transições novas."""
         return session.reorder_setlist(
             track_ids,
             reason=reason,
@@ -343,12 +522,12 @@ def _build_session_tools(
 
     @ai.tool
     async def audit_transition_audio(transition_index: int) -> dict[str, Any]:
-        """Renderiza o áudio DSP real e mede LUFS, dips/surges, pico de sub-grave, kick sync e emendas."""
+        """Renderiza o áudio DSP real da virada e mede LUFS, dips/surges, sub-grave <250Hz, kick sync e emendas."""
         return await asyncio.to_thread(session.audit_transition_audio, transition_index)
 
     @ai.tool
     async def revert_last_change() -> dict[str, Any]:
-        """Desfaz a última alteração caso o score ou as métricas tenham piorado."""
+        """Desfaz a última edição confirmada se o score ou as métricas piorarem."""
         return session.revert_last_change()
 
     @ai.tool
@@ -358,7 +537,7 @@ def _build_session_tools(
         highlights: list[str] | None = None,
         remaining_recommendations: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Finaliza a revisão submetendo o veredito final estruturado e o resumo executivo para o usuário."""
+        """Encerra a revisão submetendo o veredito final estruturado, resumo executivo e destaques ao usuário."""
         verdict_box["verdict"] = LLMReviewVerdict(
             verdict=verdict,
             summary=summary.strip(),
@@ -468,8 +647,13 @@ async def review_mix_plan_async(
     já em andamento não é interrompida: o cancelamento vale quando ela volta.
     """
     opt = options or ReviewOptions()
+    created_at = time.time()
+    review_id = make_review_id(created_at)
+    started = time.monotonic()
+    progress_logs: list[str] = []
 
     def _log(msg: str) -> None:
+        progress_logs.append(msg)
         if progress is not None:
             progress(msg)
 
@@ -498,7 +682,11 @@ async def review_mix_plan_async(
     )
 
     # 3. Resolve modelo do Vercel AI Gateway
-    resolved_model = model or resolve_gateway_model(opt.model_id, api_key=opt.api_key)
+    resolved_model = model or resolve_gateway_model(
+        opt.model_id,
+        api_key=opt.api_key,
+        studio_root=opt.studio_root,
+    )
     model_id = resolved_model.id
 
     if model is None and not resolved_model.provider.is_configured():
@@ -551,6 +739,7 @@ async def review_mix_plan_async(
     # um turno só aparece aqui: nada de nova chamada ao LLM (síntese do veredito) depois dele.
     raise_if_cancelled(should_cancel)
     usage_dict = _accumulate_usage(final_messages)
+    transcript = serialize_ai_messages(final_messages, phase="agent")
 
     # 5. Se o agente encerrou sem chamar finalize_review, usa ai.generate(..., output_type=LLMReviewVerdict)
     verdict_obj = verdict_box["verdict"]
@@ -588,6 +777,9 @@ async def review_mix_plan_async(
                 msg = await asyncio.wait_for(
                     ai.generate(resolved_model, synth_messages, output_type=LLMReviewVerdict),
                     timeout=opt.turn_timeout,
+                )
+                transcript.extend(
+                    serialize_ai_messages([*synth_messages, msg], phase="synthesis", start_index=len(transcript))
                 )
                 verdict_obj = msg.get_output(LLMReviewVerdict)
                 if msg.usage is not None:
@@ -638,6 +830,12 @@ async def review_mix_plan_async(
         usage=usage_dict,
         notes_added=notes_added,
         initial_plan=session.initial_plan,
+        review_id=review_id,
+        created_at=created_at,
+        duration_seconds=round(time.monotonic() - started, 3),
+        user_instructions=opt.user_instructions,
+        transcript=transcript,
+        progress_logs=progress_logs,
     )
 
 

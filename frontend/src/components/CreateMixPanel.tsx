@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, RotateCcw, Sparkles } from 'lucide-react';
+import { api } from '../api/client';
 import type { CreativityLevel, EnergyArc, LlmReviewHealth, MixMode, ModelInfo } from '../types/studio';
 import { CREATIVITY_LEVELS, ENERGY_ARCS, MIX_MODES, formatTime } from '../utils/music';
 import { Button, Disclosure, FieldLabel, Segmented, Switch, inputClass } from './ui';
@@ -20,6 +21,7 @@ export interface CreateMixOptions {
   auto_review: boolean;
   review_model: string | null;
   review_api_key: string | null;
+  save_review_api_key: boolean;
   review_instructions: string | null;
 }
 
@@ -34,6 +36,7 @@ interface CreateMixPanelProps {
   models: ModelInfo[];
   activeModelPath: string | null;
   llmHealth?: LlmReviewHealth;
+  onLlmHealthChange?: (next: LlmReviewHealth) => void;
   onSubmit: (opts: CreateMixOptions) => void;
   onGoToMix: () => void;
 }
@@ -48,6 +51,7 @@ export function CreateMixPanel({
   models,
   activeModelPath,
   llmHealth,
+  onLlmHealthChange,
   onSubmit,
   onGoToMix,
 }: CreateMixPanelProps) {
@@ -66,6 +70,9 @@ export function CreateMixPanel({
   const [autoReview, setAutoReview] = useState(false);
   const [reviewModel, setReviewModel] = useState<string>(llmHealth?.default_model ?? 'anthropic/claude-sonnet-5.5');
   const [reviewApiKey, setReviewApiKey] = useState('');
+  const [saveReviewApiKey, setSaveReviewApiKey] = useState(true);
+  const [savingKey, setSavingKey] = useState(false);
+  const [keyError, setKeyError] = useState<string | null>(null);
   const [reviewInstructions, setReviewInstructions] = useState('');
   const [editing, setEditing] = useState(false);
 
@@ -96,6 +103,7 @@ export function CreateMixPanel({
       auto_review: autoReview,
       review_model: autoReview ? reviewModel : null,
       review_api_key: autoReview && reviewApiKey.trim() ? reviewApiKey.trim() : null,
+      save_review_api_key: autoReview && Boolean(reviewApiKey.trim()) && saveReviewApiKey,
       review_instructions: autoReview && reviewInstructions.trim() ? reviewInstructions.trim() : null,
     });
   };
@@ -348,8 +356,10 @@ export function CreateMixPanel({
                 label="Revisar com IA ao terminar"
                 hint={
                   llmHealth?.configured
-                    ? 'Um modelo de linguagem confere e corrige o mix logo depois de criado.'
-                    : `Precisa da variável ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'} configurada.`
+                    ? llmHealth.key_source === 'saved'
+                      ? `Chave salva no aplicativo (${llmHealth.key_hint ?? 'configurada'}).`
+                      : 'Um modelo de linguagem confere e corrige o mix logo depois de criado.'
+                    : `Cole a chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'} abaixo ou defina no terminal.`
                 }
               />
               {autoReview && (
@@ -370,14 +380,54 @@ export function CreateMixPanel({
                     <p className="text-xs text-subtle">{selectedReviewNote}</p>
                   )}
                   {!llmHealth?.configured && (
-                    <input
-                      type="password"
-                      value={reviewApiKey}
-                      onChange={(e) => setReviewApiKey(e.target.value)}
-                      placeholder={`Chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'} (vck_…)`}
-                      aria-label={`Chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'}`}
-                      className={`${inputClass} font-mono-studio`}
-                    />
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="password"
+                          value={reviewApiKey}
+                          onChange={(e) => {
+                            setReviewApiKey(e.target.value);
+                            if (keyError) setKeyError(null);
+                          }}
+                          placeholder={`Chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'} (vck_…)`}
+                          aria-label={`Chave ${llmHealth?.env_var ?? 'AI_GATEWAY_API_KEY'}`}
+                          className={`${inputClass} flex-1 font-mono-studio`}
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={!reviewApiKey.trim()}
+                          loading={savingKey}
+                          onClick={async () => {
+                            const trimmed = reviewApiKey.trim();
+                            if (!trimmed) return;
+                            setSavingKey(true);
+                            setKeyError(null);
+                            try {
+                              const res = await api.saveAiGatewayKey(trimmed);
+                              onLlmHealthChange?.(res.llm_review);
+                              setReviewApiKey('');
+                            } catch (err) {
+                              setKeyError(err instanceof Error ? err.message : 'Erro ao salvar chave');
+                            } finally {
+                              setSavingKey(false);
+                            }
+                          }}
+                        >
+                          Salvar
+                        </Button>
+                      </div>
+                      <label className="inline-flex items-center gap-2 text-xs text-muted cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={saveReviewApiKey}
+                          onChange={(e) => setSaveReviewApiKey(e.target.checked)}
+                          className="rounded border-line bg-well accent-accent"
+                        />
+                        <span>Salvar chave no aplicativo</span>
+                      </label>
+                      {keyError && <p className="text-xs text-bad">{keyError}</p>}
+                    </div>
                   )}
                   <input
                     type="text"
