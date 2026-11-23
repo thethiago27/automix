@@ -1,9 +1,13 @@
 import AutoMixCore
 import SwiftUI
 
-/// Laboratório de Efeitos DJ sincronizados ao BPM:
-/// seleção dos 15 `EffectKind`s, edição dinâmica de parâmetros (sliders, steppers, pickers e arrays),
-/// waveform interativa para escolher `atBeat`, prévia Wet/Dry + espectrograma Mel, aplicação ao MixPlan e exportação.
+/// Efeitos DJ no ritmo da música, em três passos:
+/// 1. escolher o efeito na lista (agrupada pelo que o efeito faz no set);
+/// 2. escolher onde ele entra, clicando na forma de onda;
+/// 3. ouvir, comparar com o original e adicionar ao mix.
+///
+/// Só os ajustes que mudam o caráter do efeito ficam à vista. Termos técnicos
+/// (Hz, Q, duty, bits, margem da prévia, LUFS) ficam em "Avançado" e nos tooltips.
 public struct FxLabView: View {
     public let store: StudioStore
 
@@ -13,33 +17,19 @@ public struct FxLabView: View {
     @State private var marginBeats: Double = 6
     @State private var params: [String: AnyCodable] = [:]
     @State private var localPreview: FxPreviewData?
+    @State private var localPreviewRequest: FxRequestSnapshot?
     @State private var rendering: Bool = false
     @State private var applying: Bool = false
     @State private var exporting: Bool = false
     @State private var applied: Bool = false
     @State private var exportLufs: Double = -14.0
-
-    private static let orderedKinds: [EffectKind] = [
-        .beat_repeat,
-        .filter_sweep,
-        .echo_out,
-        .reverb_wash,
-        .vinyl_brake,
-        .flanger,
-        .eq_kill,
-        .backspin,
-        .trans_gate,
-        .phaser,
-        .noise_riser,
-        .spiral_echo,
-        .bitcrush,
-        .slip_roll,
-        .sub_drop,
-    ]
+    @AppStorage("automix.fxlab.showAdvanced") private var showAdvanced = false
 
     public init(store: StudioStore) {
         self.store = store
     }
+
+    // MARK: - Estado derivado
 
     private var activeTrack: TrackSummary? {
         store.selectedTrack
@@ -48,6 +38,21 @@ public struct FxLabView: View {
     private var activeWaveform: TrackWaveformData? {
         guard let activeTrack else { return nil }
         return store.waveformCache[activeTrack.trackId]
+    }
+
+    private var currentMeta: MusicMetadata.EffectMeta {
+        MusicMetadata.effectMeta[kind] ?? MusicMetadata.effectMeta[.beat_repeat]!
+    }
+
+    private var effectSelection: Binding<EffectKind?> {
+        Binding(
+            get: { kind },
+            set: { next in
+                if let next, next != kind {
+                    selectKind(next)
+                }
+            }
+        )
     }
 
     private var displayedPreview: FxPreviewData? {
@@ -64,6 +69,34 @@ public struct FxLabView: View {
     private var inPlan: Bool {
         guard let activeTrack, let plan = store.plan else { return false }
         return plan.tracks.contains(where: { $0.trackId == activeTrack.trackId })
+    }
+
+    /// Pedido que geraria a prévia com os ajustes atuais.
+    private var currentRequest: FxRequestSnapshot {
+        FxRequestSnapshot(
+            trackId: activeTrack?.trackId,
+            kind: kind,
+            atBeat: atBeat,
+            durationBeats: durationBeats,
+            params: params,
+            marginBeats: marginBeats
+        )
+    }
+
+    /// A prévia local foi gerada exatamente com os ajustes atuais (dá para tocar sem renderizar de novo).
+    private var previewIsCurrent: Bool {
+        guard let localPreview, let localPreviewRequest else { return false }
+        return localPreview.trackId == activeTrack?.trackId && localPreviewRequest == currentRequest
+    }
+
+    /// A prévia exibida não corresponde mais aos ajustes atuais.
+    private func previewIsStale(_ preview: FxPreviewData) -> Bool {
+        if let localPreviewRequest, localPreview?.trackId == preview.trackId {
+            return localPreviewRequest != currentRequest
+        }
+        return preview.kind != kind
+            || abs(preview.atBeat - atBeat) > 0.01
+            || abs(preview.durationBeats - durationBeats) > 0.01
     }
 
     // MARK: - Body
@@ -86,103 +119,191 @@ public struct FxLabView: View {
         }
     }
 
-    // MARK: - Empty State
+    // MARK: - Estado Vazio
 
     private var emptyStateView: some View {
-        VStack(spacing: 18) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color.studioRaised)
-                    .frame(width: 58, height: 58)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.studioLine, lineWidth: 1)
-                    )
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(Color.studioFX)
-            }
-
-            VStack(spacing: 6) {
-                Text("Nenhuma música para aplicar efeitos")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
-                Text("Adicione músicas na etapa Músicas para testar repetição de batida, filtro, eco, reverb, freio de vinil, flanger ou corte de frequência no ritmo da música.")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(Color.studioMuted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 480)
-            }
-
+        ContentUnavailableView {
+            Label("Nenhuma música para aplicar efeitos", systemImage: "wand.and.stars")
+        } description: {
+            Text("Adicione músicas na etapa Músicas para testar eco, filtro, freio de vinil e outros efeitos no ritmo da música.")
+        } actions: {
             Button {
                 store.setTab(.library)
             } label: {
                 Label("Ir para Músicas", systemImage: "music.note.list")
             }
-            .buttonStyle(StudioButtonStyle(variant: .secondary, size: .lg))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
         }
-        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Conteúdo Principal
+    // MARK: - Layout principal
 
     private func mainContent(track: TrackSummary) -> some View {
-        let meta = MusicMetadata.effectMeta[kind] ?? MusicMetadata.effectMeta[.beat_repeat]!
-        let accentColor = Color(hex: meta.color)
+        let meta = currentMeta
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                topHeaderBar(track: track)
-                waveformSection(track: track, accentColor: accentColor)
+        return HStack(spacing: 0) {
+            effectList
+                .frame(width: 236)
 
-                HStack(alignment: .top, spacing: 20) {
-                    effectSelectorColumn
-                        .frame(width: 310)
+            Divider()
 
-                    VStack(spacing: 16) {
-                        parametersPanel(track: track, meta: meta, accentColor: accentColor)
+            VStack(spacing: 0) {
+                editorHeader(track: track, meta: meta)
 
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        placementCard(track: track)
+                        settingsCard(meta: meta)
                         if let preview = displayedPreview {
-                            previewPanel(track: track, preview: preview)
+                            previewCard(track: track, preview: preview, meta: meta)
                         }
                     }
-                    .frame(maxWidth: .infinity)
+                    .padding(20)
+                    .frame(maxWidth: 940, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .studioScrollEdgeEffect()
             }
-            .padding(24)
-            .frame(maxWidth: 1240)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .frame(maxWidth: .infinity)
         }
     }
 
-    // MARK: - Cabeçalho e Seletor de Faixa
+    // MARK: - Lista de efeitos
 
-    private func topHeaderBar(track: TrackSummary) -> some View {
-        HStack(alignment: .bottom, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("BEAT-SYNCED FX RACK")
-                    .studioMono(size: 10, weight: .bold)
-                    .tracking(1.4)
-                    .foregroundStyle(Color.studioFX)
-                Text("Laboratório de Efeitos")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
-                Text("Clique na forma de onda para escolher a batida inicial e compare Wet vs Dry direto no Player do Estúdio.")
-                    .font(.system(size: 13))
+    private var effectList: some View {
+        List(selection: effectSelection) {
+            ForEach(Self.groups) { group in
+                Section(group.title) {
+                    ForEach(group.kinds, id: \.self) { item in
+                        let meta = MusicMetadata.effectMeta[item]
+                        Label(meta?.title ?? item.rawValue, systemImage: Self.symbol(for: item))
+                            .font(.body)
+                            .tag(item)
+                            .help(meta?.desc ?? "")
+                    }
+                }
+            }
+        }
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .background(Color.studioPanel)
+        .studioScrollEdgeEffect()
+        .accessibilityLabel("Efeitos")
+    }
+
+    // MARK: - Cabeçalho do editor (fixo)
+
+    private func editorHeader(track: TrackSummary, meta: MusicMetadata.EffectMeta) -> some View {
+        HStack(alignment: .center, spacing: 14) {
+            Image(systemName: Self.symbol(for: kind))
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(Color.studioAccent)
+                .frame(width: 40, height: 40)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.studioAccentSoft)
+                )
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(meta.title)
+                        .font(.headline)
+                        .foregroundStyle(Color.studioFG)
+                    if !meta.dj.isEmpty {
+                        Text(meta.dj)
+                            .font(.caption)
+                            .foregroundStyle(Color.studioSubtle)
+                    }
+                }
+                Text(meta.desc)
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
+                    .lineLimit(2)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            actionButtons(track: track, meta: meta)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    /// Ordem do macOS: ação principal no fim (trailing). Uma única ação em destaque: Ouvir.
+    private func actionButtons(track: TrackSummary, meta: MusicMetadata.EffectMeta) -> some View {
+        HStack(spacing: 8) {
+            if exporting {
+                ProgressView()
+                    .controlSize(.small)
+                    .help("Exportando trecho…")
             }
 
-            Spacer()
-
-            HStack(spacing: 8) {
-                CamelotBadgeView(musicalKey: track.key)
-
-                Text(String(format: "%.1f BPM", track.bpm))
-                    .studioMono(size: 12, weight: .medium)
+            Menu {
+                Button {
+                    Task { await exportFxTrack(track: track) }
+                } label: {
+                    Label("Exportar trecho com efeito…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(exporting)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
                     .foregroundStyle(Color.studioMuted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .studioWell()
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Mais ações")
+
+            Button {
+                Task { await applyToPlan(track: track, meta: meta) }
+            } label: {
+                Label(
+                    applied ? "Adicionado ao mix" : "Adicionar ao mix",
+                    systemImage: applied ? "checkmark" : "plus"
+                )
+            }
+            .buttonStyle(.bordered)
+            .disabled(!inPlan || applying)
+            .help(
+                store.plan == nil
+                    ? "Crie o mix primeiro"
+                    : (!inPlan ? "Esta música não está no mix" : "Adiciona este efeito a esta música no mix")
+            )
+
+            Button {
+                Task { await listen(track: track, meta: meta) }
+            } label: {
+                HStack(spacing: 6) {
+                    if rendering {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "play.fill")
+                    }
+                    Text(rendering ? "Preparando…" : "Ouvir")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(rendering)
+            .keyboardShortcut(.return, modifiers: [.command])
+            .help("Gera a prévia do trecho com o efeito e toca (⌘↩)")
+        }
+    }
+
+    // MARK: - Card 1: Onde aplicar
+
+    private func placementCard(track: TrackSummary) -> some View {
+        let endBeat = atBeat + durationBeats
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                cardTitle("Onde aplicar")
+
+                Spacer(minLength: 8)
 
                 Picker("Música", selection: Binding(
                     get: { track.trackId },
@@ -195,26 +316,30 @@ public struct FxLabView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 220)
+                .frame(maxWidth: 240)
+                .help("Música em que o efeito será testado")
 
-                if let drop = track.drop {
-                    Button {
-                        atBeat = max(0, Double(drop) - durationBeats)
-                        applied = false
-                    } label: {
-                        Label("Antes do drop", systemImage: "flame.fill")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary))
-                    .help("Posiciona o efeito para terminar exatamente no drop (batida \(drop))")
-                }
+                Text(String(format: "%.1f BPM", track.bpm))
+                    .studioNumericFont(.caption, weight: .medium)
+                    .foregroundStyle(Color.studioMuted)
+
+                CamelotBadgeView(musicalKey: track.key, compact: true)
             }
+
+            waveformView(track: track)
+
+            Text("Clique na forma de onda para escolher onde o efeito começa · batidas \(formatBeat(atBeat)) a \(formatBeat(endBeat))")
+                .font(.caption)
+                .foregroundStyle(Color.studioSubtle)
+
+            positionControls(track: track)
         }
+        .padding(16)
+        .studioPanel()
     }
 
-    // MARK: - Waveform Interativa
-
-    private func waveformSection(track: TrackSummary, accentColor: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func waveformView(track: TrackSummary) -> some View {
+        Group {
             if let wf = activeWaveform {
                 let startSec = beatToSec(atBeat, wf: wf, fallbackBpm: track.bpm)
                 let endSec = max(startSec + 0.05, beatToSec(atBeat + durationBeats, wf: wf, fallbackBpm: track.bpm))
@@ -223,8 +348,8 @@ public struct FxLabView: View {
                 }
                 let trackAudioUrl = store.api.trackAudioURL(trackId: track.trackId).absoluteString
                 let playheadSec: Double = store.playingUrl == trackAudioUrl ? store.audioEngine.currentTime : -1
+                let maxStartBeat = maxStartBeat(for: track)
 
-                let maxStartBeat = Double(max(8, track.beatsCount - 4))
                 WaveformCanvasView(
                     waveform: wf.waveform,
                     duration: wf.duration,
@@ -234,7 +359,7 @@ public struct FxLabView: View {
                     sections: wf.sections,
                     dropBeat: wf.drop,
                     highlightRange: startSec...endSec,
-                    height: 156,
+                    height: 140,
                     onSeek: { sec in
                         let beat = secToNearestBeat(sec, wf: wf, fallbackBpm: track.bpm)
                         atBeat = min(maxStartBeat, max(0, Double(beat)))
@@ -242,22 +367,16 @@ public struct FxLabView: View {
                     }
                 )
             } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.studioWell)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.studioLine, lineWidth: 1)
-                        )
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Carregando forma de onda RGB…")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.studioSubtle)
-                    }
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Carregando forma de onda…")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.studioWellMuted)
                 }
-                .frame(height: 156)
+                .frame(maxWidth: .infinity)
+                .frame(height: 140)
+                .studioWell(cornerRadius: 10)
                 .task(id: track.trackId) {
                     _ = await store.loadWaveform(track.trackId)
                 }
@@ -265,508 +384,281 @@ public struct FxLabView: View {
         }
     }
 
-    // MARK: - Lista dos 15 Efeitos
+    private func positionControls(track: TrackSummary) -> some View {
+        let maxStartBeat = maxStartBeat(for: track)
+        let startBinding = Binding<Double>(
+            get: { min(maxStartBeat, max(0, atBeat)) },
+            set: { next in
+                atBeat = next
+                applied = false
+            }
+        )
 
-    private var effectSelectorColumn: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("UNIDADE DE EFEITO (15)")
-                .studioMono(size: 11, weight: .bold)
-                .tracking(1.0)
-                .foregroundStyle(Color.studioSubtle)
+        return HStack(spacing: 20) {
+            HStack(spacing: 8) {
+                Text("Começa na batida")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.studioMuted)
+                Text(formatBeat(atBeat))
+                    .studioNumericFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(Color.studioFG)
+                    .frame(minWidth: 34, alignment: .trailing)
+                Stepper("Começa na batida", value: startBinding, in: 0...maxStartBeat, step: 1)
+                    .labelsHidden()
+            }
 
-            VStack(spacing: 6) {
-                ForEach(Self.orderedKinds) { itemKind in
-                    if let meta = MusicMetadata.effectMeta[itemKind] {
-                        let isSelected = kind == itemKind
-                        let fxColor = Color(hex: meta.color)
-
-                        Button {
-                            selectKind(itemKind)
-                        } label: {
-                            HStack(spacing: 10) {
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(fxColor.opacity(isSelected ? 1.0 : 0.45))
-                                    .frame(width: 3)
-                                    .padding(.vertical, 4)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(meta.title)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(Color.studioFG)
-                                    Text(meta.desc)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(Color.studioMuted)
-                                        .lineLimit(2)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isSelected ? fxColor.opacity(0.11) : Color.studioPanel.opacity(0.75))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(
-                                        isSelected ? fxColor.opacity(0.50) : Color.studioLine,
-                                        lineWidth: 1
-                                    )
-                            )
-                            .contentShape(Rectangle())
+            HStack(spacing: 8) {
+                Text("Duração")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.studioMuted)
+                Picker("Duração", selection: Binding(
+                    get: { [2.0, 4.0, 8.0, 16.0].contains(durationBeats) ? durationBeats : -1.0 },
+                    set: { val in
+                        if val > 0 {
+                            durationBeats = val
+                            applied = false
                         }
-                        .buttonStyle(.plain)
                     }
+                )) {
+                    Text("2").tag(2.0)
+                    Text("4").tag(4.0)
+                    Text("8").tag(8.0)
+                    Text("16").tag(16.0)
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 150)
+
+                Stepper("Duração", value: $durationBeats, in: 1...64, step: 1)
+                    .labelsHidden()
+                    .onChange(of: durationBeats) { _, _ in applied = false }
+
+                Text(Fmt.beats(durationBeats))
+                    .studioNumericFont(.subheadline, weight: .semibold)
+                    .foregroundStyle(Color.studioFG)
+            }
+
+            Spacer(minLength: 0)
+
+            if let drop = track.drop {
+                Button {
+                    atBeat = max(0, Double(drop) - durationBeats)
+                    applied = false
+                } label: {
+                    Label("Terminar no drop", systemImage: "flame.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Posiciona o efeito para terminar exatamente no drop (batida \(drop))")
             }
         }
     }
 
-    // MARK: - Painel de Parâmetros e Ações
+    // MARK: - Card 2: Ajustes
 
-    private func parametersPanel(track: TrackSummary, meta: MusicMetadata.EffectMeta, accentColor: Color) -> some View {
-        let maxStartBeat = Double(max(8, track.beatsCount - 4))
-        let endBeat = atBeat + durationBeats
+    private func settingsCard(meta: MusicMetadata.EffectMeta) -> some View {
+        let specs = Self.params(for: kind)
+        let basic = specs.filter { !$0.advanced }
+        let advanced = specs.filter(\.advanced)
 
-        return VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(accentColor)
-                    .frame(width: 10, height: 10)
-                Text(meta.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                cardTitle("Ajustes")
                 Spacer()
-                Text("B\(formatBeat(atBeat)) → B\(formatBeat(endBeat)) (\(formatBeat(durationBeats))b · \(Int(track.bpm.rounded())) BPM)")
-                    .studioMono(size: 12)
+                Button("Restaurar padrão") {
+                    params = meta.defaults
+                    applied = false
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(Color.studioMuted)
+                .help("Volta os ajustes deste efeito para o padrão")
+            }
+
+            paramGrid(basic)
+
+            Divider()
+
+            DisclosureGroup(isExpanded: $showAdvanced) {
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+                    ForEach(advanced) { spec in
+                        paramRow(spec)
+                    }
+                    plainSliderRow(
+                        "Contexto na prévia",
+                        value: $marginBeats,
+                        range: 1...32,
+                        step: 1,
+                        text: "±\(Fmt.beats(marginBeats))",
+                        help: "Quantas batidas antes e depois do efeito entram na prévia (margin_beats)."
+                    )
+                    plainSliderRow(
+                        "Volume do trecho exportado",
+                        value: $exportLufs,
+                        range: -24.0...(-6.0),
+                        step: 0.5,
+                        text: String(format: "%.1f LUFS", exportLufs),
+                        help: "Loudness integrada do arquivo gerado por ⋯ › Exportar trecho com efeito."
+                    )
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 12)
+            } label: {
+                Text("Avançado")
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .studioWell()
             }
-
-            Divider().overlay(Color.studioLine)
-
-            // Janela temporal: atBeat, durationBeats, marginBeats
-            HStack(alignment: .top, spacing: 18) {
-                VStack(alignment: .leading, spacing: 8) {
-                    fieldHeader(title: "Começa na batida", value: "B\(formatBeat(atBeat))")
-                    HStack(spacing: 10) {
-                        Slider(
-                            value: Binding(
-                                get: { min(maxStartBeat, max(0, atBeat)) },
-                                set: { next in
-                                    atBeat = next
-                                    applied = false
-                                }
-                            ),
-                            in: 0...maxStartBeat,
-                            step: 1
-                        )
-                        .tint(accentColor)
-                        Stepper(
-                            "",
-                            value: Binding(
-                                get: { min(maxStartBeat, max(0, atBeat)) },
-                                set: { next in
-                                    atBeat = next
-                                    applied = false
-                                }
-                            ),
-                            in: 0...maxStartBeat,
-                            step: 1
-                        )
-                        .labelsHidden()
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    fieldHeader(title: "Duração em batidas", value: "\(formatBeat(durationBeats))b")
-                    HStack(spacing: 8) {
-                        Picker("Duração", selection: Binding(
-                            get: { [2.0, 4.0, 8.0, 16.0].contains(durationBeats) ? durationBeats : -1.0 },
-                            set: { val in
-                                if val > 0 {
-                                    durationBeats = val
-                                    applied = false
-                                }
-                            }
-                        )) {
-                            Text("2b").tag(2.0)
-                            Text("4b").tag(4.0)
-                            Text("8b").tag(8.0)
-                            Text("16b").tag(16.0)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-
-                        Stepper("", value: $durationBeats, in: 1...64, step: 1)
-                            .labelsHidden()
-                            .onChange(of: durationBeats) { _, _ in applied = false }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                VStack(alignment: .leading, spacing: 8) {
-                    fieldHeader(title: "Margem da prévia", value: "±\(Int(marginBeats.rounded()))b")
-                    HStack(spacing: 10) {
-                        Slider(value: $marginBeats, in: 1...32, step: 1)
-                            .tint(accentColor)
-                        Stepper("", value: $marginBeats, in: 1...32, step: 1)
-                            .labelsHidden()
-                    }
-                }
-                .frame(width: 190)
-            }
-
-            Divider().overlay(Color.studioLine)
-
-            // Editores dinâmicos por EffectKind
-            dynamicParameterEditors(accentColor: accentColor)
-
-            Divider().overlay(Color.studioLine)
-
-            // Ações de prévia, MixPlan e Exportação
-            actionsToolbar(track: track, meta: meta)
         }
-        .padding(20)
+        .padding(16)
         .studioPanel()
     }
 
+    private func paramGrid(_ specs: [FxParam]) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
+            ForEach(specs) { spec in
+                paramRow(spec)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Slider sem marcas de passo (no macOS, `step:` desenha um tick por passo).
+    /// O valor continua preso à grade `lowerBound + n × step`, como antes.
+    private func steppedSlider(_ value: Binding<Double>, range: ClosedRange<Double>, step: Double) -> some View {
+        Slider(
+            value: Binding(
+                get: { value.wrappedValue },
+                set: { raw in
+                    let n = ((raw - range.lowerBound) / step).rounded()
+                    let snapped = min(range.upperBound, max(range.lowerBound, range.lowerBound + n * step))
+                    let clean = (snapped * 1_000_000).rounded() / 1_000_000
+                    if clean != value.wrappedValue {
+                        value.wrappedValue = clean
+                    }
+                }
+            ),
+            in: range
+        )
+    }
+
     @ViewBuilder
-    private func dynamicParameterEditors(accentColor: Color) -> some View {
-        switch kind {
-        case .filter_sweep:
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    fieldHeader(title: "Tipo de filtro", value: nil)
-                    Picker("Tipo de filtro", selection: stringBinding("mode", default: "hp")) {
-                        Text("Corta graves (HP)").tag("hp")
-                        Text("Corta agudos (LP)").tag("lp")
-                        Text("Cor (DJM)").tag("color")
-                    }
-                    .pickerStyle(.segmented)
+    private func paramRow(_ spec: FxParam) -> some View {
+        switch spec.control {
+        case let .slider(defaultValue, range, step, format):
+            GridRow {
+                rowLabel(spec.title, help: spec.help)
+                steppedSlider(doubleBinding(spec.key, default: defaultValue), range: range, step: step)
+                    .accessibilityLabel(spec.title)
+                rowValue(format(doubleValue(spec.key, default: defaultValue)))
+            }
+
+        case let .doubleChoice(defaultValue, options):
+            GridRow {
+                rowLabel(spec.title, help: spec.help)
+                choicePicker(spec.title, selection: doubleBinding(spec.key, default: defaultValue), options: options)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                emptyValueCell
+            }
+
+        case let .stringChoice(defaultValue, options):
+            GridRow {
+                rowLabel(spec.title, help: spec.help)
+                choicePicker(spec.title, selection: stringBinding(spec.key, default: defaultValue), options: options)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                emptyValueCell
+            }
+
+        case let .toggle(defaultValue):
+            GridRow {
+                rowLabel(spec.title, help: spec.help)
+                Toggle(spec.title, isOn: boolBinding(spec.key, default: defaultValue))
                     .labelsHidden()
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Frequência inicial", key: "start_hz", default: 80, range: 30...8000, step: 20, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Frequência final", key: "end_hz", default: 4200, range: 30...12000, step: 50, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Ressonância", key: "q", default: 1.4, range: 0.5...4.5, step: 0.1, tint: accentColor) {
-                        String(format: "%.1f", $0)
-                    }
-                }
-            }
-
-        case .echo_out:
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        fieldHeader(title: "Intervalo do eco", value: nil)
-                        Picker("Intervalo do eco", selection: doubleBinding("subdivision", default: 0.75)) {
-                            Text("1/2 batida").tag(0.5)
-                            Text("3/4 de batida").tag(0.75)
-                            Text("1 batida").tag(1.0)
-                            Text("1 batida e meia").tag(1.5)
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(maxWidth: .infinity)
-
-                    paramSlider("Repetições", key: "feedback", default: 0.55, range: 0.15...0.85, step: 0.02, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Intensidade", key: "wet_mix", default: 0.75, range: 0.2...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Início do fade seco", key: "dry_fade_start", default: 0.35, range: 0.0...0.9, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Cauda (batidas)", key: "tail_beats", default: 4, range: 0...16, step: 1, tint: accentColor) {
-                        "\(Int($0.rounded()))b"
-                    }
-                    Spacer().frame(maxWidth: .infinity)
-                }
-            }
-
-        case .beat_repeat:
-            VStack(alignment: .leading, spacing: 14) {
-                divisionsEditor(accentColor: accentColor)
-
-                HStack(spacing: 16) {
-                    paramSlider("Filtro no início", key: "hpf_start_hz", default: 160, range: 40...1200, step: 20, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Filtro no fim", key: "hpf_end_hz", default: 2600, range: 600...6000, step: 100, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                }
-            }
-
-        case .reverb_wash:
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 16) {
-                    paramSlider("Tamanho do ambiente", key: "room_size", default: 0.85, range: 0.2...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Efeito no final", key: "wet_end", default: 0.8, range: 0.2...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Som original no final", key: "dry_end", default: 0.2, range: 0.0...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Amortecimento", key: "damping", default: 0.4, range: 0.0...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Efeito inicial", key: "wet_start", default: 0.05, range: 0.0...0.6, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    Spacer().frame(maxWidth: .infinity)
-                }
-            }
-
-        case .vinyl_brake:
-            HStack(spacing: 16) {
-                paramSlider("Força da freada", key: "curve_power", default: 2.2, range: 1.0...4.5, step: 0.1, tint: accentColor) {
-                    String(format: "%.1f", $0)
-                }
-                paramSlider("Fade de saída", key: "end_fade_ratio", default: 0.12, range: 0.0...0.5, step: 0.02, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-            }
-
-        case .flanger:
-            HStack(spacing: 16) {
-                paramSlider("Ciclo", key: "period_beats", default: 4, range: 1...16, step: 1, tint: accentColor) {
-                    "\(Int($0.rounded())) batidas"
-                }
-                paramSlider("Intensidade", key: "feedback", default: 0.48, range: 0.0...0.8, step: 0.05, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-                paramSlider("Mistura", key: "mix", default: 0.55, range: 0.1...1.0, step: 0.05, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-            }
-
-        case .eq_kill:
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    fieldHeader(title: "Cortar faixa", value: nil)
-                    Picker("Faixa a cortar", selection: stringBinding("band", default: "low")) {
-                        Text("Graves").tag("low")
-                        Text("Médios").tag("mid")
-                        Text("Agudos").tag("high")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-                .frame(maxWidth: .infinity)
-
-                paramSlider("Ganho residual", key: "gain", default: 0.0, range: 0.0...0.5, step: 0.05, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-            }
-
-        case .backspin:
-            HStack(spacing: 16) {
-                paramSlider("Velocidade final", key: "speed_end", default: 5.5, range: 2.0...9.0, step: 0.5, tint: accentColor) {
-                    String(format: "%.1f×", $0)
-                }
-                paramSlider("Curva de aceleração", key: "curve_power", default: 2.2, range: 1.0...4.0, step: 0.1, tint: accentColor) {
-                    String(format: "%.1f", $0)
-                }
-                paramSlider("Fade de saída", key: "end_fade_ratio", default: 0.18, range: 0.05...0.5, step: 0.02, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-            }
-
-        case .trans_gate:
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    fieldHeader(title: "Subdivisão rítmica", value: nil)
-                    Picker("Subdivisão rítmica", selection: doubleBinding("subdivision", default: 0.25)) {
-                        Text("1/8 de batida (rápido)").tag(0.125)
-                        Text("1/4 de batida (clássico)").tag(0.25)
-                        Text("1/2 batida").tag(0.5)
-                        Text("1 batida").tag(1.0)
-                    }
-                    .labelsHidden()
-                }
-                .frame(maxWidth: .infinity)
-
-                paramSlider("Abertura (Duty)", key: "duty", default: 0.45, range: 0.15...0.85, step: 0.05, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-                paramSlider("Profundidade", key: "depth", default: 0.9, range: 0.2...1.0, step: 0.05, tint: accentColor) {
-                    "\(Int(($0 * 100).rounded()))%"
-                }
-            }
-
-        case .phaser:
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 16) {
-                    paramSlider("Ciclo", key: "period_beats", default: 8, range: 2...16, step: 1, tint: accentColor) {
-                        "\(Int($0.rounded())) batidas"
-                    }
-                    paramSlider("Feedback", key: "feedback", default: 0.45, range: 0.0...0.8, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Mistura", key: "mix", default: 0.55, range: 0.15...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Frequência mínima", key: "min_hz", default: 260, range: 100...1000, step: 20, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Frequência máxima", key: "max_hz", default: 3400, range: 1000...8000, step: 100, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    Spacer().frame(maxWidth: .infinity)
-                }
-            }
-
-        case .noise_riser:
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    fieldHeader(title: "Direção do Riser", value: nil)
-                    Picker("Direção do Riser", selection: stringBinding("mode", default: "up")) {
-                        Text("Subida (Tensão)").tag("up")
-                        Text("Descida (Impacto)").tag("down")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Frequência inicial", key: "start_hz", default: 280, range: 100...6000, step: 40, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Frequência final", key: "end_hz", default: 8200, range: 200...12000, step: 100, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Volume do ruído", key: "level", default: 0.28, range: 0.08...0.7, step: 0.02, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Ressonância (Q)", key: "q", default: 2.6, range: 0.5...6.0, step: 0.1, tint: accentColor) {
-                        String(format: "%.1f", $0)
-                    }
-                    Spacer().frame(maxWidth: .infinity)
-                    Spacer().frame(maxWidth: .infinity)
-                }
-            }
-
-        case .spiral_echo:
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 16) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        fieldHeader(title: "Intervalo", value: nil)
-                        Picker("Intervalo", selection: doubleBinding("subdivision", default: 0.5)) {
-                            Text("1/4 de batida").tag(0.25)
-                            Text("1/2 batida").tag(0.5)
-                            Text("3/4 de batida").tag(0.75)
-                            Text("1 batida").tag(1.0)
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(maxWidth: .infinity)
-
-                    paramSlider("Subida de tom", key: "pitch_ratio", default: 1.06, range: 0.88...1.18, step: 0.01, tint: accentColor) {
-                        String(format: "%.2f×", $0)
-                    }
-                    paramSlider("Feedback", key: "feedback", default: 0.62, range: 0.2...0.85, step: 0.03, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Intensidade", key: "wet_mix", default: 0.72, range: 0.2...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                    paramSlider("Cauda (batidas)", key: "tail_beats", default: 2, range: 0...8, step: 1, tint: accentColor) {
-                        "\(Int($0.rounded()))b"
-                    }
-                    Spacer().frame(maxWidth: .infinity)
-                }
-            }
-
-        case .bitcrush:
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 16) {
-                    paramSlider("Resolução (Bits)", key: "bits", default: 6, range: 2...12, step: 1, tint: accentColor) {
-                        "\(Int($0.rounded())) bit"
-                    }
-                    paramSlider("Downsample", key: "downsample", default: 6, range: 1...18, step: 1, tint: accentColor) {
-                        "\(Int($0.rounded()))×"
-                    }
-                    paramSlider("Mistura", key: "mix", default: 0.75, range: 0.15...1.0, step: 0.05, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                Toggle("Aplicação crescente ao longo do trecho (Ramp)", isOn: boolBinding("ramp", default: true))
                     .toggleStyle(.switch)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.studioFG)
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                emptyValueCell
             }
 
-        case .slip_roll:
-            HStack(spacing: 16) {
-                VStack(alignment: .leading, spacing: 6) {
-                    fieldHeader(title: "Tamanho do roll", value: nil)
-                    Picker("Tamanho do roll", selection: doubleBinding("loop_beats", default: 0.5)) {
-                        Text("1/8 de batida").tag(0.125)
-                        Text("1/4 de batida").tag(0.25)
-                        Text("1/2 batida").tag(0.5)
-                        Text("1 batida").tag(1.0)
-                    }
-                    .labelsHidden()
-                }
-                .frame(maxWidth: .infinity)
-
-                paramSlider("Filtro início", key: "hpf_start_hz", default: 120, range: 40...1200, step: 20, tint: accentColor) {
-                    "\(Int($0.rounded())) Hz"
-                }
-                paramSlider("Filtro fim", key: "hpf_end_hz", default: 1800, range: 400...6000, step: 100, tint: accentColor) {
-                    "\(Int($0.rounded())) Hz"
-                }
-            }
-
-        case .sub_drop:
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 16) {
-                    paramSlider("Frequência inicial", key: "start_hz", default: 92, range: 55...160, step: 2, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Sub final", key: "end_hz", default: 34, range: 24...55, step: 1, tint: accentColor) {
-                        "\(Int($0.rounded())) Hz"
-                    }
-                    paramSlider("Intensidade", key: "level", default: 0.42, range: 0.15...0.85, step: 0.03, tint: accentColor) {
-                        "\(Int(($0 * 100).rounded()))%"
-                    }
-                }
-                HStack(spacing: 16) {
-                    paramSlider("Decaimento (batidas)", key: "decay_beats", default: 2.5, range: 0.5...8.0, step: 0.5, tint: accentColor) {
-                        String(format: "%.1fb", $0)
-                    }
-                    Spacer().frame(maxWidth: .infinity)
-                    Spacer().frame(maxWidth: .infinity)
-                }
+        case .divisions:
+            GridRow {
+                rowLabel(spec.title, help: spec.help)
+                divisionsEditor
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                emptyValueCell
             }
         }
     }
 
-    // MARK: - Editor de Array `divisions` (Beat Repeat)
+    private func plainSliderRow(
+        _ title: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        step: Double,
+        text: String,
+        help: String
+    ) -> some View {
+        GridRow {
+            rowLabel(title, help: help)
+            steppedSlider(value, range: range, step: step)
+                .accessibilityLabel(title)
+            rowValue(text)
+        }
+    }
 
-    private func divisionsEditor(accentColor: Color) -> some View {
+    @ViewBuilder
+    private func choicePicker<V: Hashable>(_ title: String, selection: Binding<V>, options: [(V, String)]) -> some View {
+        if options.count <= 3 {
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.0) { value, label in
+                    Text(label).tag(value)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 380, alignment: .leading)
+        } else {
+            Picker(title, selection: selection) {
+                ForEach(options, id: \.0) { value, label in
+                    Text(label).tag(value)
+                }
+            }
+            .labelsHidden()
+            .fixedSize()
+        }
+    }
+
+    @ViewBuilder
+    private func rowLabel(_ title: String, help: String?) -> some View {
+        let label = Text(title)
+            .font(.subheadline)
+            .foregroundStyle(Color.studioMuted)
+            .frame(width: 190, alignment: .leading)
+            .gridColumnAlignment(.leading)
+        if let help {
+            label.help(help)
+        } else {
+            label
+        }
+    }
+
+    /// Célula vazia na coluna de valores: mantém as três colunas iguais em todas as linhas
+    /// (células que ocupam duas colunas jogariam a sobra de largura na coluna de valores).
+    private var emptyValueCell: some View {
+        Color.clear
+            .frame(width: 92, height: 1)
+            .gridCellUnsizedAxes(.vertical)
+    }
+
+    private func rowValue(_ text: String) -> some View {
+        Text(text)
+            .studioNumericFont(.callout, weight: .semibold)
+            .foregroundStyle(Color.studioFG)
+            .frame(width: 92, alignment: .trailing)
+    }
+
+    // MARK: - Editor da sequência de repetições (`divisions`)
+
+    private var divisionsEditor: some View {
         let divisions = currentDivisions()
         let availableDivisions: [(Double, String)] = [
             (1.0, "1"),
@@ -777,250 +669,177 @@ public struct FxLabView: View {
             (0.03125, "1/32"),
         ]
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Sequência de subdivisões (divisions)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
-                Spacer()
-                Button("Padrão (1/2 → 1/4 → 1/8)") {
-                    setDivisions([0.5, 0.25, 0.125])
+        return HStack(spacing: 6) {
+            ForEach(Array(divisions.enumerated()), id: \.offset) { idx, val in
+                HStack(spacing: 5) {
+                    Text(formatDivisionLabel(val))
+                        .studioNumericFont(.caption, weight: .semibold)
+                        .foregroundStyle(Color.studioFG)
+
+                    if divisions.count > 1 {
+                        Button {
+                            var next = divisions
+                            next.remove(at: idx)
+                            setDivisions(next)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.studioMuted)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Remover esta repetição")
+                        .accessibilityLabel("Remover \(formatDivisionLabel(val))")
+                    }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(Color.studioAccentSoft)
+                )
+
+                if idx < divisions.count - 1 {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.studioSubtle)
+                }
             }
 
-            HStack(spacing: 8) {
-                ForEach(Array(divisions.enumerated()), id: \.offset) { idx, val in
-                    HStack(spacing: 5) {
-                        Text(formatDivisionLabel(val))
-                            .studioMono(size: 11.5, weight: .semibold)
-                            .foregroundStyle(Color.studioFG)
-
-                        if divisions.count > 1 {
-                            Button {
-                                var next = divisions
-                                next.remove(at: idx)
-                                setDivisions(next)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(Color.studioMuted)
-                            }
-                            .buttonStyle(.plain)
-                            .help("Remover subdivisão")
-                        }
+            Menu {
+                ForEach(availableDivisions, id: \.0) { val, title in
+                    Button("Adicionar \(title) de batida") {
+                        setDivisions(divisions + [val])
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(accentColor.opacity(0.16))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(accentColor.opacity(0.45), lineWidth: 1)
-                            )
-                    )
                 }
-
-                Menu {
-                    ForEach(availableDivisions, id: \.0) { val, title in
-                        Button("Adicionar \(title)") {
-                            setDivisions(divisions + [val])
-                        }
-                    }
-                } label: {
-                    Label("Adicionar", systemImage: "plus")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.studioAccent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.studioWell)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .strokeBorder(Color.studioLineStrong, lineWidth: 1)
-                                )
-                        )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioAccent)
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .padding(.leading, 2)
+            .help("Adicionar uma repetição")
         }
     }
 
-    // MARK: - Barra de Ações & Exportação
+    // MARK: - Card 3: Prévia
 
-    private func actionsToolbar(track: TrackSummary, meta: MusicMetadata.EffectMeta) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                Button {
-                    Task { await runPreview(track: track, meta: meta) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if rendering {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "play.fill")
-                        }
-                        Text(rendering ? "Renderizando…" : "Gerar Prévia Wet/Dry")
-                    }
-                }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
-                .disabled(rendering)
-
-                if let preview = displayedPreview {
-                    Button {
-                        playWet(preview: preview, track: track, meta: meta)
-                    } label: {
-                        Label("Ouvir WET", systemImage: "sparkles")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .lg))
-
-                    Button {
-                        playDry(preview: preview, track: track)
-                    } label: {
-                        Label("Ouvir DRY", systemImage: "waveform")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .lg))
-                }
-
-                Spacer()
-
-                Button {
-                    Task { await applyToPlan(track: track, meta: meta) }
-                } label: {
-                    Label(
-                        applied ? "Aplicado ao mix" : "Aplicar ao MixPlan",
-                        systemImage: applied ? "checkmark" : "plus.circle"
-                    )
-                }
-                .buttonStyle(StudioButtonStyle(variant: .secondary))
-                .disabled(!inPlan || applying)
-                .help(store.plan == nil ? "Crie o mix primeiro" : (!inPlan ? "Esta música não está no mix" : "Adiciona este efeito à faixa no mix.yaml"))
-
-                Button {
-                    Task { await exportFxTrack(track: track) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if exporting {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "square.and.arrow.down")
-                        }
-                        Text("Exportar Trecho FX")
-                    }
-                }
-                .buttonStyle(StudioButtonStyle(variant: .ghost))
-                .disabled(exporting)
-            }
-
-            // Controle de LUFS-alvo da exportação FX
-            HStack(spacing: 12) {
-                Text("Volume alvo na exportação:")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.studioSubtle)
-                Slider(value: $exportLufs, in: -24.0...(-6.0), step: 0.5)
-                    .tint(.studioAccent)
-                    .frame(width: 170)
-                Text(String(format: "%.1f LUFS", exportLufs))
-                    .studioMono(size: 11.5, weight: .semibold)
-                    .foregroundStyle(Color.studioFG)
-                    .frame(width: 72, alignment: .leading)
-                Spacer()
-            }
-        }
-    }
-
-    // MARK: - Painel de Prévia + Mel Spectrogram
-
-    private func previewPanel(track: TrackSummary, preview: FxPreviewData) -> some View {
+    private func previewCard(track: TrackSummary, preview: FxPreviewData, meta: MusicMetadata.EffectMeta) -> some View {
         let dur = max(0.1, preview.durationSec)
         let hs = max(0, min(1, preview.fxStartSec / dur))
         let he = max(hs, min(1, preview.fxEndSec / dur))
 
         let wetAbs = store.api.resolveURL(preview.wetUrl)?.absoluteString ?? preview.wetUrl
         let dryAbs = store.api.resolveURL(preview.dryUrl)?.absoluteString ?? preview.dryUrl
-        let isPlayingPreview = store.playingUrl == wetAbs || store.playingUrl == dryAbs
-        let playheadRatio: Double? = isPlayingPreview
+        let wetActive = store.playingUrl == wetAbs
+        let dryActive = store.playingUrl == dryAbs
+        let playheadRatio: Double? = (wetActive || dryActive)
             ? max(0, min(1, store.audioEngine.currentTime / dur))
             : nil
+        let stale = previewIsStale(preview)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Espectrograma Mel da Prévia")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                cardTitle("Prévia")
 
-                BadgePill(
-                    MusicMetadata.effectMeta[preview.kind]?.title ?? preview.kind.rawValue,
-                    color: .studioFX
-                )
+                Text("batidas \(formatBeat(preview.windowStartBeat)) a \(formatBeat(preview.windowEndBeat)) · \(String(format: "%.1f s", preview.durationSec))")
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioSubtle)
+
+                Spacer(minLength: 8)
+
+                if stale {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(Color.studioWarn)
+                        Text("Prévia de outros ajustes · Ouvir gera uma nova")
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                    .font(.caption)
+                    .help("Esta prévia foi gerada com outro efeito, trecho ou ajustes.")
+                }
+            }
+
+            HStack(spacing: 8) {
+                compareButton(
+                    "Com efeito",
+                    isActive: wetActive,
+                    help: "Toca o trecho com \(MusicMetadata.effectMeta[preview.kind]?.title ?? "o efeito")"
+                ) {
+                    playWet(preview: preview, track: track, meta: MusicMetadata.effectMeta[preview.kind] ?? meta)
+                }
+
+                compareButton("Original", isActive: dryActive, help: "Toca o mesmo trecho sem efeito") {
+                    playDry(preview: preview, track: track)
+                }
 
                 Spacer()
-
-                Text("Janela B\(formatBeat(preview.windowStartBeat))–B\(formatBeat(preview.windowEndBeat)) · \(String(format: "%.1fs", preview.durationSec))")
-                    .studioMono(size: 11)
-                    .foregroundStyle(Color.studioMuted)
             }
 
             if preview.melSpectrogram.isEmpty {
-                Text("Espectrograma indisponível para este trecho.")
-                    .font(.system(size: 12))
+                Text("Visualização indisponível para este trecho.")
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
-                    .padding(.vertical, 12)
             } else {
-                MelSpectrogramView(
-                    matrix: preview.melSpectrogram,
-                    highlightStartRatio: hs,
-                    highlightEndRatio: he,
-                    playheadRatio: playheadRatio,
-                    height: 112
-                )
+                VStack(alignment: .leading, spacing: 6) {
+                    MelSpectrogramView(
+                        matrix: preview.melSpectrogram,
+                        highlightStartRatio: hs,
+                        highlightEndRatio: he,
+                        playheadRatio: playheadRatio,
+                        height: 96
+                    )
+                    .help("Espectrograma Mel do trecho com efeito")
+
+                    Text("A área destacada mostra onde o efeito atua.")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioSubtle)
+                }
             }
         }
-        .padding(18)
+        .padding(16)
         .studioPanel()
     }
 
-    // MARK: - Controles Helpers
+    /// Botão de comparação: o ativo fica destacado; clicar no ativo pausa/retoma.
+    @ViewBuilder
+    private func compareButton(_ title: String, isActive: Bool, help: String, play: @escaping () -> Void) -> some View {
+        let isPlaying = isActive && store.audioEngine.playing
+        let tintColor: Color? = isActive ? .studioAccent : nil
 
-    private func fieldHeader(title: String, value: String?) -> some View {
-        HStack {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.studioMuted)
-            Spacer()
-            if let value {
-                Text(value)
-                    .studioMono(size: 12, weight: .semibold)
-                    .foregroundStyle(Color.studioFG)
+        Button {
+            if isActive {
+                store.audioEngine.togglePlay()
+            } else {
+                play()
             }
+        } label: {
+            Label(title, systemImage: isPlaying ? "pause.fill" : "play.fill")
+                .foregroundStyle(isActive ? Color.studioAccent : Color.studioFG)
         }
+        .buttonStyle(.bordered)
+        .tint(tintColor)
+        .help(help)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
-    private func paramSlider(
-        _ title: String,
-        key: String,
-        default defaultValue: Double,
-        range: ClosedRange<Double>,
-        step: Double,
-        tint: Color,
-        formatter: (Double) -> String
-    ) -> some View {
-        let current = doubleValue(key, default: defaultValue)
-        return VStack(alignment: .leading, spacing: 6) {
-            fieldHeader(title: title, value: formatter(current))
-            Slider(
-                value: doubleBinding(key, default: defaultValue),
-                in: range,
-                step: step
-            )
-            .tint(tint)
-        }
-        .frame(maxWidth: .infinity)
+    // MARK: - Helpers visuais
+
+    private func cardTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.headline)
+            .foregroundStyle(Color.studioFG)
     }
+
+    private func maxStartBeat(for track: TrackSummary) -> Double {
+        Double(max(8, track.beatsCount - 4))
+    }
+
+    // MARK: - Bindings de parâmetros
+    //
+    // `params` começa com `meta.defaults`. Um binding só grava a chave quando a pessoa mexe
+    // no controle; o default de cada controle é só o valor exibido quando a chave não existe.
 
     private func doubleValue(_ key: String, default defaultValue: Double) -> Double {
         if let v = params[key]?.doubleValue { return v }
@@ -1102,6 +921,7 @@ public struct FxLabView: View {
         guard let track = store.tracks.first(where: { $0.trackId == trackId }) ?? activeTrack else { return }
         resetBeatPosition(for: track)
         localPreview = nil
+        localPreviewRequest = nil
         applied = false
         Task {
             _ = await store.loadWaveform(track.trackId)
@@ -1122,10 +942,20 @@ public struct FxLabView: View {
         applied = false
     }
 
+    /// Ouvir: se a prévia já corresponde aos ajustes atuais, só toca; senão renderiza uma nova.
+    private func listen(track: TrackSummary, meta: MusicMetadata.EffectMeta) async {
+        if previewIsCurrent, let preview = localPreview {
+            playWet(preview: preview, track: track, meta: meta)
+            return
+        }
+        await runPreview(track: track, meta: meta)
+    }
+
     private func runPreview(track: TrackSummary, meta: MusicMetadata.EffectMeta) async {
         rendering = true
         defer { rendering = false }
 
+        let snapshot = currentRequest
         let payload = FxPreviewRequestPayload(
             trackId: track.trackId,
             kind: kind,
@@ -1136,17 +966,19 @@ public struct FxLabView: View {
         )
         if let res = await store.fxPreviewAction(payload) {
             localPreview = res
+            localPreviewRequest = snapshot
             playWet(preview: res, track: track, meta: meta)
         }
     }
 
     private func playWet(preview: FxPreviewData, track: TrackSummary, meta: MusicMetadata.EffectMeta) {
-        let endBeat = atBeat + durationBeats
+        let startBeat = preview.atBeat
+        let endBeat = preview.atBeat + preview.durationBeats
         store.playSource(
             AudioSourceMeta(
                 id: "fx-wet-\(preview.wetUrl)",
                 title: "\(track.name) · \(meta.title)",
-                subtitle: "Efeito da batida \(formatBeat(atBeat)) à \(formatBeat(endBeat))",
+                subtitle: "Efeito da batida \(formatBeat(startBeat)) à \(formatBeat(endBeat))",
                 url: preview.wetUrl,
                 badge: "Com efeito",
                 accent: .violet,
@@ -1154,7 +986,7 @@ public struct FxLabView: View {
                 highlightEnd: preview.fxEndSec,
                 bpm: track.bpm,
                 musicalKey: track.key,
-                deckLabel: "FX WET"
+                deckLabel: "COM EFEITO"
             ),
             startSec: 0
         )
@@ -1173,7 +1005,7 @@ public struct FxLabView: View {
                 highlightEnd: preview.fxEndSec,
                 bpm: track.bpm,
                 musicalKey: track.key,
-                deckLabel: "FX DRY"
+                deckLabel: "ORIGINAL"
             ),
             startSec: 0
         )
@@ -1243,5 +1075,321 @@ public struct FxLabView: View {
             }
         }
         return best
+    }
+}
+
+// MARK: - Catálogo de efeitos (grupos, ícones e ajustes)
+
+private struct FxRequestSnapshot: Equatable {
+    var trackId: String?
+    var kind: EffectKind
+    var atBeat: Double
+    var durationBeats: Double
+    var params: [String: AnyCodable]
+    var marginBeats: Double
+}
+
+private struct EffectGroup: Identifiable {
+    let title: String
+    let kinds: [EffectKind]
+    var id: String { title }
+}
+
+/// Um ajuste de efeito. `key`, `default`, `range`, `step` e as tags das opções fazem parte do
+/// contrato com o backend (`params` do efeito): mudar qualquer um deles muda o áudio renderizado.
+private struct FxParam: Identifiable {
+    enum Control {
+        case slider(default: Double, range: ClosedRange<Double>, step: Double, format: (Double) -> String)
+        case doubleChoice(default: Double, options: [(Double, String)])
+        case stringChoice(default: String, options: [(String, String)])
+        case toggle(default: Bool)
+        case divisions
+    }
+
+    let key: String
+    let title: String
+    let control: Control
+    let advanced: Bool
+    let help: String?
+
+    var id: String { key }
+
+    static func slider(
+        _ key: String,
+        _ title: String,
+        default defaultValue: Double,
+        range: ClosedRange<Double>,
+        step: Double,
+        format: @escaping (Double) -> String,
+        advanced: Bool = false,
+        help: String? = nil
+    ) -> FxParam {
+        FxParam(
+            key: key,
+            title: title,
+            control: .slider(default: defaultValue, range: range, step: step, format: format),
+            advanced: advanced,
+            help: help
+        )
+    }
+
+    static func choice(
+        _ key: String,
+        _ title: String,
+        default defaultValue: Double,
+        options: [(Double, String)],
+        advanced: Bool = false,
+        help: String? = nil
+    ) -> FxParam {
+        FxParam(key: key, title: title, control: .doubleChoice(default: defaultValue, options: options), advanced: advanced, help: help)
+    }
+
+    static func choice(
+        _ key: String,
+        _ title: String,
+        default defaultValue: String,
+        options: [(String, String)],
+        advanced: Bool = false,
+        help: String? = nil
+    ) -> FxParam {
+        FxParam(key: key, title: title, control: .stringChoice(default: defaultValue, options: options), advanced: advanced, help: help)
+    }
+
+    static func toggle(_ key: String, _ title: String, default defaultValue: Bool, help: String? = nil) -> FxParam {
+        FxParam(key: key, title: title, control: .toggle(default: defaultValue), advanced: false, help: help)
+    }
+
+    static let divisions = FxParam(
+        key: "divisions",
+        title: "Sequência de repetições",
+        control: .divisions,
+        advanced: false,
+        help: "Tamanho de cada repetição, em frações de batida (divisions)."
+    )
+}
+
+private enum Fmt {
+    static func hz(_ v: Double) -> String { "\(Int(v.rounded())) Hz" }
+    static func percent(_ v: Double) -> String { "\(Int((v * 100).rounded()))%" }
+    static func decimal1(_ v: Double) -> String { String(format: "%.1f", v) }
+    static func times1(_ v: Double) -> String { String(format: "%.1f×", v) }
+    static func times2(_ v: Double) -> String { String(format: "%.2f×", v) }
+    static func timesInt(_ v: Double) -> String { "\(Int(v.rounded()))×" }
+    static func bits(_ v: Double) -> String { "\(Int(v.rounded())) bits" }
+
+    static func beats(_ v: Double) -> String {
+        if abs(v.rounded() - v) < 0.01 {
+            let n = Int(v.rounded())
+            return n == 1 ? "1 batida" : "\(n) batidas"
+        }
+        return String(format: "%.1f batidas", v)
+    }
+}
+
+private extension FxLabView {
+    static let groups: [EffectGroup] = [
+        EffectGroup(title: "Criar tensão", kinds: [.beat_repeat, .noise_riser, .slip_roll, .bitcrush]),
+        EffectGroup(title: "Encerrar um trecho", kinds: [.echo_out, .spiral_echo, .reverb_wash, .vinyl_brake, .backspin]),
+        EffectGroup(title: "Dar movimento", kinds: [.filter_sweep, .flanger, .phaser, .trans_gate]),
+        EffectGroup(title: "Cortar e impactar", kinds: [.eq_kill, .sub_drop]),
+    ]
+
+    static func symbol(for kind: EffectKind) -> String {
+        switch kind {
+        case .beat_repeat: return "repeat"
+        case .noise_riser: return "chart.line.uptrend.xyaxis"
+        case .slip_roll: return "repeat.1"
+        case .bitcrush: return "square.grid.3x3"
+        case .echo_out: return "dot.radiowaves.right"
+        case .spiral_echo: return "tornado"
+        case .reverb_wash: return "water.waves"
+        case .vinyl_brake: return "stop.circle"
+        case .backspin: return "arrow.counterclockwise"
+        case .filter_sweep: return "dial.medium"
+        case .flanger: return "waveform.path"
+        case .phaser: return "aqi.medium"
+        case .trans_gate: return "metronome"
+        case .eq_kill: return "slider.vertical.3"
+        case .sub_drop: return "arrow.down.to.line"
+        }
+    }
+
+    /// Ajustes de cada efeito. Os básicos ficam à vista; `advanced: true` vai para "Avançado".
+    static func params(for kind: EffectKind) -> [FxParam] {
+        switch kind {
+        case .filter_sweep:
+            return [
+                .choice("mode", "Tipo de filtro", default: "hp", options: [
+                    ("hp", "Tira graves"),
+                    ("lp", "Tira agudos"),
+                    ("color", "Cor"),
+                ], help: "Tira graves = passa-altas (HP) · Tira agudos = passa-baixas (LP) · Cor = filtro bipolar estilo DJM."),
+                .slider("q", "Ressonância", default: 1.4, range: 0.5...4.5, step: 0.1, format: Fmt.decimal1,
+                        help: "Realce na frequência de corte (Q)."),
+                .slider("start_hz", "Frequência inicial", default: 80, range: 30...8000, step: 20, format: Fmt.hz, advanced: true),
+                .slider("end_hz", "Frequência final", default: 4200, range: 30...12000, step: 50, format: Fmt.hz, advanced: true),
+            ]
+
+        case .echo_out:
+            return [
+                .choice("subdivision", "Intervalo do eco", default: 0.75, options: [
+                    (0.5, "1/2 batida"),
+                    (0.75, "3/4 de batida"),
+                    (1.0, "1 batida"),
+                    (1.5, "1 batida e meia"),
+                ]),
+                .slider("feedback", "Repetições", default: 0.55, range: 0.15...0.85, step: 0.02, format: Fmt.percent,
+                        help: "Quanto cada eco realimenta o próximo (feedback)."),
+                .slider("wet_mix", "Intensidade", default: 0.75, range: 0.2...1.0, step: 0.05, format: Fmt.percent),
+                .slider("dry_fade_start", "Quando o original some", default: 0.35, range: 0.0...0.9, step: 0.05, format: Fmt.percent,
+                        advanced: true, help: "Ponto do trecho em que o som original começa a sair (dry_fade_start)."),
+                .slider("tail_beats", "Eco depois do trecho", default: 4, range: 0...16, step: 1, format: Fmt.beats,
+                        advanced: true, help: "Cauda do eco depois do fim do trecho (tail_beats)."),
+            ]
+
+        case .beat_repeat:
+            return [
+                .divisions,
+                .slider("hpf_start_hz", "Filtro no início", default: 160, range: 40...1200, step: 20, format: Fmt.hz,
+                        advanced: true, help: "Corte de graves (HPF) no começo da repetição."),
+                .slider("hpf_end_hz", "Filtro no fim", default: 2600, range: 600...6000, step: 100, format: Fmt.hz,
+                        advanced: true, help: "Corte de graves (HPF) no fim da repetição."),
+            ]
+
+        case .reverb_wash:
+            return [
+                .slider("room_size", "Tamanho do ambiente", default: 0.85, range: 0.2...1.0, step: 0.05, format: Fmt.percent),
+                .slider("wet_end", "Reverb no final", default: 0.8, range: 0.2...1.0, step: 0.05, format: Fmt.percent),
+                .slider("dry_end", "Original no final", default: 0.2, range: 0.0...1.0, step: 0.05, format: Fmt.percent),
+                .slider("damping", "Abafamento", default: 0.4, range: 0.0...1.0, step: 0.05, format: Fmt.percent,
+                        advanced: true, help: "Quanto os agudos do reverb são amortecidos (damping)."),
+                .slider("wet_start", "Reverb no início", default: 0.05, range: 0.0...0.6, step: 0.05, format: Fmt.percent,
+                        advanced: true),
+            ]
+
+        case .vinyl_brake:
+            return [
+                .slider("curve_power", "Força da freada", default: 2.2, range: 1.0...4.5, step: 0.1, format: Fmt.decimal1,
+                        help: "Curva de desaceleração (curve_power)."),
+                .slider("end_fade_ratio", "Fade no final", default: 0.12, range: 0.0...0.5, step: 0.02, format: Fmt.percent,
+                        advanced: true),
+            ]
+
+        case .flanger:
+            return [
+                .slider("period_beats", "Ciclo", default: 4, range: 1...16, step: 1, format: Fmt.beats),
+                .slider("feedback", "Intensidade", default: 0.48, range: 0.0...0.8, step: 0.05, format: Fmt.percent,
+                        help: "Realimentação do flanger (feedback)."),
+                .slider("mix", "Mistura", default: 0.55, range: 0.1...1.0, step: 0.05, format: Fmt.percent),
+            ]
+
+        case .eq_kill:
+            return [
+                .choice("band", "Cortar", default: "low", options: [
+                    ("low", "Graves"),
+                    ("mid", "Médios"),
+                    ("high", "Agudos"),
+                ]),
+                .slider("gain", "Quanto sobra", default: 0.0, range: 0.0...0.5, step: 0.05, format: Fmt.percent,
+                        advanced: true, help: "Ganho residual da faixa cortada (gain)."),
+            ]
+
+        case .backspin:
+            return [
+                .slider("speed_end", "Velocidade do giro", default: 5.5, range: 2.0...9.0, step: 0.5, format: Fmt.times1,
+                        help: "Velocidade final do giro reverso (speed_end)."),
+                .slider("curve_power", "Aceleração", default: 2.2, range: 1.0...4.0, step: 0.1, format: Fmt.decimal1,
+                        advanced: true, help: "Curva de aceleração (curve_power)."),
+                .slider("end_fade_ratio", "Fade no final", default: 0.18, range: 0.05...0.5, step: 0.02, format: Fmt.percent,
+                        advanced: true),
+            ]
+
+        case .trans_gate:
+            return [
+                .choice("subdivision", "Velocidade dos cortes", default: 0.25, options: [
+                    (0.125, "1/8 de batida (rápido)"),
+                    (0.25, "1/4 de batida (clássico)"),
+                    (0.5, "1/2 batida"),
+                    (1.0, "1 batida"),
+                ]),
+                .slider("depth", "Profundidade", default: 0.9, range: 0.2...1.0, step: 0.05, format: Fmt.percent),
+                .slider("duty", "Tempo aberto", default: 0.45, range: 0.15...0.85, step: 0.05, format: Fmt.percent,
+                        advanced: true, help: "Parte de cada pulso em que o som passa (duty cycle)."),
+            ]
+
+        case .phaser:
+            return [
+                .slider("period_beats", "Ciclo", default: 8, range: 2...16, step: 1, format: Fmt.beats),
+                .slider("feedback", "Intensidade", default: 0.45, range: 0.0...0.8, step: 0.05, format: Fmt.percent,
+                        help: "Realimentação do phaser (feedback)."),
+                .slider("mix", "Mistura", default: 0.55, range: 0.15...1.0, step: 0.05, format: Fmt.percent),
+                .slider("min_hz", "Frequência mínima", default: 260, range: 100...1000, step: 20, format: Fmt.hz, advanced: true),
+                .slider("max_hz", "Frequência máxima", default: 3400, range: 1000...8000, step: 100, format: Fmt.hz, advanced: true),
+            ]
+
+        case .noise_riser:
+            return [
+                .choice("mode", "Direção", default: "up", options: [
+                    ("up", "Subida (tensão)"),
+                    ("down", "Descida (impacto)"),
+                ]),
+                .slider("level", "Volume do ruído", default: 0.28, range: 0.08...0.7, step: 0.02, format: Fmt.percent),
+                .slider("start_hz", "Frequência inicial", default: 280, range: 100...6000, step: 40, format: Fmt.hz, advanced: true),
+                .slider("end_hz", "Frequência final", default: 8200, range: 200...12000, step: 100, format: Fmt.hz, advanced: true),
+                .slider("q", "Ressonância", default: 2.6, range: 0.5...6.0, step: 0.1, format: Fmt.decimal1,
+                        advanced: true, help: "Realce do filtro do ruído (Q)."),
+            ]
+
+        case .spiral_echo:
+            return [
+                .choice("subdivision", "Intervalo", default: 0.5, options: [
+                    (0.25, "1/4 de batida"),
+                    (0.5, "1/2 batida"),
+                    (0.75, "3/4 de batida"),
+                    (1.0, "1 batida"),
+                ]),
+                .slider("pitch_ratio", "Mudança de tom", default: 1.06, range: 0.88...1.18, step: 0.01, format: Fmt.times2,
+                        help: "Acima de 1× sobe o tom a cada repetição; abaixo, desce (pitch_ratio)."),
+                .slider("wet_mix", "Intensidade", default: 0.72, range: 0.2...1.0, step: 0.05, format: Fmt.percent),
+                .slider("feedback", "Repetições", default: 0.62, range: 0.2...0.85, step: 0.03, format: Fmt.percent,
+                        advanced: true, help: "Realimentação do eco (feedback)."),
+                .slider("tail_beats", "Eco depois do trecho", default: 2, range: 0...8, step: 1, format: Fmt.beats,
+                        advanced: true, help: "Cauda do eco depois do fim do trecho (tail_beats)."),
+            ]
+
+        case .bitcrush:
+            return [
+                .slider("bits", "Resolução", default: 6, range: 2...12, step: 1, format: Fmt.bits,
+                        help: "Menos bits = som mais áspero."),
+                .slider("mix", "Mistura", default: 0.75, range: 0.15...1.0, step: 0.05, format: Fmt.percent),
+                .toggle("ramp", "Aumentar aos poucos", default: true,
+                        help: "O efeito cresce ao longo do trecho (ramp)."),
+                .slider("downsample", "Redução de amostragem", default: 6, range: 1...18, step: 1, format: Fmt.timesInt,
+                        advanced: true, help: "Divide a taxa de amostragem (downsample)."),
+            ]
+
+        case .slip_roll:
+            return [
+                .choice("loop_beats", "Tamanho do loop", default: 0.5, options: [
+                    (0.125, "1/8 de batida"),
+                    (0.25, "1/4 de batida"),
+                    (0.5, "1/2 batida"),
+                    (1.0, "1 batida"),
+                ]),
+                .slider("hpf_start_hz", "Filtro no início", default: 120, range: 40...1200, step: 20, format: Fmt.hz,
+                        advanced: true, help: "Corte de graves (HPF) no começo do loop."),
+                .slider("hpf_end_hz", "Filtro no fim", default: 1800, range: 400...6000, step: 100, format: Fmt.hz,
+                        advanced: true, help: "Corte de graves (HPF) no fim do loop."),
+            ]
+
+        case .sub_drop:
+            return [
+                .slider("level", "Intensidade", default: 0.42, range: 0.15...0.85, step: 0.03, format: Fmt.percent),
+                .slider("decay_beats", "Duração do grave", default: 2.5, range: 0.5...8.0, step: 0.5, format: Fmt.beats,
+                        help: "Decaimento do sub (decay_beats)."),
+                .slider("start_hz", "Frequência inicial", default: 92, range: 55...160, step: 2, format: Fmt.hz, advanced: true),
+                .slider("end_hz", "Frequência final", default: 34, range: 24...55, step: 1, format: Fmt.hz, advanced: true),
+            ]
+        }
     }
 }

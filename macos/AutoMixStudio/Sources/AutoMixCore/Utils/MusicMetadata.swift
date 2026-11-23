@@ -268,13 +268,17 @@ public enum MusicMetadata {
     // MARK: - Efeitos DJ (FX Lab)
 
     public struct EffectMeta: Hashable, Sendable {
+        /// Nome em português simples, usado em toda a interface.
         public let title: String
+        /// Nome DJ em inglês, exibido só como texto secundário (vazio quando igual ao título).
+        public let dj: String
         public let desc: String
         public let color: String
         public let defaults: [String: AnyCodable]
 
-        public init(title: String, desc: String, color: String, defaults: [String: AnyCodable]) {
+        public init(title: String, dj: String = "", desc: String, color: String, defaults: [String: AnyCodable]) {
             self.title = title
+            self.dj = dj
             self.desc = desc
             self.color = color
             self.defaults = defaults
@@ -284,6 +288,7 @@ public enum MusicMetadata {
     public static let effectMeta: [EffectKind: EffectMeta] = [
         .beat_repeat: EffectMeta(
             title: "Repetição de batida",
+            dj: "Beat Repeat",
             desc: "Repete trechos cada vez mais curtos para criar tensão antes do drop.",
             color: "#fb7185",
             defaults: [
@@ -294,6 +299,7 @@ public enum MusicMetadata {
         ),
         .filter_sweep: EffectMeta(
             title: "Varredura de filtro",
+            dj: "Filter Sweep",
             desc: "Filtro que abre ou fecha aos poucos: corta graves, agudos ou dá cor.",
             color: "#22d3ee",
             defaults: [
@@ -305,6 +311,7 @@ public enum MusicMetadata {
         ),
         .echo_out: EffectMeta(
             title: "Eco",
+            dj: "Echo Out",
             desc: "Eco no ritmo da música, alternando entre os lados.",
             color: "#fbbf24",
             defaults: [
@@ -317,6 +324,7 @@ public enum MusicMetadata {
         ),
         .reverb_wash: EffectMeta(
             title: "Reverb crescente",
+            dj: "Reverb Wash",
             desc: "Ambiência que cresce sem embolar o grave.",
             color: "#a78bfa",
             defaults: [
@@ -329,6 +337,7 @@ public enum MusicMetadata {
         ),
         .vinyl_brake: EffectMeta(
             title: "Freio de vinil",
+            dj: "Vinyl Brake",
             desc: "A música desacelera até parar, como um toca-discos.",
             color: "#fb923c",
             defaults: [
@@ -348,6 +357,7 @@ public enum MusicMetadata {
         ),
         .eq_kill: EffectMeta(
             title: "Corte de frequência",
+            dj: "EQ Kill",
             desc: "Tira totalmente os graves, os médios ou os agudos por um trecho.",
             color: "#38bdf8",
             defaults: [
@@ -356,8 +366,9 @@ public enum MusicMetadata {
             ]
         ),
         .backspin: EffectMeta(
-            title: "Backspin (Spinback)",
-            desc: "Gira o vinil para trás acelerando com chicote de agudos.",
+            title: "Giro para trás",
+            dj: "Backspin",
+            desc: "Gira o disco para trás cada vez mais rápido e corta o som.",
             color: "#f97316",
             defaults: [
                 "speed_end": .double(5.5),
@@ -366,8 +377,9 @@ public enum MusicMetadata {
             ]
         ),
         .trans_gate: EffectMeta(
-            title: "Trance Gate (Chopper)",
-            desc: "Picota o volume em pulsos rítmicos sincronizados ao BPM.",
+            title: "Picotado no ritmo",
+            dj: "Trance Gate",
+            desc: "Liga e desliga o volume em pulsos, no ritmo da música.",
             color: "#e879f9",
             defaults: [
                 "subdivision": .double(0.25),
@@ -376,8 +388,8 @@ public enum MusicMetadata {
             ]
         ),
         .phaser: EffectMeta(
-            title: "Phaser estéreo",
-            desc: "Modulação espacial de 6 estágios varrendo o espectro no compasso.",
+            title: "Phaser",
+            desc: "Um giro suave que passeia pelo som no ritmo do compasso.",
             color: "#2dd4bf",
             defaults: [
                 "period_beats": .double(8.0),
@@ -388,8 +400,9 @@ public enum MusicMetadata {
             ]
         ),
         .noise_riser: EffectMeta(
-            title: "Noise Riser (DJM)",
-            desc: "Ruído estéreo filtrado subindo em tensão (ou descendo como impacto).",
+            title: "Ruído de subida",
+            dj: "Noise Riser",
+            desc: "Um chiado que sobe para criar tensão (ou desce como impacto).",
             color: "#f43f5e",
             defaults: [
                 "mode": .string("up"),
@@ -400,8 +413,9 @@ public enum MusicMetadata {
             ]
         ),
         .spiral_echo: EffectMeta(
-            title: "Spiral Echo (Pitch)",
-            desc: "Eco em ping-pong que sobe ou desce de tom a cada repetição.",
+            title: "Eco em espiral",
+            dj: "Spiral Echo",
+            desc: "Eco que pula de um lado para o outro e muda de tom a cada repetição.",
             color: "#c084fc",
             defaults: [
                 "subdivision": .double(0.5),
@@ -412,8 +426,9 @@ public enum MusicMetadata {
             ]
         ),
         .bitcrush: EffectMeta(
-            title: "Bitcrush (Crush)",
-            desc: "Degrada bits e sample rate para textura lo-fi agressiva em subidas.",
+            title: "Som granulado",
+            dj: "Bitcrush",
+            desc: "Deixa o som áspero e lo-fi, bom para subidas.",
             color: "#facc15",
             defaults: [
                 "bits": .int(6),
@@ -423,8 +438,9 @@ public enum MusicMetadata {
             ]
         ),
         .slip_roll: EffectMeta(
-            title: "Slip Roll (Loop Roll)",
-            desc: "Trava uma fatia de batida em loop e solta exatamente no tempo certo.",
+            title: "Loop curto",
+            dj: "Slip Roll",
+            desc: "Repete uma fatia curta da batida e solta exatamente no tempo.",
             color: "#06b6d4",
             defaults: [
                 "loop_beats": .double(0.5),
@@ -433,8 +449,9 @@ public enum MusicMetadata {
             ]
         ),
         .sub_drop: EffectMeta(
-            title: "Sub Drop 808",
-            desc: "Impacto sub-grave 808 descendente para explodir o downbeat do drop.",
+            title: "Grave de impacto",
+            dj: "Sub Drop",
+            desc: "Um grave profundo que desce para reforçar a entrada do drop.",
             color: "#6366f1",
             defaults: [
                 "start_hz": .int(92),

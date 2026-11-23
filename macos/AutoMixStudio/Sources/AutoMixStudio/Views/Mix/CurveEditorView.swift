@@ -49,27 +49,135 @@ public struct CurveEditorView: View {
         let key: CurveKey
         let label: String
         let hint: String
-        let colorHex: String
+        let adaptiveColor: Color
+        let wellColor: Color
         let dashed: Bool
         let bipolar: Bool
         let defaultOn: Bool
 
         var id: String { key.rawValue }
-        var color: Color { Color(hex: colorHex) }
 
         static let all: [CurveDefinition] = [
-            CurveDefinition(key: .gainA, label: "Volume A", hint: "Fader da música que sai", colorHex: "#22D3EE", dashed: false, bipolar: false, defaultOn: true),
-            CurveDefinition(key: .gainB, label: "Volume B", hint: "Fader da música que entra", colorHex: "#FB7185", dashed: false, bipolar: false, defaultOn: true),
-            CurveDefinition(key: .eqALow, label: "Graves A", hint: "EQ de graves da música que sai", colorHex: "#34D399", dashed: true, bipolar: false, defaultOn: true),
-            CurveDefinition(key: .eqBLow, label: "Graves B", hint: "EQ de graves da música que entra", colorHex: "#A78BFA", dashed: true, bipolar: false, defaultOn: true),
-            CurveDefinition(key: .eqAMid, label: "Médios A", hint: "EQ de médios da música que sai", colorHex: "#7DD3FC", dashed: false, bipolar: false, defaultOn: false),
-            CurveDefinition(key: .eqBMid, label: "Médios B", hint: "EQ de médios da música que entra", colorHex: "#FDA4AF", dashed: false, bipolar: false, defaultOn: false),
-            CurveDefinition(key: .eqAHigh, label: "Agudos A", hint: "EQ de agudos da música que sai", colorHex: "#BAE6FD", dashed: false, bipolar: false, defaultOn: false),
-            CurveDefinition(key: .eqBHigh, label: "Agudos B", hint: "EQ de agudos da música que entra", colorHex: "#FED7AA", dashed: false, bipolar: false, defaultOn: false),
-            CurveDefinition(key: .filterAKnob, label: "Filtro A", hint: "Filtro da música que sai (abaixo de 0 = passa-baixa)", colorHex: "#FBBF24", dashed: false, bipolar: true, defaultOn: true),
-            CurveDefinition(key: .filterBKnob, label: "Filtro B", hint: "Filtro da música que entra (abaixo de 0 = passa-baixa)", colorHex: "#F97316", dashed: false, bipolar: true, defaultOn: true),
-            CurveDefinition(key: .fxAWet, label: "FX A Wet", hint: "Quantidade de efeito na música que sai", colorHex: "#C084FC", dashed: true, bipolar: false, defaultOn: false),
-            CurveDefinition(key: .fxBWet, label: "FX B Wet", hint: "Quantidade de efeito na música que entra", colorHex: "#F472B6", dashed: true, bipolar: false, defaultOn: false),
+            CurveDefinition(
+                key: .gainA,
+                label: "Volume A",
+                hint: "Fader da música que sai",
+                adaptiveColor: .studioAccent,
+                wellColor: .studioWellAccent,
+                dashed: false,
+                bipolar: false,
+                defaultOn: true
+            ),
+            CurveDefinition(
+                key: .gainB,
+                label: "Volume B",
+                hint: "Fader da música que entra",
+                adaptiveColor: .studioDeckB,
+                wellColor: .studioWellDeckB,
+                dashed: false,
+                bipolar: false,
+                defaultOn: true
+            ),
+            CurveDefinition(
+                key: .eqALow,
+                label: "Graves A",
+                hint: "EQ de graves da música que sai",
+                adaptiveColor: .studioOK,
+                wellColor: .studioWellOK,
+                dashed: true,
+                bipolar: false,
+                defaultOn: true
+            ),
+            CurveDefinition(
+                key: .eqBLow,
+                label: "Graves B",
+                hint: "EQ de graves da música que entra",
+                adaptiveColor: .studioFX,
+                wellColor: .studioWellFX,
+                dashed: true,
+                bipolar: false,
+                defaultOn: true
+            ),
+            CurveDefinition(
+                key: .eqAMid,
+                label: "Médios A",
+                hint: "EQ de médios da música que sai",
+                adaptiveColor: .studioAdaptiveHex("#7DD3FC"),
+                wellColor: .studioDynamic(darkHex: "#7DD3FC", lightHex: "#7DD3FC"),
+                dashed: false,
+                bipolar: false,
+                defaultOn: false
+            ),
+            CurveDefinition(
+                key: .eqBMid,
+                label: "Médios B",
+                hint: "EQ de médios da música que entra",
+                adaptiveColor: .studioAdaptiveHex("#FDA4AF"),
+                wellColor: .studioDynamic(darkHex: "#FDA4AF", lightHex: "#FDA4AF"),
+                dashed: false,
+                bipolar: false,
+                defaultOn: false
+            ),
+            CurveDefinition(
+                key: .eqAHigh,
+                label: "Agudos A",
+                hint: "EQ de agudos da música que sai",
+                adaptiveColor: .studioAdaptiveHex("#BAE6FD"),
+                wellColor: .studioDynamic(darkHex: "#BAE6FD", lightHex: "#BAE6FD"),
+                dashed: false,
+                bipolar: false,
+                defaultOn: false
+            ),
+            CurveDefinition(
+                key: .eqBHigh,
+                label: "Agudos B",
+                hint: "EQ de agudos da música que entra",
+                adaptiveColor: .studioAdaptiveHex("#FED7AA"),
+                wellColor: .studioDynamic(darkHex: "#FED7AA", lightHex: "#FED7AA"),
+                dashed: false,
+                bipolar: false,
+                defaultOn: false
+            ),
+            CurveDefinition(
+                key: .filterAKnob,
+                label: "Filtro A",
+                hint: "Filtro da música que sai (abaixo de 0 = passa-baixa)",
+                adaptiveColor: .studioWarn,
+                wellColor: .studioWellWarn,
+                dashed: false,
+                bipolar: true,
+                defaultOn: true
+            ),
+            CurveDefinition(
+                key: .filterBKnob,
+                label: "Filtro B",
+                hint: "Filtro da música que entra (abaixo de 0 = passa-baixa)",
+                adaptiveColor: .studioAdaptiveHex("#FB923C"),
+                wellColor: .studioDynamic(darkHex: "#FB923C", lightHex: "#FB923C"),
+                dashed: false,
+                bipolar: true,
+                defaultOn: true
+            ),
+            CurveDefinition(
+                key: .fxAWet,
+                label: "FX A Wet",
+                hint: "Quantidade de efeito na música que sai",
+                adaptiveColor: .studioAdaptiveHex("#C084FC"),
+                wellColor: .studioDynamic(darkHex: "#C084FC", lightHex: "#C084FC"),
+                dashed: true,
+                bipolar: false,
+                defaultOn: false
+            ),
+            CurveDefinition(
+                key: .fxBWet,
+                label: "FX B Wet",
+                hint: "Quantidade de efeito na música que entra",
+                adaptiveColor: .studioAdaptiveHex("#F472B6"),
+                wellColor: .studioDynamic(darkHex: "#F472B6", lightHex: "#F472B6"),
+                dashed: true,
+                bipolar: false,
+                defaultOn: false
+            ),
         ]
     }
 
@@ -90,11 +198,11 @@ public struct CurveEditorView: View {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("A = música que sai · B = música que entra. Selecione uma curva e esculpa no gráfico.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.studioSubtle)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.studioMuted)
                     if isDirty {
                         Text("Alterações não aplicadas nas curvas")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(Color.studioWarn)
                     }
                 }
@@ -103,25 +211,27 @@ public struct CurveEditorView: View {
 
                 HStack(spacing: 6) {
                     Text("Modelo:")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
 
                     Button("Equal Power") {
                         Task { await applyTemplate(.equal_power) }
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isSaving || store.isBusy)
 
                     Button("Bass Swap") {
                         Task { await applyTemplate(.bass_swap) }
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isSaving || store.isBusy)
                 }
             }
 
             // Seletor de curva ativa e visibilidade
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 6)], alignment: .leading, spacing: 6) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 124), spacing: 6)], alignment: .leading, spacing: 6) {
                 ForEach(CurveDefinition.all) { def in
                     let isEditing = activeKey == def.key
                     let isShown = visibleKeys.contains(def.key) || isEditing
@@ -133,10 +243,10 @@ public struct CurveEditorView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(def.color)
+                                    .fill(def.adaptiveColor)
                                     .frame(width: 7, height: 7)
                                 Text(def.label)
-                                    .font(.system(size: 11.5, weight: isEditing ? .semibold : .medium))
+                                    .font(.caption.weight(isEditing ? .semibold : .medium))
                                     .foregroundStyle(isEditing ? Color.studioFG : (isShown ? Color.studioMuted : Color.studioSubtle))
                                     .lineLimit(1)
                             }
@@ -150,8 +260,7 @@ public struct CurveEditorView: View {
 
                         if !isEditing {
                             Divider()
-                                .frame(height: 16)
-                                .background(Color.studioLine)
+                                .frame(height: 14)
 
                             Button {
                                 if visibleKeys.contains(def.key) {
@@ -161,38 +270,34 @@ public struct CurveEditorView: View {
                                 }
                             } label: {
                                 Image(systemName: isShown ? "eye.fill" : "eye.slash")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(isShown ? def.color : Color.studioSubtle)
+                                    .font(.caption2)
+                                    .foregroundStyle(isShown ? def.adaptiveColor : Color.studioSubtle)
                                     .frame(width: 24, height: 24)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
                             .help(isShown ? "Ocultar \(def.label)" : "Mostrar \(def.label)")
                         }
                     }
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(isEditing ? Color.studioHover : Color.studioWell.opacity(0.85))
+                            .fill(isEditing ? def.adaptiveColor.opacity(0.12) : Color.studioRaised)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(isEditing ? def.color.opacity(0.65) : Color.studioLine, lineWidth: 1)
+                            .strokeBorder(isEditing ? def.adaptiveColor.opacity(0.65) : Color.studioLine, lineWidth: 1)
                     )
-                    .opacity(isShown ? 1.0 : 0.55)
+                    .opacity(isShown ? 1.0 : 0.58)
                 }
             }
 
-            // Canvas interativo multi-curvas
+            // Canvas interativo multi-curvas dentro da cavidade escura de precisão
             GeometryReader { geo in
                 Canvas { context, size in
                     drawCurves(in: &context, size: size)
                 }
-                .background(Color.studioWell)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.studioLine, lineWidth: 1)
-                )
+                .studioWell(cornerRadius: 10)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -209,7 +314,7 @@ public struct CurveEditorView: View {
 
             HStack {
                 Text("Editando: \(activeDefinition.label) (\(activeDefinition.bipolar ? "-1.0 a +1.0" : "0.0 a 1.2")) · eixo horizontal em batidas")
-                    .font(.system(size: 11))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
 
                 Spacer()
@@ -219,23 +324,30 @@ public struct CurveEditorView: View {
                         draft = Self.normalizedCurves(transition.curves)
                         isDirty = false
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isSaving)
                 }
 
-                Button {
-                    Task { await commitCurves() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isSaving {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        Text(isSaving ? "Aplicando…" : "Aplicar Curvas")
+                if isDirty {
+                    Button {
+                        Task { await commitCurves() }
+                    } label: {
+                        applyButtonLabel
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isSaving || store.isBusy)
+                } else {
+                    Button {
+                        Task { await commitCurves() }
+                    } label: {
+                        applyButtonLabel
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isSaving || store.isBusy)
                 }
-                .buttonStyle(StudioButtonStyle(variant: isDirty ? .primary : .secondary, size: .sm))
-                .disabled(isSaving || store.isBusy)
             }
         }
         .onChange(of: syncToken) { _, _ in
@@ -243,6 +355,17 @@ public struct CurveEditorView: View {
             isDirty = false
             lastDragIndex = nil
             lastDragValue = nil
+        }
+    }
+
+    @ViewBuilder
+    private var applyButtonLabel: some View {
+        HStack(spacing: 6) {
+            if isSaving {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            Text(isSaving ? "Aplicando…" : "Aplicar Curvas")
         }
     }
 
@@ -273,13 +396,14 @@ public struct CurveEditorView: View {
             grid.addLine(to: CGPoint(x: Self.plotPadding.leading + plotW, y: y))
             context.stroke(
                 grid,
-                with: .color(Color.white.opacity(tv == 0.0 ? 0.16 : 0.05)),
+                with: .color(tv == 0.0 ? Color.studioWellFG.opacity(0.18) : Color.studioWellLine.opacity(0.55)),
                 lineWidth: 1
             )
 
             let label = Text(String(format: "%.1f", tv))
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.studioSubtle)
+                .font(.caption2.monospaced().weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(Color.studioWellMuted)
             context.draw(
                 context.resolve(label),
                 at: CGPoint(x: Self.plotPadding.leading - 6, y: y),
@@ -298,13 +422,14 @@ public struct CurveEditorView: View {
             beatLine.addLine(to: CGPoint(x: x, y: Self.plotPadding.top + plotH))
             context.stroke(
                 beatLine,
-                with: .color(Color.white.opacity(isBar ? 0.11 : 0.04)),
+                with: .color(isBar ? Color.studioWellLine : Color.studioWellLine.opacity(0.4)),
                 lineWidth: 1
             )
             if isBar {
                 let beatLabel = Text("\(b)")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color.studioSubtle)
+                    .font(.caption2.monospaced().weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.studioWellMuted)
                 context.draw(
                     context.resolve(beatLabel),
                     at: CGPoint(x: x, y: h - 10),
@@ -342,7 +467,7 @@ public struct CurveEditorView: View {
             )
             context.stroke(
                 path,
-                with: .color(def.color.opacity(isEditing ? 1.0 : 0.62)),
+                with: .color(def.wellColor.opacity(isEditing ? 1.0 : 0.62)),
                 style: strokeStyle
             )
 
@@ -350,8 +475,8 @@ public struct CurveEditorView: View {
                 for i in stride(from: 0, to: uArr.count, by: 2) {
                     let pt = CGPoint(x: uToX(uArr[i]), y: valToY(values[i]))
                     let dotRect = CGRect(x: pt.x - 3.2, y: pt.y - 3.2, width: 6.4, height: 6.4)
-                    context.fill(Path(ellipseIn: dotRect), with: .color(.studioBase))
-                    context.stroke(Path(ellipseIn: dotRect), with: .color(def.color), lineWidth: 1.6)
+                    context.fill(Path(ellipseIn: dotRect), with: .color(.studioWell))
+                    context.stroke(Path(ellipseIn: dotRect), with: .color(def.wellColor), lineWidth: 1.6)
                 }
             }
         }
@@ -362,7 +487,7 @@ public struct CurveEditorView: View {
             var line = Path()
             line.move(to: CGPoint(x: px, y: Self.plotPadding.top))
             line.addLine(to: CGPoint(x: px, y: Self.plotPadding.top + plotH))
-            context.stroke(line, with: .color(.white), lineWidth: 1.5)
+            context.stroke(line, with: .color(.studioWellFG), lineWidth: 1.5)
         }
     }
 

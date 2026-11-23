@@ -32,6 +32,7 @@ from automix.domain import (
     BeatGrid,
     BeatSpectralProfile,
     EffectSpec,
+    LoopSpec,
     MasterConfig,
     MixPlan,
     MusicalKey,
@@ -70,7 +71,12 @@ from automix.reviewer import (
     style_flag_for,
 )
 from automix.reviewer.agent import _SYSTEM_PROMPT, _build_initial_prompt, _build_session_tools
-from automix.reviewer.session import VALID_RAMPS, VALID_STEM_MODES
+from automix.reviewer.audit import (
+    check_post_render_failures,
+    detect_post_stop_leakage,
+    repair_transition_post_render,
+)
+from automix.reviewer.session import VALID_RAMPS, VALID_STEM_MODES, default_fx_for_style
 from automix.reviewer.storage import serialize_ai_messages
 
 # --- Helper: Scripted deterministic AI SDK Provider (sem chamadas de rede) ---
@@ -1134,3 +1140,211 @@ def _wait_job(client: TestClient, job_id: str, timeout: float = 45.0) -> dict:
             return data
         time.sleep(0.08)
     raise AssertionError(f"Job {job_id} timeout")
+
+
+def test_lufs_momentary_vs_short_term_entropy_defensive_styles_and_post_render_repair(tmp_path: Path) -> None:
+    # 1. default_fx_for_style: filter_sweep e tail_beats >= 2.0 em echo_out
+    fs_fx = default_fx_for_style("filter_sweep", 16)
+    assert fs_fx is not None and fs_fx.kind == "filter_sweep"
+    echo_fx = default_fx_for_style("echo_out", 16)
+    assert echo_fx is not None and float(echo_fx.params.get("tail_beats", 0.0)) >= 2.0
+
+    # 2. Entropia de Shannon em REPETITIVE_STYLES e loop_out_blend / drum_swap em defensive_styles
+    a_list = [
+        _make_synthetic_analysis(f"t{k}.wav", bpm=124.0, key_str="8A" if k % 2 == 0 else "2A", vocal_level=0.05)
+        for k in range(6)
+    ]
+    tracks_6 = [
+        TrackEntry(
+            id=f"t{k+1}", file=a_list[k].file, bpm=124.0, key=a_list[k].key.camelot,
+            lufs=-14.0, cue_in=0, cue_out=56,
+        )
+        for k in range(6)
+    ]
+    ana_map_6 = {f"t{k+1}": a_list[k] for k in range(6)}
+
+    low_ent_trs = [
+        TransitionSpec(
+            from_id=f"t{k+1}", to_id=f"t{k+2}",
+            style="eq_blend" if k == 4 else "bass_swap",
+            beats=8,
+            fx_out=None,
+            curves=AutomationCurves.bass_swap_template(33),
+        )
+        for k in range(5)
+    ]
+    aud_low_ent = audit_mix_plan(MixPlan(tracks=tracks_6, transitions=low_ent_trs), ana_map_6)
+    assert any(i.code == "REPETITIVE_STYLES" for i in aud_low_ent.issues)
+
+    high_ent_styles = ("loop_out_blend", "riser_drop_swap", "filter_sweep", "echo_out", "drop_swap")
+    high_ent_trs = [
+        TransitionSpec(
+            from_id=f"t{k+1}", to_id=f"t{k+2}",
+            style=high_ent_styles[k],  # type: ignore[arg-type]
+            beats=8,
+            fx_out=default_fx_for_style(high_ent_styles[k], 8),  # type: ignore[arg-type]
+            loop_a=(
+                LoopSpec(at_beat=48.0, length_beats=4.0, repeats=2, mode="repeat", role="loop_out")
+                if high_ent_styles[k] == "loop_out_blend"
+                else None
+            ),
+            curves=AutomationCurves.bass_swap_template(33),
+        )
+        for k in range(5)
+    ]
+    aud_high_ent = audit_mix_plan(MixPlan(tracks=tracks_6, transitions=high_ent_trs), ana_map_6)
+    assert not any(i.code == "REPETITIVE_STYLES" for i in aud_high_ent.issues)
+
+    # loop_out_blend e drum_swap em choque harmônico (8A -> 2A) recuperam pontuação defensiva
+    clash_tracks = tracks_6[:2]
+    clash_map = {"t1": a_list[0], "t2": a_list[1]}
+    aud_eq = audit_mix_plan(
+        MixPlan(tracks=clash_tracks, transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="eq_blend", beats=8,
+                curves=AutomationCurves.bass_swap_template(33),
+            ),
+        ]),
+        clash_map,
+    )
+    aud_drum = audit_mix_plan(
+        MixPlan(tracks=clash_tracks, transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="bass_swap", beats=8,
+                use_stems=True, stem_mode="drum_swap", curves=AutomationCurves.bass_swap_template(33),
+            ),
+        ]),
+        clash_map,
+    )
+    assert aud_drum.transitions[0].score > aud_eq.transitions[0].score
+
+    # 3. Auditoria LUFS Momentary vs Short-Term em áudio real
+    demo_paths = generate_demo_tracks(tmp_path / "demo_lufs")[:2]
+    ana_d = [analyze_track(p, prefer_neural_beats=False) for p in demo_paths]
+    u = np.linspace(0.0, 1.0, 33)
+    # Drop swap com respiro pré-drop (Momentary dip entre -3.5 e -8.5 dB por ~0.8s antes do drop)
+    ga_drop = np.where(u < 0.35, 1.0, np.where(u < 0.50, 0.62, 0.0))
+    gb_drop = np.where(u < 0.50, 0.0, 1.0)
+    ones = tuple(1.0 for _ in range(33))
+    zeros = tuple(0.0 for _ in range(33))
+    curves_breath = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(float(x) for x in ga_drop),
+        gain_b=tuple(float(x) for x in gb_drop),
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    plan_drop = MixPlan(
+        tracks=[
+            TrackEntry(id="t1", file=str(demo_paths[0]), bpm=ana_d[0].bpm, key=ana_d[0].key.camelot,
+                       lufs=ana_d[0].lufs, cue_in=0, cue_out=48),
+            TrackEntry(id="t2", file=str(demo_paths[1]), bpm=ana_d[1].bpm, key=ana_d[1].key.camelot,
+                       lufs=ana_d[1].lufs, cue_in=0, cue_out=48),
+        ],
+        transitions=[TransitionSpec(from_id="t1", to_id="t2", style="drop_swap", beats=16, curves=curves_breath)],
+    )
+    aud_drop_audio = audit_rendered_transition(
+        plan_drop, 0, analyses={"t1": ana_d[0], "t2": ana_d[1]}, base_dir=tmp_path,
+    )
+    assert -9.0 <= aud_drop_audio.loudness_dip_db < -2.8
+    assert not any("Queda" in w for w in aud_drop_audio.warnings)
+
+    # Blend contínuo com buraco sustentado (> 3s de queda ~ -6 dB) deve disparar aviso Short-Term
+    ga_dip = np.where(u < 0.15, 1.0, np.where(u < 0.80, 0.28, 0.0))
+    gb_dip = np.where(u < 0.20, 0.0, np.where(u < 0.80, 0.28, 1.0))
+    curves_hole = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(float(x) for x in ga_dip),
+        gain_b=tuple(float(x) for x in gb_dip),
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    plan_hole = MixPlan(
+        tracks=plan_drop.tracks,
+        transitions=[TransitionSpec(from_id="t1", to_id="t2", style="bass_swap", beats=16, curves=curves_hole)],
+    )
+    aud_hole_audio = audit_rendered_transition(
+        plan_hole, 0, analyses={"t1": ana_d[0], "t2": ana_d[1]}, base_dir=tmp_path,
+    )
+    assert aud_hole_audio.loudness_dip_db < -3.5
+    assert any("Short-Term" in w for w in aud_hole_audio.warnings)
+
+    # 4. Verificador e reparo determinístico pós-render (DJustify 2026)
+    leaked, leak_db = detect_post_stop_leakage(np.full((2, 2000), 0.1, dtype=np.float32))
+    assert leaked is True and leak_db > -60.0
+    clean_stop, _ = detect_post_stop_leakage(np.zeros((2, 2000), dtype=np.float32))
+    assert clean_stop is False
+
+    # Monta análise com vocal apenas em [48..60] e trecho limpo em [36..48] para testar reparo de loop e vocal clash
+    t_a_rep = _make_synthetic_analysis("rep_a.wav", bpm=124.0, key_str="8A", n_beats=64, vocal_level=0.05)
+    t_b_rep = _make_synthetic_analysis("rep_b.wav", bpm=124.0, key_str="8A", n_beats=64, vocal_level=0.75)
+    voc_a = np.full(64, 0.04, dtype=np.float32)
+    voc_a[44:60] = 0.85
+    t_a_rep = TrackAnalysis(
+        file=t_a_rep.file, grid=t_a_rep.grid, duration=t_a_rep.duration,
+        key=t_a_rep.key, key_confidence=0.9, lufs=-14.0, true_peak_db=-1.0,
+        profile=BeatSpectralProfile(
+            rms=t_a_rep.profile.rms, low_db=t_a_rep.profile.low_db, mid_db=t_a_rep.profile.mid_db,
+            high_db=t_a_rep.profile.high_db, peak=t_a_rep.profile.peak, centroid=t_a_rep.profile.centroid,
+            flatness=t_a_rep.profile.flatness, percussive_ratio=t_a_rep.profile.percussive_ratio,
+            vocal_activity=voc_a, chroma=t_a_rep.profile.chroma, mfcc=t_a_rep.profile.mfcc,
+        ),
+        drop=16, sections=t_a_rep.sections, cue_in_candidates=(0, 8, 16), cue_out_candidates=(48, 56, 60),
+    )
+
+    bad_plan = MixPlan(
+        tracks=[
+            TrackEntry(id="t1", file=t_a_rep.file, bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=60),
+            TrackEntry(id="t2", file=t_b_rep.file, bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=60),
+        ],
+        transitions=[
+            TransitionSpec(
+                from_id="t1",
+                to_id="t2",
+                style="loop_out_blend",
+                beats=16,
+                use_stems=False,
+                stem_mode="none",
+                loop_a=LoopSpec(at_beat=48.0, length_beats=4.0, repeats=4, mode="repeat", role="loop_out"),
+                curves=AutomationCurves.equal_power(33),
+            ),
+        ],
+    )
+    rep_analyses = {"t1": t_a_rep, "t2": t_b_rep}
+    failures = check_post_render_failures(bad_plan, 0, rep_analyses, low_band_surge_db=3.1)
+    f_codes = {f.code for f in failures}
+    assert "VOCAL_LOOP_TRUNCATION" in f_codes
+    assert "DUAL_VOCAL_CLASH" in f_codes
+    assert "EXCESSIVE_SUB_BASS_SURGE" in f_codes
+
+    sess = ReviewSession(bad_plan, rep_analyses, ddsp_steps=40, allow_audio_audit=False)
+    rep_res = sess.verify_and_repair_transition(0, render_audio=False)
+    assert rep_res["ok"] is True and rep_res["repaired"] is True
+    fixed_tr = sess.plan.transitions[0]
+    assert fixed_tr.use_stems is True and fixed_tr.stem_mode == "vocal_duck_a"
+    assert fixed_tr.loop_a is not None and fixed_tr.loop_a.at_beat < 44.0
+
+    # Verifica também reparo de POST_STOP_LEAKAGE em vinyl_brake_cut sem fx_out
+    leak_plan = MixPlan(
+        tracks=bad_plan.tracks,
+        transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="vinyl_brake_cut", beats=8,
+                fx_out=None, curves=AutomationCurves.equal_power(33),
+            ),
+        ],
+    )
+    leak_fails = check_post_render_failures(leak_plan, 0, rep_analyses)
+    assert any(f.code == "POST_STOP_LEAKAGE" for f in leak_fails)
+    repaired_leak, leak_actions = repair_transition_post_render(
+        leak_plan, 0, rep_analyses, failures=leak_fails, ddsp_steps=40,
+    )
+    assert len(leak_actions) >= 1
+    assert repaired_leak.transitions[0].fx_out is not None
+    assert repaired_leak.transitions[0].fx_out.kind == "vinyl_brake"
+    assert repaired_leak.transitions[0].curves is not None
+    assert repaired_leak.transitions[0].curves.gain_a[-1] == 0.0

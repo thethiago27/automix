@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
+from ..analysis import detect_all_drops, strong_weak_beat_alignment_score
 from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import (
     BeatCut,
@@ -24,6 +26,7 @@ from ..domain import (
     TransitionSpec,
     TransitionStyle,
     harmonic_compatibility,
+    tiv_beatwise_similarity,
 )
 from ..ml import (
     TransitionPolicyNet,
@@ -31,8 +34,27 @@ from ..ml import (
     infer_acoustic_style_target,
     optimize_transition_ddsp,
 )
+from ..render import resolve_tempo_scale
 from .cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair, select_internal_cuts
 from .sequencer import effective_bpm_ratio, sequence_tracks
+
+_STYLE_ROTATION_POOL: tuple[TransitionStyle, ...] = (
+    "loop_out_blend",
+    "riser_drop_swap",
+    "filter_sweep",
+    "echo_out",
+    "drop_swap",
+    "stem_vocal_bridge",
+    "eq_blend",
+    "bass_swap",
+)
+
+
+def _demucs_available() -> bool:
+    return (
+        importlib.util.find_spec("demucs_mlx") is not None
+        or importlib.util.find_spec("demucs") is not None
+    )
 
 
 @dataclass
@@ -182,30 +204,35 @@ def _schedule_solo_fx_and_loops(
                 ))
             break
 
-    # 3. Loop criativo solo (ex.: gancho pré-drop ou repetição de frase) — comedido no modo club!
+    # 3. Loop criativo solo (ex.: gancho pré-drop ou repetição de frase) — permite buildup_roll com noise_riser
     if allow_loops and creativity != "subtle" and (solo_end - solo_start) >= 32:
-        should_loop = creativity == "festival" or (track_index % 2 == 0)
-        if should_loop:
-            for lc in track.loop_candidates:
-                if lc.kind not in ("buildup_groove", "vocal_hook"):
-                    continue
-                if lc.start_beat < solo_start + 4 or lc.start_beat + lc.length_beats > solo_end - 8:
-                    continue
-                if _in_cut(lc.start_beat, lc.start_beat + lc.length_beats, cuts):
-                    continue
-                # Não sobrepõe FX já agendado no mesmo compasso
-                lp_end = lc.start_beat + lc.length_beats
-                if any(not (lp_end <= f.at_beat or lc.start_beat >= f.at_beat + f.duration_beats) for f in fx):
-                    continue
-                lp_len = float(min(4, lc.length_beats))
-                loops.append(LoopSpec(
-                    at_beat=float(lc.start_beat),
-                    length_beats=lp_len,
-                    repeats=2,
-                    mode="roll_halving" if lc.kind == "buildup_groove" else "repeat",
-                    role="buildup_roll" if lc.kind == "buildup_groove" else "solo_hook",
-                ))
-                break
+        for lc in track.loop_candidates:
+            if lc.kind not in ("buildup_groove", "vocal_hook"):
+                continue
+            if lc.start_beat < solo_start + 4 or lc.start_beat + lc.length_beats > solo_end - 8:
+                continue
+            if _in_cut(lc.start_beat, lc.start_beat + lc.length_beats, cuts):
+                continue
+            is_odd_track = (track_index % 2) == 1
+            if creativity != "festival" and is_odd_track and lc.score < 0.55 and lc.kind != "buildup_groove":
+                continue
+            lp_end = lc.start_beat + lc.length_beats
+            # `buildup_roll` pode coexistir com `noise_riser`, mas evita conflito com outros Insert FX
+            blocking_fx = [
+                f for f in fx
+                if not (lc.kind == "buildup_groove" and f.kind == "noise_riser")
+            ]
+            if any(not (lp_end <= f.at_beat or lc.start_beat >= f.at_beat + f.duration_beats) for f in blocking_fx):
+                continue
+            lp_len = float(min(4, lc.length_beats))
+            loops.append(LoopSpec(
+                at_beat=float(lc.start_beat),
+                length_beats=lp_len,
+                repeats=2,
+                mode="roll_halving" if lc.kind == "buildup_groove" else "repeat",
+                role="buildup_roll" if lc.kind == "buildup_groove" else "solo_hook",
+            ))
+            break
 
     return tuple(fx), tuple(loops)
 
@@ -261,6 +288,8 @@ class AutoMixPlanner:
         cue_outs[-1] = max(cue_ins[-1] + 8, len(ordered[-1].profile) - 1)
 
         recent_styles: list[TransitionStyle] = []
+        min_sustain_until_a: int | None = None
+        stems_available = self.opt.use_stems or _demucs_available()
 
         for i in range(n - 1):
             raise_if_cancelled(should_cancel)
@@ -274,93 +303,178 @@ class AutoMixPlanner:
             hm = harmonic_compatibility(eff_key_a, b.key, allow_pitch_shift=self.opt.allow_pitch_shift)
             pitch_shifts[i + 1] = hm.pitch_shift if self.opt.allow_pitch_shift else 0
 
+            prev_tr_beats = transitions[i - 1].beats if i > 0 else 0
             cue_dec = select_cue_pair(
                 a, b,
                 camelot_score=hm.score,
-                min_cue_in_a=cue_ins[i],
+                min_cue_in_a=cue_ins[i] + prev_tr_beats,
                 requested_beats=self.opt.transition_beats,
                 mix_mode=self.opt.mix_mode,
+                creativity=self.opt.creativity,
+                min_drop_sustain_until=min_sustain_until_a,
             )
             cue_outs[i] = cue_dec.cue_out_a
             cue_ins[i + 1] = cue_dec.cue_in_b
             n_beats = cue_dec.transition_beats
 
-            # Verifica se há um bom candidato de Loop-Out na faixa A
-            loop_out_cand = find_best_loop_out(a, cue_outs[i], n_beats) if self.opt.allow_loops else None
+            # Turrell et al. (2025): se esta transição entregou um drop em B, sustenta >= 32 batidas antes de sair
+            drops_b = sorted(
+                set(detect_all_drops(b.profile, b.grid)) | ({b.drop} if b.drop is not None else set())
+            )
+            delivered_drops_b = [
+                d for d in drops_b
+                if cue_ins[i + 1] - 2 <= d <= cue_ins[i + 1] + n_beats + 4
+            ]
+            if cue_dec.archetype in ("drop_outro_x_buildup_drop", "drop_x_drop") and delivered_drops_b:
+                anchor = cue_ins[i + 1] if cue_dec.archetype == "drop_x_drop" else cue_ins[i + 1] + n_beats
+                target_drop_b = min(delivered_drops_b, key=lambda d: abs(d - anchor))
+                min_sustain_until_a = target_drop_b + 32
+            elif delivered_drops_b and cue_dec.archetype != "drop_x_intro_buildup":
+                min_sustain_until_a = delivered_drops_b[0] + 32
+            else:
+                min_sustain_until_a = None
+
+            # Escala half/double-time para contexto DDSP e seleção de loops
+            b_scale = resolve_tempo_scale(a.bpm, b.bpm)
+            if b_scale == 0.5 and (len(b.profile) < 4 or cue_ins[i + 1] + 2 * n_beats > len(b.profile)):
+                b_scale = 1.0
+
+            # Verifica candidatos limpos de Loop-Out (A) e Loop-In Tease (B)
+            loop_out_cand = (
+                find_best_loop_out(a, cue_outs[i], n_beats, creativity=self.opt.creativity)
+                if self.opt.allow_loops
+                else None
+            )
+            loop_in_cand = (
+                find_best_loop_in(b, cue_ins[i + 1], n_beats, creativity=self.opt.creativity)
+                if self.opt.allow_loops
+                else None
+            )
+
+            # Medidas acústicas da janela exata (percussão, TIV, alinhamento forte/fraco)
+            pa = a.profile.slice_beats(cue_outs[i] - n_beats, cue_outs[i])
+            pb = b.profile.slice_beats(cue_ins[i + 1], cue_ins[i + 1] + n_beats)
+            perc_avg = 0.5 * (float(np.mean(pa.percussive_ratio)) + float(np.mean(pb.percussive_ratio)))
+            tiv_sim = float(np.mean(tiv_beatwise_similarity(pa.chroma, pb.chroma)))
+            rhythm_align = strong_weak_beat_alignment_score(
+                a.profile, b.profile, cue_outs[i], cue_ins[i + 1], n_beats,
+            )
 
             # Predição do estilo de transição (Rede Neural se disponível, senão modelo acústico)
             init_curves = None
-            perc_avg = 0.5 * (
-                float(np.mean(a.profile.slice_beats(cue_outs[i] - n_beats, cue_outs[i]).percussive_ratio))
-                + float(np.mean(b.profile.slice_beats(cue_ins[i + 1], cue_ins[i + 1] + n_beats).percussive_ratio))
-            )
-
+            policy_probs: dict[TransitionStyle, float] = {}
             if self._policy_net is not None:
                 ctx = build_transition_context(
                     a.profile, b.profile, cue_outs[i], cue_ins[i + 1], n_beats,
                     bpm_a=a.bpm, bpm_b=b.bpm, camelot_score=hm.score,
+                    loop_a=loop_out_cand, loop_b=loop_in_cand, b_scale=b_scale,
                 )
-                style, _, init_curves = self._policy_net.predict(ctx)
+                style, policy_probs, init_curves = self._policy_net.predict(ctx)
             else:
                 style = infer_acoustic_style_target(
-                    a.bpm, b.bpm, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
+                    a.bpm,
+                    b.bpm,
+                    cue_dec.vocal_overlap,
+                    perc_avg,
+                    cue_dec.energy_jump,
                     has_loop_out=loop_out_cand is not None,
+                    creativity=self.opt.creativity,
+                    archetype=cue_dec.archetype,
+                    has_loop_in=loop_in_cand is not None,
+                    has_stems=stems_available,
+                    tiv_similarity=tiv_sim,
                 )
-                # Variedade estilística inteligente (no modo club/festival evita 3 viradas seguidas idênticas!)
-                # `eq_blend` é a variante do `bass_swap` padrão (mesma troca de graves, em curva mais suave).
-                if (
-                    self.opt.creativity != "subtle"
-                    and len(recent_styles) >= 2
-                    and recent_styles[-1] == style
-                    and recent_styles[-2] == style
-                    and style == "bass_swap"
-                ):
-                    if loop_out_cand is not None:
-                        style = "loop_out_blend"
-                    elif cue_dec.energy_jump > 0.08:
-                        style = "riser_drop_swap"
-                    else:
-                        style = "eq_blend"
+
+            # Variedade estilística (executa COM ou SEM PolicyNet, evitando 3 idênticos seguidos fora de `subtle`)
+            if (
+                self.opt.creativity != "subtle"
+                and len(recent_styles) >= 2
+                and recent_styles[-1] == style
+                and recent_styles[-2] == style
+            ):
+                scored_alts: list[tuple[float, TransitionStyle]] = []
+                n_pool = len(_STYLE_ROTATION_POOL)
+                for p_idx, cand_style in enumerate(_STYLE_ROTATION_POOL):
+                    if cand_style == style:
+                        continue
+                    if cand_style == "loop_out_blend" and (
+                        not self.opt.allow_loops or (loop_out_cand is None and loop_in_cand is None)
+                    ):
+                        continue
+                    fit = float(policy_probs.get(cand_style, 0.0)) * 1.4
+                    if cand_style in recent_styles[-2:]:
+                        fit -= 0.70
+                    elif cand_style in recent_styles[-4:]:
+                        fit -= 0.25
+                    # Rotação balanceada entre estilos para cobrir o vocabulário inteiro ao longo do set
+                    if (p_idx - i) % n_pool == 0:
+                        fit += 0.16
+                    if cand_style == "loop_out_blend" and loop_out_cand is not None:
+                        fit += 0.26 + (0.12 if loop_in_cand is not None else 0.0)
+                    elif cand_style == "riser_drop_swap" and (
+                        cue_dec.archetype in ("drop_outro_x_buildup_drop", "drop_x_drop")
+                        or cue_dec.energy_jump > 0.06
+                        or perc_avg >= 0.42
+                    ):
+                        fit += 0.28
+                    elif cand_style == "drop_swap" and (
+                        cue_dec.archetype in ("drop_x_drop", "drop_outro_x_buildup_drop")
+                        or cue_dec.energy_jump > 0.04
+                    ):
+                        fit += 0.24
+                    elif cand_style == "filter_sweep":
+                        fit += 0.20 + (0.10 if tiv_sim < 0.72 else 0.0)
+                    elif cand_style == "echo_out":
+                        fit += 0.18 + (0.12 if (cue_dec.vocal_overlap > 0.12 or hm.score < 0.75) else 0.0)
+                    elif cand_style == "stem_vocal_bridge" and (stems_available or cue_dec.vocal_overlap > 0.12):
+                        fit += 0.22 + (0.12 if cue_dec.vocal_overlap > 0.15 else 0.0)
+                    elif cand_style == "eq_blend" and hm.score >= 0.65:
+                        fit += 0.22 + (0.10 if tiv_sim >= 0.70 else 0.0)
+                    elif cand_style == "bass_swap":
+                        fit += 0.12
+                    scored_alts.append((fit, cand_style))
+                if scored_alts:
+                    scored_alts.sort(key=lambda item: item[0], reverse=True)
+                    new_style = scored_alts[0][1]
+                    if new_style != style:
+                        style = new_style
+                        init_curves = None
 
             recent_styles.append(style)
 
-            # Otimização DDSP por gradiente sobre os espectros reais da janela de transição
-            curves, ddsp_metrics = optimize_transition_ddsp(
-                a.profile, b.profile,
-                cue_out_a=cue_outs[i],
-                cue_in_b=cue_ins[i + 1],
-                n_beats=n_beats,
-                style=style,
-                bpm_a=a.bpm,
-                bpm_b=b.bpm,
-                camelot_score=hm.score,
-                steps=self.opt.ddsp_steps,
-                init_curves=init_curves,
-                should_cancel=should_cancel,
-            )
-
-            # Escolha da rampa de andamento
-            bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
-            ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
-
-            # Efeitos e Loops de saída/entrada coerentes com o estilo escolhido
+            # Efeitos, Loops e Stems determinados ANTES da otimização DDSP para contexto fiel
             fx_out: EffectSpec | None = None
             fx_in: EffectSpec | None = None
             loop_a: LoopSpec | None = None
             loop_b: LoopSpec | None = None
-            use_stems = self.opt.use_stems or (style == "stem_vocal_bridge" and cue_dec.vocal_overlap > 0.25)
+            use_stems = self.opt.use_stems or (style == "stem_vocal_bridge")
             stem_mode: str = "none"
 
+            tail_b = 4.0 if n_beats >= 16 else 2.0
             if style == "echo_out":
                 fx_out = EffectSpec(
                     kind="spiral_echo" if self.opt.creativity == "festival" else "echo_out",
                     at_beat=float(max(0, n_beats - min(8, n_beats // 2))),
-                    duration_beats=float(min(8, n_beats // 2)),
+                    duration_beats=float(min(8, max(2, n_beats // 2))),
                     params=(
-                        {"subdivision": 0.5, "feedback": 0.58, "wet_mix": 0.72, "pitch_ratio": 1.05}
+                        {
+                            "subdivision": 0.5, "feedback": 0.58, "wet_mix": 0.72,
+                            "pitch_ratio": 1.05, "tail_beats": tail_b,
+                        }
                         if self.opt.creativity == "festival"
-                        else {"subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75, "dry_fade_start": 0.25}
+                        else {
+                            "subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75,
+                            "dry_fade_start": 0.25, "tail_beats": tail_b,
+                        }
                     ),
+                )
+            elif style == "filter_sweep":
+                sweep_dur = float(min(8, max(2, n_beats // 2)))
+                fx_out = EffectSpec(
+                    kind="filter_sweep",
+                    at_beat=float(max(0.0, n_beats - sweep_dur)),
+                    duration_beats=sweep_dur,
+                    params={"mode": "hp", "start_hz": 75.0, "end_hz": 2400.0, "q": 1.45},
                 )
             elif style == "vinyl_brake_cut":
                 brake_len = min(2.0, n_beats * 0.25)
@@ -379,7 +493,7 @@ class AutoMixPlanner:
                     params={"speed_end": 5.5, "curve_power": 2.2},
                 )
             elif style == "riser_drop_swap":
-                riser_len = float(min(8, max(4, n_beats // 2)))
+                riser_len = float(min(8, max(2, n_beats // 2)))
                 fx_out = EffectSpec(
                     kind="noise_riser",
                     at_beat=float(max(0.0, n_beats * 0.5 - riser_len)),
@@ -393,13 +507,75 @@ class AutoMixPlanner:
                         duration_beats=min(2.0, float(n_beats - n_beats // 2)),
                         params={"start_hz": 90.0, "end_hz": 35.0, "level": 0.34, "decay_beats": 2.0},
                     )
-            elif style == "loop_out_blend":
-                loop_a = loop_out_cand or find_best_loop_out(a, cue_outs[i], n_beats)
-                if self.opt.creativity != "subtle" and n_beats >= 12 and self.opt.allow_loops:
-                    loop_b = find_best_loop_in(b, cue_ins[i + 1], n_beats)
-            elif style == "stem_vocal_bridge":
-                vb_mean = float(np.mean(b.profile.slice_beats(cue_ins[i + 1], cue_ins[i + 1] + n_beats).vocal_activity))
-                stem_mode = "vocal_bridge_a" if vb_mean < 0.20 else "vocal_duck_a"
+
+            # Loops de transição: Loop-Out (A), Active Loop-In Tease (B) e Dual-Loop em blends estendidos
+            allow_loop_b = self.opt.allow_loops and self.opt.creativity != "subtle" and n_beats >= 12
+            if style == "loop_out_blend":
+                loop_a = loop_out_cand or find_best_loop_out(
+                    a, cue_outs[i], n_beats, creativity=self.opt.creativity,
+                )
+                if allow_loop_b:
+                    loop_b = loop_in_cand or find_best_loop_in(
+                        b, cue_ins[i + 1], n_beats, creativity=self.opt.creativity,
+                    )
+            elif style in ("bass_swap", "eq_blend", "filter_sweep", "stem_vocal_bridge") and allow_loop_b:
+                extended_blend = (
+                    n_beats >= 32
+                    or (self.opt.creativity == "festival" and n_beats >= 16)
+                    or (style in ("eq_blend", "filter_sweep") and n_beats >= 16 and loop_in_cand is not None)
+                )
+                if extended_blend and loop_in_cand is not None:
+                    loop_b = loop_in_cand
+                    # Dual-Loop (loop_a + loop_b) quando ambos os decks possuem grooves limpos
+                    if loop_out_cand is not None and (
+                        n_beats >= 32 or self.opt.creativity == "festival" or cue_dec.vocal_overlap > 0.12
+                    ):
+                        loop_a = loop_out_cand
+
+            # Seleção de stems (`vocal_bridge_a`, `vocal_duck_a` e `drum_swap`)
+            vb_mean = float(np.mean(pb.vocal_activity))
+            va_mean = float(np.mean(pa.vocal_activity))
+            if style == "stem_vocal_bridge":
+                use_stems = True
+                if va_mean < 0.10 and vb_mean < 0.10 and (tiv_sim < 0.65 or rhythm_align < 0.65):
+                    stem_mode = "drum_swap"
+                else:
+                    stem_mode = "vocal_bridge_a" if vb_mean < 0.20 else "vocal_duck_a"
+            elif stems_available and style in ("bass_swap", "eq_blend", "filter_sweep", "loop_out_blend", "drop_swap"):
+                if cue_dec.vocal_overlap > 0.22 and loop_a is None:
+                    use_stems = True
+                    stem_mode = "vocal_duck_a" if vb_mean >= 0.20 else "vocal_bridge_a"
+                elif self.opt.creativity != "subtle" and (
+                    tiv_sim < 0.68
+                    or hm.score < 0.72
+                    or rhythm_align < 0.62
+                    or (self.opt.use_stems and perc_avg >= 0.45 and tiv_sim < 0.80)
+                ):
+                    use_stems = True
+                    stem_mode = "drum_swap"
+
+            # Otimização DDSP com contexto real pós-loop, stems e b_scale
+            curves, ddsp_metrics = optimize_transition_ddsp(
+                a.profile, b.profile,
+                cue_out_a=cue_outs[i],
+                cue_in_b=cue_ins[i + 1],
+                n_beats=n_beats,
+                style=style,
+                bpm_a=a.bpm,
+                bpm_b=b.bpm,
+                camelot_score=hm.score,
+                steps=self.opt.ddsp_steps,
+                init_curves=init_curves,
+                should_cancel=should_cancel,
+                loop_a=loop_a,
+                loop_b=loop_b,
+                stem_mode=stem_mode,
+                b_scale=b_scale,
+            )
+
+            # Escolha da rampa de andamento
+            bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
+            ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
 
             # Garante que a faixa B ainda tem espaço até seu cue_out
             if cue_outs[i + 1] <= cue_ins[i + 1] + n_beats:

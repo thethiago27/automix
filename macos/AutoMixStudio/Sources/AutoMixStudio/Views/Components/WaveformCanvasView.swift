@@ -101,7 +101,7 @@ public struct WaveformCanvasView: View {
                         CGFloat(max(0, min(1, sec / safeDuration))) * w
                     }
 
-                    // Fundo recuado
+                    // Fundo recuado de instrumento
                     context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.studioWell))
 
                     // 1. Seções estruturais (Ribbon superior + coluna translúcida)
@@ -111,7 +111,7 @@ public struct WaveformCanvasView: View {
                             let x1 = secToX(beatToSec(Double(section.endBeat)))
                             let segW = max(1, x1 - x0)
                             let meta = MusicMetadata.sectionMeta[section.label] ?? MusicMetadata.sectionMeta[.verse]!
-                            let sectionColor = Color(hex: meta.color)
+                            let sectionColor = meta.wellColor
 
                             context.fill(
                                 Path(CGRect(x: x0, y: waveTop, width: segW, height: waveH)),
@@ -164,7 +164,7 @@ public struct WaveformCanvasView: View {
                             var line = Path()
                             line.move(to: CGPoint(x: x, y: waveTop))
                             line.addLine(to: CGPoint(x: x, y: waveTop + waveH))
-                            context.stroke(line, with: .color(Color.white.opacity(0.035)), lineWidth: 0.75)
+                            context.stroke(line, with: .color(Color.white.opacity(0.04)), lineWidth: 0.75)
                         }
 
                         for (idx, downSec) in resolvedDownbeatsSec.enumerated() {
@@ -177,7 +177,7 @@ public struct WaveformCanvasView: View {
                             if showSections && idx % 8 == 0 {
                                 let barText = Text("C\(idx + 1)")
                                     .font(.system(size: 8, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color.studioSubtle)
+                                    .foregroundStyle(Color.studioWellMuted)
                                 context.draw(
                                     context.resolve(barText),
                                     at: CGPoint(x: x + 2, y: h - 6),
@@ -194,11 +194,11 @@ public struct WaveformCanvasView: View {
                         let spanW = max(2, x1 - x0)
                         context.fill(
                             Path(CGRect(x: x0, y: waveTop, width: spanW, height: waveH)),
-                            with: .color(Color.studioFX.opacity(0.16))
+                            with: .color(Color.studioWellFX.opacity(0.16))
                         )
                         context.fill(
                             Path(CGRect(x: x0, y: waveTop, width: spanW, height: 1.5)),
-                            with: .color(Color.studioFX.opacity(0.65))
+                            with: .color(Color.studioWellFX.opacity(0.7))
                         )
                     }
 
@@ -209,15 +209,15 @@ public struct WaveformCanvasView: View {
                         let spanW = max(3, x1 - x0)
                         context.fill(
                             Path(CGRect(x: x0, y: waveTop, width: spanW, height: waveH)),
-                            with: .color(Color.studioFX.opacity(0.20))
+                            with: .color(Color.studioWellFX.opacity(0.20))
                         )
                         context.fill(
                             Path(CGRect(x: x0, y: waveTop, width: spanW, height: 2)),
-                            with: .color(Color.studioFX.opacity(0.85))
+                            with: .color(Color.studioWellFX.opacity(0.88))
                         )
                         context.fill(
                             Path(CGRect(x: x0, y: waveTop + waveH - 2, width: spanW, height: 2)),
-                            with: .color(Color.studioFX.opacity(0.85))
+                            with: .color(Color.studioWellFX.opacity(0.88))
                         )
                     }
 
@@ -227,15 +227,15 @@ public struct WaveformCanvasView: View {
                         let x1 = secToX(end)
                         let spanW = max(3, x1 - x0)
                         let loopRect = CGRect(x: x0, y: waveTop, width: spanW, height: waveH)
-                        context.fill(Path(loopRect), with: .color(Color.studioAccent.opacity(0.18)))
-                        context.stroke(Path(loopRect.insetBy(dx: 0.5, dy: 0.5)), with: .color(Color.studioAccent), lineWidth: 1.5)
+                        context.fill(Path(loopRect), with: .color(Color.studioWellAccent.opacity(0.18)))
+                        context.stroke(Path(loopRect.insetBy(dx: 0.5, dy: 0.5)), with: .color(.studioWellAccent), lineWidth: 1.5)
                     }
 
                     // 7. Linha central
                     var centerLine = Path()
                     centerLine.move(to: CGPoint(x: 0, y: midY))
                     centerLine.addLine(to: CGPoint(x: w, y: midY))
-                    context.stroke(centerLine, with: .color(Color.white.opacity(0.08)), lineWidth: 1)
+                    context.stroke(centerLine, with: .color(.studioWellLine), lineWidth: 1)
 
                     // 8. Forma de onda RGB de 3 bandas (Low = coral/laranja, Mid = ciano/esmeralda, High = branco-gelo)
                     let playX = duration > 0 ? secToX(currentTime) : 0
@@ -263,7 +263,7 @@ public struct WaveformCanvasView: View {
                             let b = min(1.0, (wl * 95.0 + wm * 238.0 + wh * 255.0) / 255.0)
 
                             let passed = duration > 0 && currentTime > 0 && x <= playX
-                            let alpha = passed ? (0.60 + 0.40 * a) : (0.42 + 0.45 * a)
+                            let alpha = passed ? (0.62 + 0.38 * a) : (0.44 + 0.44 * a)
 
                             let barRect = CGRect(x: x, y: midY - barH, width: barW, height: barH * 2)
                             context.fill(
@@ -284,11 +284,11 @@ public struct WaveformCanvasView: View {
                         // Sem waveform pré-calculado: barra de progresso limpa na base
                         context.fill(
                             Path(CGRect(x: 0, y: h - 3, width: w, height: 3)),
-                            with: .color(Color.white.opacity(0.08))
+                            with: .color(.studioWellLine)
                         )
                         context.fill(
                             Path(CGRect(x: 0, y: h - 3, width: playX, height: 3)),
-                            with: .color(Color.studioAccent)
+                            with: .color(.studioWellAccent)
                         )
                     }
 
@@ -300,17 +300,26 @@ public struct WaveformCanvasView: View {
                         dropLine.addLine(to: CGPoint(x: dx, y: waveTop + waveH))
                         context.stroke(
                             dropLine,
-                            with: .color(.studioWarn),
+                            with: .color(.studioWellWarn),
                             style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
                         )
 
                         if h >= 52 {
-                            let badgeRect = CGRect(x: min(w - 36, max(2, dx - 17)), y: waveTop + waveH - 15, width: 34, height: 13)
-                            context.fill(Path(roundedRect: badgeRect, cornerRadius: 3), with: .color(.studioWarn))
+                            let badgeRect = CGRect(
+                                x: min(w - 36, max(2, dx - 17)),
+                                y: waveTop + waveH - 15,
+                                width: 34,
+                                height: 13
+                            )
+                            context.fill(Path(roundedRect: badgeRect, cornerRadius: 3), with: .color(.studioWellWarn))
                             let dropLabel = Text("DROP")
                                 .font(.system(size: 8, weight: .bold, design: .monospaced))
-                                .foregroundStyle(Color(hex: "#090C14"))
-                            context.draw(context.resolve(dropLabel), at: CGPoint(x: badgeRect.midX, y: badgeRect.midY), anchor: .center)
+                                .foregroundStyle(Color.studioWellWarnFG)
+                            context.draw(
+                                context.resolve(dropLabel),
+                                at: CGPoint(x: badgeRect.midX, y: badgeRect.midY),
+                                anchor: .center
+                            )
                         }
                     }
 
@@ -320,14 +329,14 @@ public struct WaveformCanvasView: View {
                         var line = Path()
                         line.move(to: CGPoint(x: xIn, y: waveTop))
                         line.addLine(to: CGPoint(x: xIn, y: waveTop + waveH))
-                        context.stroke(line, with: .color(.studioAccent), lineWidth: 2)
+                        context.stroke(line, with: .color(.studioWellAccent), lineWidth: 2)
 
                         if h >= 52 {
-                            let tagRect = CGRect(x: min(w - 50, xIn), y: waveTop + 2, width: 48, height: 14)
-                            context.fill(Path(roundedRect: tagRect, cornerRadius: 3), with: .color(.studioAccent))
+                            let tagRect = CGRect(x: min(w - 50, max(2, xIn)), y: waveTop + 2, width: 48, height: 14)
+                            context.fill(Path(roundedRect: tagRect, cornerRadius: 3), with: .color(.studioWellAccent))
                             let txt = Text("ENTRADA")
                                 .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(Color(hex: "#04232A"))
+                                .foregroundStyle(Color.studioWellAccentFG)
                             context.draw(context.resolve(txt), at: CGPoint(x: tagRect.midX, y: tagRect.midY), anchor: .center)
                         }
                     }
@@ -337,62 +346,63 @@ public struct WaveformCanvasView: View {
                         var line = Path()
                         line.move(to: CGPoint(x: xOut, y: waveTop))
                         line.addLine(to: CGPoint(x: xOut, y: waveTop + waveH))
-                        context.stroke(line, with: .color(.studioDeckB), lineWidth: 2)
+                        context.stroke(line, with: .color(.studioWellDeckB), lineWidth: 2)
 
                         if h >= 52 {
-                            let tagRect = CGRect(x: max(0, xOut - 38), y: waveTop + 2, width: 38, height: 14)
-                            context.fill(Path(roundedRect: tagRect, cornerRadius: 3), with: .color(.studioDeckB))
+                            let tagRect = CGRect(x: min(w - 40, max(2, xOut - 38)), y: waveTop + 2, width: 38, height: 14)
+                            context.fill(Path(roundedRect: tagRect, cornerRadius: 3), with: .color(.studioWellDeckB))
                             let txt = Text("SAÍDA")
                                 .font(.system(size: 8, weight: .bold))
-                                .foregroundStyle(Color(hex: "#2A0710"))
+                                .foregroundStyle(Color.studioWellDeckBFG)
                             context.draw(context.resolve(txt), at: CGPoint(x: tagRect.midX, y: tagRect.midY), anchor: .center)
                         }
                     }
 
-                    // 11. Hover hairline
+                    // 11. Linha de hover
                     if let hoverRatio, duration > 0 {
                         let hx = hoverRatio * w
                         var hoverLine = Path()
                         hoverLine.move(to: CGPoint(x: hx, y: waveTop))
                         hoverLine.addLine(to: CGPoint(x: hx, y: waveTop + waveH))
-                        context.stroke(hoverLine, with: .color(Color.white.opacity(0.32)), lineWidth: 1)
+                        context.stroke(hoverLine, with: .color(Color.studioWellFG.opacity(0.38)), lineWidth: 1)
                     }
 
-                    // 12. Playhead ativo
+                    // 12. Playhead ativo com contraste nítido (sem brilho difuso)
                     if duration > 0, currentTime >= 0, currentTime <= duration {
                         let px = secToX(currentTime)
                         var playLine = Path()
                         playLine.move(to: CGPoint(x: px, y: max(0, waveTop - 2)))
                         playLine.addLine(to: CGPoint(x: px, y: min(h, waveTop + waveH + 2)))
-                        context.stroke(playLine, with: .color(.white), lineWidth: 2)
+                        context.stroke(playLine, with: .color(Color.black.opacity(0.35)), lineWidth: 3.5)
+                        context.stroke(playLine, with: .color(.studioWellFG), lineWidth: 1.75)
 
                         var cap = Path()
                         cap.move(to: CGPoint(x: px - 4.5, y: max(0, waveTop - 2)))
                         cap.addLine(to: CGPoint(x: px + 4.5, y: max(0, waveTop - 2)))
                         cap.addLine(to: CGPoint(x: px, y: max(4, waveTop + 4)))
                         cap.closeSubpath()
-                        context.fill(cap, with: .color(.white))
+                        context.fill(cap, with: .color(.studioWellFG))
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(Color.studioLine, lineWidth: 1)
                 )
 
                 if let hoverRatio, duration > 0, onSeek != nil {
                     let sec = Double(hoverRatio) * duration
                     Text(MusicMetadata.formatTimePrecise(sec))
-                        .studioMono(size: 9.5, weight: .semibold)
+                        .studioNumericFont(.caption2, weight: .semibold)
                         .foregroundStyle(Color.studioFG)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.studioWell.opacity(0.92))
+                                .fill(Color.studioPanel.opacity(0.95))
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .strokeBorder(Color.studioLine, lineWidth: 1)
+                                        .strokeBorder(Color.studioLineStrong, lineWidth: 1)
                                 )
                         )
                         .padding(5)
@@ -420,5 +430,6 @@ public struct WaveformCanvasView: View {
             )
         }
         .frame(height: height)
+        .accessibilityLabel("Forma de onda")
     }
 }

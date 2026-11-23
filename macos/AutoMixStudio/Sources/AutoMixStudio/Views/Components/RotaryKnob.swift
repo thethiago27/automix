@@ -1,10 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// Knob rotativo tátil estilo console DJ:
+/// Knob rotativo vetorial de precisão estilo console Pro-App (Logic Pro):
 /// - Arraste vertical para ajustar o valor (segure Shift para ajuste fino)
 /// - Duplo clique para voltar a `defaultValue`
-/// - Anel bipolar/unipolar com marcação de centro quando aplicável
+/// - Anel bipolar/unipolar com marcação de detent central e anel de hover
 public struct RotaryKnob: View {
     @Binding private var value: Double
     private let range: ClosedRange<Double>
@@ -15,6 +15,7 @@ public struct RotaryKnob: View {
     private let valueFormatter: ((Double) -> String)?
     private let onEditingChanged: ((Bool) -> Void)?
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var dragStartValue: Double?
     @State private var isHovering = false
 
@@ -89,6 +90,8 @@ public struct RotaryKnob: View {
     }
 
     public var body: some View {
+        let isActive = isHovering || dragStartValue != nil
+
         VStack(spacing: 3) {
             ZStack {
                 Canvas { context, canvasSize in
@@ -105,8 +108,8 @@ public struct RotaryKnob: View {
                     track.addArc(center: center, radius: radius, startAngle: startRad, endAngle: endRad, clockwise: false)
                     context.stroke(
                         track,
-                        with: .color(Color.white.opacity(0.12)),
-                        style: StrokeStyle(lineWidth: 2.8, lineCap: .round)
+                        with: .color(.studioLineStrong),
+                        style: StrokeStyle(lineWidth: 2.6, lineCap: .round)
                     )
 
                     // Marcação de detent central
@@ -125,12 +128,12 @@ public struct RotaryKnob: View {
                         notch.addLine(to: p1)
                         context.stroke(
                             notch,
-                            with: .color(Color.white.opacity(0.42)),
+                            with: .color(Color.studioMuted.opacity(0.7)),
                             style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
                         )
                     }
 
-                    // Arco LED ativo
+                    // Arco indicador ativo
                     let originDeg = isBipolar ? detentDegrees : -135.0
                     let loDeg = min(originDeg, angleDegrees)
                     let hiDeg = max(originDeg, angleDegrees)
@@ -146,11 +149,11 @@ public struct RotaryKnob: View {
                         context.stroke(
                             activeArc,
                             with: .color(activeColor),
-                            style: StrokeStyle(lineWidth: 3.1, lineCap: .round)
+                            style: StrokeStyle(lineWidth: 2.9, lineCap: .round)
                         )
                     }
 
-                    // Anel anodizado externo do cap
+                    // Corpo vetorial plano do cap (sem gradientes nem sombras)
                     let capRadius = radius * 0.72
                     let capRect = CGRect(
                         x: center.x - capRadius,
@@ -158,32 +161,48 @@ public struct RotaryKnob: View {
                         width: capRadius * 2,
                         height: capRadius * 2
                     )
-                    context.fill(Path(ellipseIn: capRect), with: .color(Color(hex: "#090C12")))
-                    context.stroke(Path(ellipseIn: capRect), with: .color(Color.white.opacity(0.14)), lineWidth: 1)
+                    context.fill(Path(ellipseIn: capRect), with: .color(.studioRaised))
+                    context.stroke(
+                        Path(ellipseIn: capRect),
+                        with: .color(isActive ? activeColor.opacity(0.65) : .studioLineStrong),
+                        lineWidth: isActive ? 1.25 : 1.0
+                    )
 
-                    // Corpo metálico interno
-                    let innerRadius = capRadius * 0.85
+                    // Anel interno sutil + anel de hover discreto
+                    let innerRadius = capRadius * 0.82
                     let innerRect = CGRect(
                         x: center.x - innerRadius,
                         y: center.y - innerRadius,
                         width: innerRadius * 2,
                         height: innerRadius * 2
                     )
-                    context.fill(
+                    context.fill(Path(ellipseIn: innerRect), with: .color(.studioPanel))
+                    context.stroke(
                         Path(ellipseIn: innerRect),
-                        with: .radialGradient(
-                            Gradient(colors: [Color(hex: "#313C52"), Color(hex: "#1A2130"), Color(hex: "#101520")]),
-                            center: CGPoint(x: center.x - innerRadius * 0.3, y: center.y - innerRadius * 0.35),
-                            startRadius: 1,
-                            endRadius: innerRadius * 1.4
-                        )
+                        with: .color(.studioLine),
+                        lineWidth: 0.75
                     )
+
+                    if isActive {
+                        let hoverRadius = capRadius + 2.0
+                        let hoverRect = CGRect(
+                            x: center.x - hoverRadius,
+                            y: center.y - hoverRadius,
+                            width: hoverRadius * 2,
+                            height: hoverRadius * 2
+                        )
+                        context.stroke(
+                            Path(ellipseIn: hoverRect),
+                            with: .color(activeColor.opacity(colorScheme == .dark ? 0.35 : 0.28)),
+                            lineWidth: 1.0
+                        )
+                    }
 
                     // Ponteiro indicador rotativo
                     let pointerAngle = Angle.degrees(angleDegrees - 90)
                     let pStart = CGPoint(
-                        x: center.x + cos(pointerAngle.radians) * (innerRadius * 0.32),
-                        y: center.y + sin(pointerAngle.radians) * (innerRadius * 0.32)
+                        x: center.x + cos(pointerAngle.radians) * (innerRadius * 0.28),
+                        y: center.y + sin(pointerAngle.radians) * (innerRadius * 0.28)
                     )
                     let pEnd = CGPoint(
                         x: center.x + cos(pointerAngle.radians) * (innerRadius * 0.90),
@@ -194,8 +213,8 @@ public struct RotaryKnob: View {
                     pointer.addLine(to: pEnd)
                     context.stroke(
                         pointer,
-                        with: .color(isNeutral ? Color(hex: "#CBD5E1") : activeColor),
-                        style: StrokeStyle(lineWidth: 2.1, lineCap: .round)
+                        with: .color(isNeutral ? Color.studioFG.opacity(0.85) : activeColor),
+                        style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
                     )
                 }
                 .frame(width: size, height: size)
@@ -237,14 +256,14 @@ public struct RotaryKnob: View {
             .overlay(alignment: .top) {
                 if dragStartValue != nil {
                     Text(formattedReadout)
-                        .studioMono(size: 9.5, weight: .semibold)
+                        .studioNumericFont(.caption2, weight: .semibold)
                         .foregroundStyle(Color.studioFG)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(
                             Capsule()
-                                .fill(Color.studioWell.opacity(0.96))
-                                .overlay(Capsule().strokeBorder(activeColor.opacity(0.55), lineWidth: 1))
+                                .fill(Color.studioPanel)
+                                .overlay(Capsule().strokeBorder(activeColor.opacity(0.6), lineWidth: 1))
                         )
                         .fixedSize()
                         .offset(y: -22)
@@ -254,8 +273,9 @@ public struct RotaryKnob: View {
 
             if !label.isEmpty {
                 Text(label)
-                    .studioMono(size: 9, weight: .semibold)
-                    .foregroundStyle(isHovering || dragStartValue != nil ? Color.studioFG : Color.studioMuted)
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(isActive ? Color.studioFG : Color.studioMuted)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }

@@ -44,39 +44,20 @@ public struct YamlEditorView: View {
     // MARK: - Empty State
 
     private var emptyStateView: some View {
-        VStack(spacing: 18) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color.studioRaised)
-                    .frame(width: 58, height: 58)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.studioLine, lineWidth: 1)
-                    )
-                Image(systemName: "curlybraces")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(Color.studioAccent)
-            }
-
-            VStack(spacing: 6) {
-                Text("Nenhum mix aberto")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
-                Text("O mix.yaml é o roteiro do mix em texto: ordem, pontos de entrada e saída, transições e efeitos. Crie um mix ou abra um arquivo existente.")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(Color.studioMuted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
-            }
-
+        ContentUnavailableView {
+            Label("Nenhum mix aberto", systemImage: "curlybraces")
+        } description: {
+            Text("O mix.yaml é o roteiro do mix em texto: ordem, pontos de entrada e saída, transições e efeitos. Crie um mix ou abra um arquivo existente.")
+        } actions: {
             Button {
                 Task { await openYamlFile() }
             } label: {
-                Label("Abrir Arquivo...", systemImage: "folder")
+                Label("Abrir Arquivo…", systemImage: "folder")
             }
-            .buttonStyle(StudioButtonStyle(variant: .secondary, size: .lg))
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
-        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Editor Principal
@@ -103,17 +84,18 @@ public struct YamlEditorView: View {
                         }
                     }
                 ))
-                .font(.system(size: 12.5, design: .monospaced))
-                .foregroundStyle(Color.studioFG.opacity(0.92))
+                .font(.callout.monospaced())
+                .foregroundStyle(Color.studioFG)
                 .scrollContentBackground(.hidden)
                 .autocorrectionDisabled(true)
                 .padding(12)
-                .background(Color.studioWell)
+                .background(Color.studioEditorBackground)
 
-                Divider().overlay(Color.studioLine)
+                Divider()
 
                 statusFooter
             }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .studioPanel()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -123,17 +105,21 @@ public struct YamlEditorView: View {
     }
 
     private var headerBar: some View {
-        HStack(alignment: .bottom, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("SET BLUEPRINT")
-                    .studioMono(size: 10, weight: .bold)
-                    .tracking(1.4)
-                    .foregroundStyle(Color.studioAccent)
-
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text("mix.yaml")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(Color.studioFG)
+                    if let path = store.plan?.planPath, !path.isEmpty {
+                        Text(path)
+                            .studioNumericFont(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("O roteiro do mix em texto. Edite e aplique para atualizar o mix.")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.studioMuted)
+                    }
 
                     if dirty {
                         BadgePill("Modificado", color: .studioWarn, icon: "pencil")
@@ -141,54 +127,43 @@ public struct YamlEditorView: View {
                         BadgePill("Sincronizado", color: .studioOK, icon: "checkmark.circle.fill")
                     }
                 }
-
-                if let path = store.plan?.planPath, !path.isEmpty {
-                    Text(path)
-                        .studioMono(size: 11.5)
-                        .foregroundStyle(Color.studioMuted)
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    Text("O roteiro do mix em texto. Edite e aplique para atualizar o mix.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Color.studioMuted)
-                }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
                 Button {
                     Task { await openYamlFile() }
                 } label: {
-                    Label("Abrir Arquivo...", systemImage: "folder")
+                    Label("Abrir…", systemImage: "folder")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost))
+                .buttonStyle(.bordered)
+                .help("Abrir arquivo mix.yaml…")
 
                 Button {
                     reloadFromPlan()
                 } label: {
-                    Label("Recarregar do Plano", systemImage: "arrow.counterclockwise")
+                    Label("Reverter", systemImage: "arrow.counterclockwise")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost))
+                .buttonStyle(.bordered)
                 .disabled(!dirty || store.plan == nil)
+                .help("Recarregar YAML a partir do plano atual")
 
                 Button {
                     copyToPasteboard()
                 } label: {
                     Label(copied ? "Copiado" : "Copiar", systemImage: copied ? "checkmark" : "doc.on.doc")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost))
+                .buttonStyle(.bordered)
                 .disabled(text.isEmpty)
 
                 Button {
                     Task { await saveYamlFile() }
                 } label: {
-                    Label("Salvar Como...", systemImage: "square.and.arrow.down")
+                    Label("Salvar…", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary))
+                .buttonStyle(.bordered)
                 .disabled(store.plan == nil)
+                .help("Salvar cópia do roteiro mix.yaml…")
 
                 Button {
                     Task { await applyYaml() }
@@ -198,10 +173,10 @@ public struct YamlEditorView: View {
                             ProgressView()
                                 .controlSize(.small)
                         }
-                        Text(applying ? "Validando…" : "Aplicar YAML")
+                        Text(applying ? "Validando…" : "Aplicar")
                     }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary))
+                .buttonStyle(.borderedProminent)
                 .disabled(!dirty || applying)
             }
         }
@@ -210,12 +185,12 @@ public struct YamlEditorView: View {
     private func errorBanner(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 13))
+                .font(.subheadline)
                 .foregroundStyle(Color.studioBad)
                 .padding(.top, 1)
 
             Text(message)
-                .font(.system(size: 12.5))
+                .font(.subheadline)
                 .foregroundStyle(Color.studioFG)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -225,10 +200,10 @@ public struct YamlEditorView: View {
                 store.clearError()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.studioMuted)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -245,19 +220,19 @@ public struct YamlEditorView: View {
     private var statusFooter: some View {
         HStack(spacing: 12) {
             if dirty {
-                Text("Alterações não aplicadas. Clique em “Aplicar YAML” para atualizar o mix.")
-                    .font(.system(size: 12))
+                Text("Alterações não aplicadas. Clique em “Aplicar” para atualizar o mix.")
+                    .font(.caption)
                     .foregroundStyle(Color.studioWarn)
             } else {
                 Text("YAML pronto para edição. As alterações são validadas com proteção contra conflito (If-Match).")
-                    .font(.system(size: 12))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
 
             Spacer()
 
             Text("\(lineCount) linhas · \(text.count) caracteres")
-                .studioMono(size: 11)
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioSubtle)
         }
         .padding(.horizontal, 14)

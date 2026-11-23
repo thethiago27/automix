@@ -6,6 +6,7 @@ import SwiftUI
 public struct CamelotWheelView: View {
     public let store: StudioStore
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedKey: String = "8A"
     @State private var hoveredKey: String?
     @State private var pairFilterScope: PairFilterScope = .selectedKey
@@ -88,7 +89,7 @@ public struct CamelotWheelView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                headerSection
+                summaryBar
 
                 HStack(alignment: .top, spacing: 20) {
                     wheelPanel
@@ -106,6 +107,7 @@ public struct CamelotWheelView: View {
             .frame(maxWidth: 1240)
             .frame(maxWidth: .infinity, alignment: .center)
         }
+        .studioScrollEdgeEffect()
         .background(Color.studioBase)
         .task {
             syncInitialKeyIfNeeded()
@@ -122,24 +124,15 @@ public struct CamelotWheelView: View {
         }
     }
 
-    // MARK: - Cabeçalho
+    // MARK: - Barra de Resumo
 
-    private var headerSection: some View {
-        HStack(alignment: .bottom, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("HARMONIC MIXING")
-                    .studioMono(size: 10, weight: .bold)
-                    .tracking(1.4)
-                    .foregroundStyle(Color.studioAccent)
-                Text("Roda de Camelot")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
-                Text("Músicas em tons vizinhos na roda de Camelot soam perfeitas juntas. Clique num setor para inspecionar faixas compatíveis e ouvir no Deck DJ.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Color.studioMuted)
-            }
+    private var summaryBar: some View {
+        HStack(alignment: .center, spacing: 16) {
+            Text("Músicas em tons vizinhos na roda de Camelot soam perfeitas juntas. Clique num setor para inspecionar faixas compatíveis e ouvir no Deck DJ.")
+                .font(.subheadline)
+                .foregroundStyle(Color.studioMuted)
 
-            Spacer()
+            Spacer(minLength: 12)
 
             HStack(spacing: 8) {
                 BadgePill("\(store.tracks.count) músicas", color: .studioAccent, icon: "music.note.list")
@@ -156,13 +149,13 @@ public struct CamelotWheelView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Anel interno: tons menores (A) · anel externo: tons maiores (B)")
-                    .font(.system(size: 12))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
                 Spacer()
                 if let hoveredKey {
                     let note = MusicMetadata.camelotKeysMap[hoveredKey] ?? ""
                     Text("\(hoveredKey) · \(note)")
-                        .studioMono(size: 11, weight: .semibold)
+                        .studioNumericFont(.caption, weight: .semibold)
                         .foregroundStyle(MusicMetadata.camelotStyle(hoveredKey).foregroundColor)
                 }
             }
@@ -212,10 +205,10 @@ public struct CamelotWheelView: View {
             if store.plan != nil {
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(Color.white)
+                        .fill(Color.studioFG)
                         .frame(width: 7, height: 7)
                     Text("Ordem do mix")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                 }
             }
@@ -226,10 +219,10 @@ public struct CamelotWheelView: View {
     private func legendItem(color: Color, text: String) -> some View {
         HStack(spacing: 5) {
             RoundedRectangle(cornerRadius: 2)
-                .fill(color.opacity(0.65))
+                .fill(color.opacity(0.75))
                 .frame(width: 10, height: 10)
             Text(text)
-                .font(.system(size: 11))
+                .font(.caption)
                 .foregroundStyle(Color.studioMuted)
         }
     }
@@ -238,6 +231,7 @@ public struct CamelotWheelView: View {
         let side = min(size.width, size.height)
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let scale = side / 500.0
+        let isDark = colorScheme == .dark
 
         // 12 setores x 2 anéis (externo B, interno A)
         for idx in 0..<12 {
@@ -245,8 +239,7 @@ public struct CamelotWheelView: View {
             let startDeg = Double(idx) * 30.0 - 14.2
             let endDeg = Double(idx) * 30.0 + 14.2
             let col = MusicMetadata.camelotColors[num] ?? MusicMetadata.camelotColors[8]!
-            let baseColor = Color(hex: col.hex)
-            let textColor = Color(hex: col.text)
+            let sectorColor = col.foregroundColor
 
             for letter in ["B", "A"] {
                 let code = "\(num)\(letter)"
@@ -269,26 +262,26 @@ public struct CamelotWheelView: View {
                 let fillOpacity: Double
                 let strokeOpacity: Double
                 if isSelected {
-                    fillOpacity = 0.58
+                    fillOpacity = isDark ? 0.88 : 0.90
                     strokeOpacity = 1.0
                 } else if isHovered {
-                    fillOpacity = neighborRel != nil ? 0.42 : 0.28
-                    strokeOpacity = 0.85
+                    fillOpacity = neighborRel != nil ? (isDark ? 0.36 : 0.24) : (isDark ? 0.24 : 0.16)
+                    strokeOpacity = 0.90
                 } else if neighborRel != nil {
-                    fillOpacity = 0.30
-                    strokeOpacity = 0.65
+                    fillOpacity = isDark ? 0.25 : 0.16
+                    strokeOpacity = 0.70
                 } else if count > 0 {
-                    fillOpacity = 0.22
-                    strokeOpacity = 0.45
+                    fillOpacity = isDark ? 0.18 : 0.12
+                    strokeOpacity = 0.48
                 } else {
-                    fillOpacity = 0.08
-                    strokeOpacity = 0.14
+                    fillOpacity = isDark ? 0.08 : 0.06
+                    strokeOpacity = isDark ? 0.20 : 0.22
                 }
 
-                context.fill(sectorPath, with: .color(baseColor.opacity(fillOpacity)))
+                context.fill(sectorPath, with: .color(sectorColor.opacity(fillOpacity)))
                 context.stroke(
                     sectorPath,
-                    with: .color(baseColor.opacity(strokeOpacity)),
+                    with: .color(sectorColor.opacity(strokeOpacity)),
                     lineWidth: isSelected ? 2.4 : (isHovered ? 1.8 : 1.1)
                 )
 
@@ -296,9 +289,12 @@ public struct CamelotWheelView: View {
                 let labelRadius = (rInner + rOuter) / 2.0
                 let labelPos = polarPoint(center: center, radius: labelRadius, angleDeg: Double(idx) * 30.0)
                 let codeFontSize = (letter == "A" ? 12.0 : 13.0) * scale
+                let codeForeground: Color = isSelected
+                    ? Color.studioPanel
+                    : ((count > 0 || neighborRel != nil || isHovered) ? Color.studioFG : sectorColor)
                 let codeText = Text(code)
                     .font(.system(size: max(9, codeFontSize), weight: .bold, design: .monospaced))
-                    .foregroundStyle(isSelected || count > 0 ? Color.white : textColor)
+                    .foregroundStyle(codeForeground)
                 context.draw(
                     context.resolve(codeText),
                     at: CGPoint(x: labelPos.x, y: labelPos.y - 5.5 * scale),
@@ -306,9 +302,12 @@ public struct CamelotWheelView: View {
                 )
 
                 let musicalName = MusicMetadata.camelotKeysMap[code] ?? ""
+                let noteForeground: Color = isSelected
+                    ? Color.studioPanel.opacity(0.84)
+                    : ((count > 0 || neighborRel != nil) ? Color.studioMuted : Color.studioSubtle)
                 let noteText = Text(musicalName)
                     .font(.system(size: max(7.5, 9.5 * scale), weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(hex: "#E2E8F0").opacity(0.74))
+                    .foregroundStyle(noteForeground)
                 context.draw(
                     context.resolve(noteText),
                     at: CGPoint(x: labelPos.x, y: labelPos.y + 8.5 * scale),
@@ -329,11 +328,11 @@ public struct CamelotWheelView: View {
                         width: badgeRadius * 2,
                         height: badgeRadius * 2
                     )
-                    context.fill(Path(ellipseIn: badgeRect), with: .color(Color(hex: "#11141B")))
-                    context.stroke(Path(ellipseIn: badgeRect), with: .color(baseColor), lineWidth: 1.3)
+                    context.fill(Path(ellipseIn: badgeRect), with: .color(Color.studioPanel))
+                    context.stroke(Path(ellipseIn: badgeRect), with: .color(sectorColor), lineWidth: 1.4)
                     let countText = Text("\(count)")
                         .font(.system(size: max(7, 8.5 * scale), weight: .bold, design: .monospaced))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(Color.studioFG)
                     context.draw(context.resolve(countText), at: bp, anchor: .center)
                 }
             }
@@ -342,6 +341,8 @@ public struct CamelotWheelView: View {
         // Overlay da trajetória harmônica do MixPlan
         if let plan = store.plan, plan.tracks.count >= 2 {
             let positions = planNodePositions(plan: plan, center: center, scale: scale)
+            let pathColor = Color.studioFG.opacity(isDark ? 0.82 : 0.72)
+
             for idx in 0..<(plan.tracks.count - 1) {
                 let p1 = positions[idx]
                 let p2 = positions[idx + 1]
@@ -354,22 +355,22 @@ public struct CamelotWheelView: View {
                 curve.addQuadCurve(to: p2, control: ctrl)
                 context.stroke(
                     curve,
-                    with: .color(Color.white.opacity(0.82)),
+                    with: .color(pathColor),
                     style: StrokeStyle(lineWidth: 2.0, dash: [5, 4])
                 )
 
                 // Seta direcional perto do destino
-                drawArrowHead(context: context, from: ctrl, to: p2, tipInset: 12.0 * scale, size: 6.0 * scale)
+                drawArrowHead(context: context, from: ctrl, to: p2, tipInset: 12.0 * scale, size: 6.0 * scale, color: pathColor)
             }
 
             for (idx, pos) in positions.enumerated() {
                 let nodeR = 10.5 * scale
                 let nodeRect = CGRect(x: pos.x - nodeR, y: pos.y - nodeR, width: nodeR * 2, height: nodeR * 2)
-                context.fill(Path(ellipseIn: nodeRect), with: .color(Color(hex: "#ECEFF5")))
-                context.stroke(Path(ellipseIn: nodeRect), with: .color(Color(hex: "#0A0C11")), lineWidth: 2.0)
+                context.fill(Path(ellipseIn: nodeRect), with: .color(Color.studioFG))
+                context.stroke(Path(ellipseIn: nodeRect), with: .color(Color.studioPanel), lineWidth: 2.0)
                 let numText = Text("\(idx + 1)")
                     .font(.system(size: max(8, 9.5 * scale), weight: .heavy, design: .monospaced))
-                    .foregroundStyle(Color(hex: "#0A0C11"))
+                    .foregroundStyle(Color.studioPanel)
                 context.draw(context.resolve(numText), at: pos, anchor: .center)
             }
         }
@@ -377,8 +378,8 @@ public struct CamelotWheelView: View {
         // Hub central
         let hubR = 72.0 * scale
         let hubRect = CGRect(x: center.x - hubR, y: center.y - hubR, width: hubR * 2, height: hubR * 2)
-        context.fill(Path(ellipseIn: hubRect), with: .color(Color(hex: "#11141B")))
-        context.stroke(Path(ellipseIn: hubRect), with: .color(Color.white.opacity(0.12)), lineWidth: 1.5)
+        context.fill(Path(ellipseIn: hubRect), with: .color(Color.studioRaised))
+        context.stroke(Path(ellipseIn: hubRect), with: .color(Color.studioLineStrong), lineWidth: 1.5)
 
         let selStyle = MusicMetadata.camelotStyle(selectedKey)
         let hubCodeText = Text(normalizedCamelotCode(selectedKey))
@@ -393,7 +394,7 @@ public struct CamelotWheelView: View {
         let musicalNote = MusicMetadata.camelotKeysMap[normalizedCamelotCode(selectedKey)] ?? ""
         let hubNoteText = Text(musicalNote)
             .font(.system(size: max(10, 12 * scale), weight: .semibold))
-            .foregroundStyle(Color(hex: "#E2E8F0"))
+            .foregroundStyle(Color.studioFG)
         context.draw(
             context.resolve(hubNoteText),
             at: CGPoint(x: center.x, y: center.y + 6 * scale),
@@ -403,7 +404,7 @@ public struct CamelotWheelView: View {
         let countLabel = "\(matchingTracks.count) \(matchingTracks.count == 1 ? "música combina" : "músicas combinam")"
         let hubCountText = Text(countLabel)
             .font(.system(size: max(8.5, 10 * scale)))
-            .foregroundStyle(Color(hex: "#A6AEBD"))
+            .foregroundStyle(Color.studioMuted)
         context.draw(
             context.resolve(hubCountText),
             at: CGPoint(x: center.x, y: center.y + 24 * scale),
@@ -421,22 +422,22 @@ public struct CamelotWheelView: View {
             HStack(alignment: .center, spacing: 8) {
                 CamelotBadgeView(musicalKey: selCode)
                 Text("Combinam com \(selCode)")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 if !musicalName.isEmpty {
                     Text("(\(musicalName))")
-                        .font(.system(size: 13))
+                        .font(.subheadline)
                         .foregroundStyle(Color.studioMuted)
                 }
                 Spacer()
                 if exactKeyTracksCount > 0 {
-                    BadgePill("\(exactKeyTracksCount) no tom", color: Color(hex: MusicMetadata.camelotStyle(selCode).hex))
+                    BadgePill("\(exactKeyTracksCount) no tom", color: MusicMetadata.camelotStyle(selCode).foregroundColor)
                 }
             }
 
             if matchingTracks.isEmpty {
                 Text("Nenhuma música sua está num tom que combina com \(selCode).")
-                    .font(.system(size: 13))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
                     .padding(.vertical, 6)
             } else {
@@ -445,7 +446,7 @@ public struct CamelotWheelView: View {
                         ForEach(Array(matchingTracks.enumerated()), id: \.element.track.trackId) { idx, item in
                             trackMatchRow(track: item.track, relation: item.relation, isExact: item.isExact)
                             if idx < matchingTracks.count - 1 {
-                                Divider().overlay(Color.studioLine)
+                                Divider()
                             }
                         }
                     }
@@ -460,25 +461,25 @@ public struct CamelotWheelView: View {
     private func trackMatchRow(track: TrackSummary, relation: String, isExact: Bool) -> some View {
         let trackUrl = store.api.trackAudioURL(trackId: track.trackId).absoluteString
         let isThisPlaying = store.audioEngine.playing && store.playingUrl == trackUrl
+        let playTint: Color? = isThisPlaying ? .studioAccent : nil
 
         return HStack(spacing: 10) {
             Button {
                 store.playTrack(track)
             } label: {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isThisPlaying ? Color.studioAccentSoft : Color.studioRaised.opacity(0.65))
-                        .frame(width: 30, height: 30)
+                Group {
                     if isThisPlaying {
                         PlayingBarsView(color: .studioAccent)
                     } else {
                         Image(systemName: "play.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color.studioMuted)
+                            .font(.caption.weight(.semibold))
                     }
                 }
+                .frame(width: 14, height: 14)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(playTint)
             .help("Ouvir \(track.name)")
 
             Button {
@@ -486,24 +487,24 @@ public struct CamelotWheelView: View {
             } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.name)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(Color.studioFG)
                         .lineLimit(1)
                     Text(relation)
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(isExact ? Color.studioOK : Color.studioSubtle)
                         .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .help("Abrir música no estúdio")
 
             CamelotBadgeView(musicalKey: track.key, compact: true)
 
             Text(String(format: "%.0f BPM", track.bpm))
-                .studioMono(size: 12)
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioMuted)
                 .frame(width: 58, alignment: .trailing)
 
@@ -511,10 +512,10 @@ public struct CamelotWheelView: View {
                 store.openConsoleWithTrack(track.trackId)
             } label: {
                 Image(systemName: "dial.medium")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.studioSubtle)
+                    .font(.callout)
+                    .foregroundStyle(Color.studioMuted)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .help("Abrir no Deck DJ")
         }
         .padding(.vertical, 7)
@@ -526,7 +527,7 @@ public struct CamelotWheelView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text("Pares compatíveis")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 Picker("Filtro de pares", selection: $pairFilterScope) {
@@ -545,7 +546,7 @@ public struct CamelotWheelView: View {
                         ? "Adicione pelo menos 2 músicas para calcular a matriz harmônica."
                         : "Nenhum par harmônico compatível para este filtro."
                 )
-                .font(.system(size: 12.5))
+                .font(.subheadline)
                 .foregroundStyle(Color.studioSubtle)
                 .padding(.vertical, 4)
             } else {
@@ -554,7 +555,7 @@ public struct CamelotWheelView: View {
                         ForEach(Array(filteredPairs.enumerated()), id: \.element.id) { idx, pair in
                             compatiblePairRow(pair: pair)
                             if idx < filteredPairs.count - 1 {
-                                Divider().overlay(Color.studioLine)
+                                Divider()
                             }
                         }
                     }
@@ -580,19 +581,19 @@ public struct CamelotWheelView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 8.5))
+                                .font(.caption2)
                                 .foregroundStyle(Color.studioAccent)
                             Text(fromTrack?.name ?? pair.fromId)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.callout.weight(.medium))
                                 .foregroundStyle(Color.studioFG)
                                 .lineLimit(1)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .help("Ouvir faixa de origem")
 
                     Image(systemName: "arrow.right")
-                        .font(.system(size: 10))
+                        .font(.caption2)
                         .foregroundStyle(Color.studioSubtle)
 
                     Button {
@@ -600,26 +601,26 @@ public struct CamelotWheelView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 8.5))
+                                .font(.caption2)
                                 .foregroundStyle(Color.studioDeckB)
                             Text(toTrack?.name ?? pair.toId)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.callout.weight(.medium))
                                 .foregroundStyle(Color.studioFG)
                                 .lineLimit(1)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .help("Ouvir faixa de destino")
                 }
 
                 HStack(spacing: 6) {
                     if let fromTrack, let toTrack {
                         Text("\(fromTrack.key) → \(toTrack.key)")
-                            .studioMono(size: 10.5, weight: .semibold)
+                            .studioNumericFont(.caption2, weight: .semibold)
                             .foregroundStyle(Color.studioMuted)
                     }
                     Text(pair.relation)
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
                         .lineLimit(1)
                 }
@@ -643,7 +644,7 @@ public struct CamelotWheelView: View {
     private var mixPathPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Caminho do mix")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.headline)
                 .foregroundStyle(Color.studioFG)
 
             if let plan = store.plan, !plan.tracks.isEmpty {
@@ -654,10 +655,11 @@ public struct CamelotWheelView: View {
 
                         HStack(spacing: 10) {
                             Text("\(idx + 1)")
-                                .studioMono(size: 11, weight: .semibold)
+                                .studioNumericFont(.caption2, weight: .semibold)
                                 .foregroundStyle(Color.studioMuted)
                                 .frame(width: 22, height: 22)
-                                .background(Circle().fill(Color.studioHover))
+                                .background(Circle().fill(Color.studioRaised))
+                                .overlay(Circle().strokeBorder(Color.studioLine, lineWidth: 1))
 
                             Button {
                                 if let tid = entry.trackId {
@@ -665,37 +667,37 @@ public struct CamelotWheelView: View {
                                 }
                             } label: {
                                 Text(entry.name)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(.callout.weight(.medium))
                                     .foregroundStyle(Color.studioFG)
                                     .lineLimit(1)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
 
                             let pitchText = entry.pitchShiftSemitones != 0
                                 ? " (\(entry.pitchShiftSemitones > 0 ? "+" : "−")\(abs(entry.pitchShiftSemitones)))"
                                 : ""
                             Text("\(entry.key)\(pitchText)")
-                                .studioMono(size: 12, weight: .semibold)
+                                .studioNumericFont(.caption, weight: .semibold)
                                 .foregroundStyle(cs.foregroundColor)
 
                             if let trNext {
                                 Text("combina \(Int((trNext.camelotScore * 100).rounded()))%")
-                                    .studioMono(size: 11)
+                                    .studioNumericFont(.caption)
                                     .foregroundStyle(Color.studioSubtle)
-                                    .frame(width: 88, alignment: .trailing)
+                                    .frame(width: 92, alignment: .trailing)
                             }
                         }
                         .padding(.vertical, 6)
 
                         if idx < plan.tracks.count - 1 {
-                            Divider().overlay(Color.studioLine)
+                            Divider()
                         }
                     }
                 }
             } else {
                 Text("Crie o mix para ver o caminho dele desenhado na roda.")
-                    .font(.system(size: 12.5))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             }
         }
@@ -827,7 +829,8 @@ public struct CamelotWheelView: View {
         from: CGPoint,
         to: CGPoint,
         tipInset: CGFloat,
-        size: CGFloat
+        size: CGFloat,
+        color: Color
     ) {
         let dx = to.x - from.x
         let dy = to.y - from.y
@@ -845,7 +848,7 @@ public struct CamelotWheelView: View {
         arrow.addLine(to: CGPoint(x: back.x + perpX, y: back.y + perpY))
         arrow.addLine(to: CGPoint(x: back.x - perpX, y: back.y - perpY))
         arrow.closeSubpath()
-        context.fill(arrow, with: .color(.white))
+        context.fill(arrow, with: .color(color))
     }
 
     private static func harmonicNeighborDescription(selected: String, candidate: String) -> String? {

@@ -54,60 +54,51 @@ public struct CreateMixSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Cabeçalho
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("AUTO-PLANNER")
-                        .studioMono(size: 10, weight: .bold)
-                        .foregroundStyle(Color.studioAccent)
-                    Text(store.plan == nil ? "Criar o mix" : "Refazer o mix")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(Color.studioFG)
-                    Text("Escolhe a sequência harmônica, pontos de entrada/saída e otimiza cada transição via DDSP.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Color.studioMuted)
-                }
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(Color.studioMuted)
-                        .frame(width: 26, height: 26)
-                }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
-            }
-            .padding(20)
-            .background(Color.studioPanel)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Color.studioLine).frame(height: 1)
-            }
+            // Cabeçalho nativo
+            VStack(alignment: .leading, spacing: 4) {
+                Text(store.plan == nil ? "Criar Mix" : "Refazer Mix")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(Color.studioFG)
 
-            // Corpo rolável
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    energyArcSection
-                    mixModeSection
-                    creativitySection
-                    transitionBeatsSection
-                    trackSubsetSection
-                    advancedSection
-                }
-                .padding(20)
+                Text("Escolhe a sequência harmônica, pontos de entrada/saída e otimiza cada transição via DDSP.")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.studioMuted)
             }
-            .background(Color.studioBase)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 14)
 
-            // Rodapé com ação principal
-            HStack(spacing: 10) {
+            Divider()
+
+            // Formulário agrupado nativo
+            Form {
+                energyArcSection
+                mixModeSection
+                creativitySection
+                transitionBeatsSection
+                trackSubsetSection
+                reviewAndAdvancedSection
+            }
+            .formStyle(.grouped)
+            .studioScrollEdgeEffect()
+
+            Divider()
+
+            // Rodapé padrão macOS
+            HStack(spacing: 12) {
                 if selectedTrackIds.count < 2 {
-                    Text("Selecione pelo menos 2 músicas.")
-                        .font(.system(size: 12))
+                    Label("Selecione pelo menos 2 músicas.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(Color.studioWarn)
+                } else if !reviewReady {
+                    Label("Informe a chave da IA para revisar automaticamente.", systemImage: "key.fill")
+                        .font(.callout)
                         .foregroundStyle(Color.studioWarn)
                 } else if store.plan != nil {
                     Text("O mix atual será substituído.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.studioSubtle)
+                        .font(.callout)
+                        .foregroundStyle(Color.studioMuted)
                 }
 
                 Spacer()
@@ -115,7 +106,8 @@ public struct CreateMixSheetView: View {
                 Button("Cancelar") {
                     dismiss()
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .md))
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
 
                 Button {
                     submit()
@@ -124,21 +116,18 @@ public struct CreateMixSheetView: View {
                     let noun = selectedTrackIds.count == 1 ? "música" : "músicas"
                     let countText = isSubset ? "\(selectedTrackIds.count) de \(store.tracks.count) músicas" : "\(selectedTrackIds.count) \(noun)"
                     Label(
-                        store.plan == nil ? "Criar mix com \(countText)" : "Refazer com \(countText)",
+                        store.plan == nil ? "Criar Mix (\(countText))" : "Refazer Mix (\(countText))",
                         systemImage: "sparkles"
                     )
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
                 .disabled(!canSubmit)
             }
-            .padding(16)
-            .background(Color.studioPanel)
-            .overlay(alignment: .top) {
-                Rectangle().fill(Color.studioLine).frame(height: 1)
-            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
         }
-        .frame(width: 620, height: 740)
-        .preferredColorScheme(.dark)
+        .frame(width: 620, height: 720)
         .onAppear {
             selectedModelPath = store.activeModelPath
             if let defModel = store.health?.llmReview?.defaultModel, !defModel.isEmpty {
@@ -150,131 +139,104 @@ public struct CreateMixSheetView: View {
     // MARK: - Seções
 
     private var energyArcSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Curva de energia do set")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.studioMuted)
+        Section("Arco de Energia") {
+            ForEach(MusicMetadata.energyArcs) { item in
+                let active = arc == item.value
+                Button {
+                    arc = item.value
+                } label: {
+                    HStack(spacing: 12) {
+                        EnergyCurveMiniView(curve: item.curve, active: active)
+                            .frame(width: 50, height: 26)
 
-            VStack(spacing: 6) {
-                ForEach(MusicMetadata.energyArcs) { item in
-                    let active = arc == item.value
-                    Button {
-                        arc = item.value
-                    } label: {
-                        HStack(spacing: 12) {
-                            EnergyCurveMiniView(curve: item.curve, active: active)
-                                .frame(width: 50, height: 26)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(Color.studioFG)
-                                Text(item.desc)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Color.studioSubtle)
-                                    .lineLimit(2)
-                            }
-
-                            Spacer()
-
-                            if active {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.studioAccent)
-                            }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title)
+                                .font(.body.weight(active ? .semibold : .medium))
+                                .foregroundStyle(Color.studioFG)
+                            Text(item.desc)
+                                .font(.caption)
+                                .foregroundStyle(Color.studioMuted)
+                                .lineLimit(2)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(active ? Color.studioAccentSoft : Color.studioWell.opacity(0.65))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(active ? Color.studioAccent.opacity(0.6) : Color.studioLine, lineWidth: 1)
-                        )
+
+                        Spacer()
+
+                        Image(systemName: active ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(active ? Color.studioAccent : Color.studioSubtle)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
         }
     }
 
     private var mixModeSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Seleção de trechos")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.studioMuted)
-
-            Picker("Seleção de trechos", selection: $mixMode) {
-                ForEach(MusicMetadata.mixModes) { mode in
-                    Text(mode.short).tag(mode.value)
+        Section("Estilo do Mix") {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Seleção de trechos", selection: $mixMode) {
+                    ForEach(MusicMetadata.mixModes) { mode in
+                        Text(mode.short).tag(mode.value)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+                .pickerStyle(.segmented)
 
-            if let desc = MusicMetadata.mixModes.first(where: { $0.value == mixMode })?.desc {
-                Text(desc)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.studioSubtle)
+                if let desc = MusicMetadata.mixModes.first(where: { $0.value == mixMode })?.desc {
+                    Text(desc)
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                }
             }
         }
     }
 
     private var creativitySection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Criatividade DJ (FX & Loops)")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.studioMuted)
-
-            Picker("Criatividade DJ", selection: $creativity) {
-                ForEach(MusicMetadata.creativityLevels) { level in
-                    Text(level.title).tag(level.value)
+        Section("Criatividade") {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Criatividade DJ (FX & Loops)", selection: $creativity) {
+                    ForEach(MusicMetadata.creativityLevels) { level in
+                        Text(level.title).tag(level.value)
+                    }
                 }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+                .pickerStyle(.segmented)
 
-            if let desc = MusicMetadata.creativityLevels.first(where: { $0.value == creativity })?.desc {
-                Text(desc)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.studioSubtle)
+                if let desc = MusicMetadata.creativityLevels.first(where: { $0.value == creativity })?.desc {
+                    Text(desc)
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                }
             }
         }
     }
 
     private var transitionBeatsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Duração das transições")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(Color.studioMuted)
+        Section("Duração das Transições") {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Batidas por transição", selection: $transitionBeats) {
+                    Text("Auto").tag(Optional<Int>.none)
+                    Text("8").tag(Optional<Int>.some(8))
+                    Text("16").tag(Optional<Int>.some(16))
+                    Text("24").tag(Optional<Int>.some(24))
+                    Text("32").tag(Optional<Int>.some(32))
+                }
+                .pickerStyle(.segmented)
 
-            Picker("Duração das transições", selection: $transitionBeats) {
-                Text("Auto").tag(Optional<Int>.none)
-                Text("8").tag(Optional<Int>.some(8))
-                Text("16").tag(Optional<Int>.some(16))
-                Text("24").tag(Optional<Int>.some(24))
-                Text("32").tag(Optional<Int>.some(32))
+                Text("Em batidas. Auto escolhe o ideal para cada par.")
+                    .font(.caption)
+                    .foregroundStyle(Color.studioMuted)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-
-            Text("Em batidas. Auto escolhe o ideal para cada par.")
-                .font(.system(size: 11.5))
-                .foregroundStyle(Color.studioSubtle)
         }
     }
 
     private var trackSubsetSection: some View {
-        DisclosureGroup(isExpanded: $showTrackSelection) {
-            VStack(alignment: .leading, spacing: 8) {
+        Section("Faixas Incluídas") {
+            DisclosureGroup(isExpanded: $showTrackSelection) {
                 HStack(spacing: 12) {
                     Button("Selecionar todas") {
                         excludedTrackIds.removeAll()
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.studioAccent)
+                    .buttonStyle(.borderless)
 
                     if let plan = store.plan {
                         let inPlan = Set(plan.tracks.compactMap(\.trackId))
@@ -282,254 +244,224 @@ public struct CreateMixSheetView: View {
                             Button("Apenas do mix atual") {
                                 excludedTrackIds = Set(store.tracks.filter { !inPlan.contains($0.trackId) }.map(\.trackId))
                             }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.studioMuted)
+                            .buttonStyle(.borderless)
                         }
                     }
 
                     Spacer()
 
                     Text("\(selectedTrackIds.count) de \(store.tracks.count) selecionadas")
-                        .studioMono(size: 11)
+                        .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioMuted)
                 }
+                .padding(.vertical, 4)
 
-                VStack(spacing: 4) {
-                    ForEach(store.tracks) { track in
-                        let included = !excludedTrackIds.contains(track.trackId)
-                        Toggle(isOn: Binding(
-                            get: { included },
-                            set: { checked in
-                                if checked {
-                                    excludedTrackIds.remove(track.trackId)
-                                } else {
-                                    excludedTrackIds.insert(track.trackId)
-                                }
-                            }
-                        )) {
-                            HStack(spacing: 8) {
-                                Text(track.name)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(Color.studioFG)
-                                    .lineLimit(1)
-                                Spacer()
-                                Text(String(format: "%.1f BPM", track.bpm))
-                                    .studioMono(size: 11)
-                                    .foregroundStyle(Color.studioMuted)
-                                CamelotBadgeView(musicalKey: track.key, compact: true)
+                ForEach(store.tracks) { track in
+                    let included = !excludedTrackIds.contains(track.trackId)
+                    Toggle(isOn: Binding(
+                        get: { included },
+                        set: { checked in
+                            if checked {
+                                excludedTrackIds.remove(track.trackId)
+                            } else {
+                                excludedTrackIds.insert(track.trackId)
                             }
                         }
-                        .toggleStyle(.checkbox)
+                    )) {
+                        HStack(spacing: 8) {
+                            Text(track.name)
+                                .font(.callout)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(String(format: "%.1f BPM", track.bpm))
+                                .studioNumericFont(.caption)
+                                .foregroundStyle(Color.studioMuted)
+                            CamelotBadgeView(musicalKey: track.key, compact: true)
+                        }
                     }
+                    .toggleStyle(.checkbox)
                 }
-                .padding(10)
-                .studioWell(cornerRadius: 8)
-            }
-            .padding(.top, 8)
-        } label: {
-            HStack {
-                Text("Faixas incluídas no set")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.studioFG)
-                Spacer()
-                BadgePill("\(selectedTrackIds.count)/\(store.tracks.count)", color: .studioAccent)
+            } label: {
+                HStack {
+                    Text("Faixas incluídas no set")
+                    Spacer()
+                    BadgePill("\(selectedTrackIds.count)/\(store.tracks.count)", color: .studioAccent)
+                }
             }
         }
-        .padding(12)
-        .studioCard(cornerRadius: 10)
     }
 
-    private var advancedSection: some View {
-        DisclosureGroup("Opções avançadas", isExpanded: $showAdvanced) {
-            VStack(alignment: .leading, spacing: 16) {
-                // Volume final (LUFS)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Volume final (Target LUFS)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.studioMuted)
-                        Spacer()
-                        Text(String(format: "%.1f LUFS", targetLufs))
-                            .studioMono(size: 12, weight: .semibold)
-                            .foregroundStyle(Color.studioFG)
-                    }
-                    Slider(value: $targetLufs, in: -18.0 ... -8.0, step: 0.5)
-                        .tint(Color.studioAccent)
-                    Text("−14 é o padrão de streaming. Mais perto de 0 = mais alto.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.studioSubtle)
-                }
-
-                // True Peak
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Pico máximo (True Peak)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.studioMuted)
-                        Spacer()
-                        Text(String(format: "%.1f dBTP", truePeakDb))
-                            .studioMono(size: 12, weight: .semibold)
-                            .foregroundStyle(Color.studioFG)
-                    }
-                    Slider(value: $truePeakDb, in: -3.0 ... -0.1, step: 0.1)
-                        .tint(Color.studioAccent)
-                }
-
-                // Passos DDSP
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Refinamento das transições (DDSP)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.studioMuted)
-                        Spacer()
-                        Text("\(ddspSteps) passos")
-                            .studioMono(size: 12, weight: .semibold)
-                            .foregroundStyle(Color.studioFG)
-                    }
-                    Slider(
-                        value: Binding(
-                            get: { Double(ddspSteps) },
-                            set: { ddspSteps = Int($0.rounded()) }
-                        ),
-                        in: 40...240,
-                        step: 20
-                    )
-                    .tint(Color.studioFX)
-                    Text("Mais passos deixam as transições mais limpas, mas demoram mais.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.studioSubtle)
-                }
-
-                Divider().overlay(Color.studioLine)
-
-                // Toggles booleanos
-                VStack(alignment: .leading, spacing: 10) {
-                    toggleRow(
-                        isOn: $allowPitchShift,
-                        title: "Ajustar o tom para combinar",
-                        hint: "Sobe ou desce até 1 semitom quando as tonalidades não combinam."
-                    )
-                    toggleRow(
-                        isOn: $addTrackFx,
-                        title: "Efeitos criativos nas faixas",
-                        hint: "Risers, rolls, sub drops, phaser e gates nos momentos ideais."
-                    )
-                    toggleRow(
-                        isOn: $allowLoops,
-                        title: "Loops e repetições automáticas",
-                        hint: "Usa Loop-Out em grooves instrumentais e repetições antes de drops."
-                    )
-                    toggleRow(
-                        isOn: $allowCuts,
-                        title: "Cortar trechos parados longos",
-                        hint: "Pula breakdowns mortos no meio da faixa alinhado ao compasso."
-                    )
-                    toggleRow(
-                        isOn: $useStems,
-                        title: "Separar voz e bateria (Stems)",
-                        hint: "Evita vozes atropeladas. Bem mais lento."
-                    )
-                }
-
-                Divider().overlay(Color.studioLine)
-
-                // Modelo de Política
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Modelo de política DJ")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.studioMuted)
-
-                    Picker("Modelo de política DJ", selection: $selectedModelPath) {
-                        Text("Padrão (não precisa de treino)").tag(Optional<String>.none)
-                        ForEach(store.models) { model in
-                            Text(model.name).tag(Optional<String>.some(model.path))
-                        }
-                    }
-                    .labelsHidden()
-                }
-
-                // Auto-revisão por IA opcional
-                if llmHealth?.available == true {
-                    Divider().overlay(Color.studioLine)
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        toggleRow(
-                            isOn: $autoReview,
-                            title: "Revisar com IA ao terminar",
-                            hint: llmHealth?.configured == true
+    private var reviewAndAdvancedSection: some View {
+        Section("Revisão com IA & Opções Avançadas") {
+            if llmHealth?.available == true {
+                Toggle(isOn: $autoReview) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Revisar com IA ao terminar")
+                        Text(
+                            llmHealth?.configured == true
                                 ? (llmHealth?.keySource == .saved
                                     ? "Chave salva no aplicativo (\(llmHealth?.keyHint ?? "configurada"))."
                                     : "Um modelo de linguagem confere e corrige o mix logo depois de criado.")
                                 : "Cole a chave \(llmHealth?.envVar ?? "AI_GATEWAY_API_KEY") abaixo ou defina no terminal."
                         )
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
 
-                        if autoReview {
-                            Picker("Modelo da revisão", selection: $reviewModel) {
-                                ForEach(llmHealth?.suggestedModels ?? []) { m in
-                                    Text(m.label).tag(m.id)
-                                }
-                            }
-                            .labelsHidden()
-
-                            if let note = llmHealth?.suggestedModels.first(where: { $0.id == reviewModel })?.note {
-                                Text(note)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Color.studioSubtle)
-                            }
-
-                            if llmHealth?.configured != true {
-                                HStack(spacing: 8) {
-                                    SecureField("Chave \(llmHealth?.envVar ?? "AI_GATEWAY_API_KEY") (vck_…)", text: $reviewApiKey)
-                                        .textFieldStyle(.plain)
-                                        .studioMono(size: 12)
-                                        .studioFieldChrome()
-
-                                    Button("Salvar") {
-                                        Task { await saveGatewayKey() }
-                                    }
-                                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
-                                    .disabled(reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
-                                }
-
-                                Toggle("Salvar chave no aplicativo", isOn: $saveReviewApiKey)
-                                    .toggleStyle(.checkbox)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.studioMuted)
-
-                                if let keyError {
-                                    Text(keyError)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(Color.studioBad)
-                                }
-                            }
-
-                            TextField("Pedido opcional (ex.: transições mais suaves)", text: $reviewInstructions)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12.5))
-                                .studioFieldChrome()
+                if autoReview {
+                    Picker("Modelo da revisão", selection: $reviewModel) {
+                        ForEach(llmHealth?.suggestedModels ?? []) { m in
+                            Text(m.label).tag(m.id)
                         }
+                    }
+
+                    if let note = llmHealth?.suggestedModels.first(where: { $0.id == reviewModel })?.note {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(Color.studioSubtle)
+                    }
+
+                    if llmHealth?.configured != true {
+                        let envVar = llmHealth?.envVar ?? "AI_GATEWAY_API_KEY"
+                        LabeledContent("Chave \(envVar)") {
+                            HStack(spacing: 8) {
+                                SecureField(
+                                    "Chave \(envVar)",
+                                    text: $reviewApiKey,
+                                    prompt: Text("vck_…")
+                                )
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                                .studioNumericFont(.callout)
+
+                                Button("Salvar") {
+                                    Task { await saveGatewayKey() }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
+                            }
+                        }
+
+                        Toggle("Salvar chave no aplicativo", isOn: $saveReviewApiKey)
+                            .toggleStyle(.checkbox)
+
+                        if let keyError {
+                            Text(keyError)
+                                .font(.caption)
+                                .foregroundStyle(Color.studioBad)
+                        }
+                    }
+
+                    TextField(
+                        "Pedido opcional",
+                        text: $reviewInstructions,
+                        prompt: Text("Ex.: transições mais suaves, sem freio de vinil")
+                    )
+                    .textFieldStyle(.roundedBorder)
+                }
+            }
+
+            DisclosureGroup("Opções avançadas", isExpanded: $showAdvanced) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Volume final (Target LUFS)")
+                        Spacer()
+                        Text(String(format: "%.1f LUFS", targetLufs))
+                            .studioNumericFont(.callout, weight: .medium)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                    Slider(value: $targetLufs, in: -18.0 ... -8.0, step: 0.5)
+                    Text("−14 é o padrão de streaming. Mais perto de 0 = mais alto.")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioSubtle)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Pico máximo (True Peak)")
+                        Spacer()
+                        Text(String(format: "%.1f dBTP", truePeakDb))
+                            .studioNumericFont(.callout, weight: .medium)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                    Slider(value: $truePeakDb, in: -3.0 ... -0.1, step: 0.1)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Stepper(value: $ddspSteps, in: 40...240, step: 20) {
+                        HStack {
+                            Text("Refinamento das transições (DDSP)")
+                            Spacer()
+                            Text("\(ddspSteps) passos")
+                                .studioNumericFont(.callout, weight: .medium)
+                                .foregroundStyle(Color.studioMuted)
+                        }
+                    }
+                    Text("Mais passos deixam as transições mais limpas, mas demoram mais.")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioSubtle)
+                }
+
+                Toggle(isOn: $allowPitchShift) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Ajustar o tom para combinar")
+                        Text("Sobe ou desce até 1 semitom quando as tonalidades não combinam.")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: $addTrackFx) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Efeitos criativos nas faixas")
+                        Text("Risers, rolls, sub drops, phaser e gates nos momentos ideais.")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: $allowLoops) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Loops e repetições automáticas")
+                        Text("Usa Loop-Out em grooves instrumentais e repetições antes de drops.")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: $allowCuts) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Cortar trechos parados longos")
+                        Text("Pula breakdowns mortos no meio da faixa alinhado ao compasso.")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Toggle(isOn: $useStems) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Separar voz e bateria (Stems)")
+                        Text("Evita vozes atropeladas. Bem mais lento.")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                Picker("Modelo de política DJ", selection: $selectedModelPath) {
+                    Text("Padrão (não precisa de treino)").tag(Optional<String>.none)
+                    ForEach(store.models) { model in
+                        Text(model.name).tag(Optional<String>.some(model.path))
                     }
                 }
             }
-            .padding(.top, 10)
         }
-        .padding(12)
-        .studioCard(cornerRadius: 10)
-    }
-
-    private func toggleRow(isOn: Binding<Bool>, title: String, hint: String) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.studioFG)
-                Text(hint)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.studioSubtle)
-            }
-        }
-        .toggleStyle(.switch)
     }
 
     // MARK: - Actions

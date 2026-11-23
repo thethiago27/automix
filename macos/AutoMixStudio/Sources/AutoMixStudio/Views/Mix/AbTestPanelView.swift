@@ -32,13 +32,13 @@ public struct AbTestPanelView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "ear")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.studioFX)
+                    Label {
                         Text("Comparar às cegas: regra fixa ou rede neural")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.headline)
                             .foregroundStyle(Color.studioFG)
+                    } icon: {
+                        Image(systemName: "ear")
+                            .foregroundStyle(Color.studioFX)
                     }
 
                     Text(
@@ -46,7 +46,7 @@ public struct AbTestPanelView: View {
                             ? "Você ouve as duas versões desta transição sem saber qual é qual e escolhe a melhor. Os votos mostram se vale usar o modelo."
                             : "Escolha um modelo treinado em Treinador IA para comparar com a regra fixa."
                     )
-                    .font(.system(size: 12))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -70,7 +70,7 @@ public struct AbTestPanelView: View {
                         )
                     }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                .buttonStyle(.bordered)
                 .disabled(!hasModel || store.isBusy || isPreparing)
             }
 
@@ -81,12 +81,12 @@ public struct AbTestPanelView: View {
                         Image(systemName: "equal.circle.fill")
                             .foregroundStyle(Color.studioAccent)
                         Text("A regra fixa e o modelo escolhem \(styleTitle) aqui: não há o que comparar.")
-                            .font(.system(size: 12.5))
+                            .font(.subheadline)
                             .foregroundStyle(Color.studioMuted)
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .studioWell(cornerRadius: 8)
+                    .studioCard(cornerRadius: 8)
 
                 case .pair(let testId, _, _, _, let clipA, let clipB):
                     if voteResult == nil {
@@ -96,28 +96,31 @@ public struct AbTestPanelView: View {
                                 clipPlayButton(slot: .b, label: "Ouvir Versão B", clip: clipB, heard: heardB)
                             }
 
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 Text(bothHeard ? "Qual soa melhor?" : "Ouça as duas versões para liberar os votos.")
-                                    .font(.system(size: 12))
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioMuted)
 
                                 HStack(spacing: 8) {
                                     Button("Versão A") {
                                         Task { await submitVote(testId: testId, choice: .a) }
                                     }
-                                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                     .disabled(!bothHeard || isVoting)
 
                                     Button("Empate") {
                                         Task { await submitVote(testId: testId, choice: .same) }
                                     }
-                                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                     .disabled(!bothHeard || isVoting)
 
                                     Button("Versão B") {
                                         Task { await submitVote(testId: testId, choice: .b) }
                                     }
-                                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                     .disabled(!bothHeard || isVoting)
                                 }
                             }
@@ -130,32 +133,36 @@ public struct AbTestPanelView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.seal.fill")
-                            .foregroundStyle(voteResult.winner == .net ? Color.studioFX : (voteResult.winner == .rule ? Color.studioAccent : Color.studioMuted))
+                            .foregroundStyle(
+                                voteResult.winner == .net
+                                    ? Color.studioFX
+                                    : (voteResult.winner == .rule ? Color.studioAccent : Color.studioMuted)
+                            )
                         Text(winnerSummary(voteResult.winner))
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.studioFG)
                     }
 
                     Text(revealDetails(voteResult))
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
 
                     if let score = voteResult.listeningTests.model ?? store.listening?.model, score.total > 0 {
                         Text(
                             "Placar com este modelo: Rede neural \(score.netWins) · Regra fixa \(score.ruleWins) · Empates \(score.ties) (total \(score.total))"
                         )
-                        .studioMono(size: 11)
+                        .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioSubtle)
                     }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8, borderColor: Color.studioLineStrong)
+                .studioCard(cornerRadius: 8, borderColor: Color.studioLineStrong)
             } else if let score = store.listening?.model, score.total > 0 {
                 Text(
                     "Placar acumulado do modelo ativo: Rede neural \(score.netWins) · Regra fixa \(score.ruleWins) · Empates \(score.ties)"
                 )
-                .studioMono(size: 11)
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioSubtle)
             }
         }
@@ -174,27 +181,45 @@ public struct AbTestPanelView: View {
         let resolved = store.api.resolveURL(clip.audioUrl)?.absoluteString ?? clip.audioUrl
         let isPlayingClip = store.audioEngine.playing && store.playingUrl == resolved
 
-        Button {
-            if isPlayingClip {
-                store.audioEngine.pause()
-            } else {
-                if slot == .a { heardA = true }
-                if slot == .b { heardB = true }
-                store.playAbClip(slot: slot, clip: clip, transitionIndex: index)
+        if heard {
+            Button {
+                toggleClipPlayback(slot: slot, clip: clip, isPlayingClip: isPlayingClip)
+            } label: {
+                clipButtonLabel(slot: slot, label: label, heard: true, isPlayingClip: isPlayingClip)
             }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isPlayingClip ? "pause.fill" : "play.fill")
-                Text(isPlayingClip ? "Pausar \(slot == .a ? "A" : "B")" : label)
-                if heard {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.studioOK)
-                }
+            .buttonStyle(.bordered)
+        } else {
+            Button {
+                toggleClipPlayback(slot: slot, clip: clip, isPlayingClip: isPlayingClip)
+            } label: {
+                clipButtonLabel(slot: slot, label: label, heard: false, isPlayingClip: isPlayingClip)
             }
-            .frame(maxWidth: .infinity)
+            .buttonStyle(.borderedProminent)
         }
-        .buttonStyle(StudioButtonStyle(variant: heard ? .secondary : .primary, size: .md))
+    }
+
+    @ViewBuilder
+    private func clipButtonLabel(slot: AbVoteChoice, label: String, heard: Bool, isPlayingClip: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: isPlayingClip ? "pause.fill" : "play.fill")
+            Text(isPlayingClip ? "Pausar \(slot == .a ? "A" : "B")" : label)
+            if heard {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.studioOK)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func toggleClipPlayback(slot: AbVoteChoice, clip: AbTestClip, isPlayingClip: Bool) {
+        if isPlayingClip {
+            store.audioEngine.pause()
+        } else {
+            if slot == .a { heardA = true }
+            if slot == .b { heardB = true }
+            store.playAbClip(slot: slot, clip: clip, transitionIndex: index)
+        }
     }
 
     private func prepareComparison() async {

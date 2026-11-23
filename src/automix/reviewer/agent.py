@@ -178,10 +178,11 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
      mova `cue_out`/`cue_in` via `inspect_transition_window`.
    - `HARMONIC_CLASH`: teste `pitch_shift_semitones` ±1 semitom (considere `recommended_pitch_shift_b`, nunca
      exceda ±1st), OU reduza para 8 batidas com `echo_out`, `filter_sweep`, `drop_swap`, `vinyl_brake_cut`,
-     `backspin_cut` ou `riser_drop_swap`, OU considere `reorder_setlist` (se habilitado).
+     `backspin_cut`, `riser_drop_swap`, `loop_out_blend` ou `stem_mode="drum_swap"`,
+     OU considere `reorder_setlist` (se habilitado).
    - `TEMPO_RAMP_MISMATCH` / `BPM_JUMP_LARGE`: nunca use `constant` se BPM variar > 0.8% (use `s_curve` >= 12B ou
      `linear` < 12B); em saltos > 8%, reduza para 8 batidas com `echo_out`, `vinyl_brake_cut`, `filter_sweep`,
-     `backspin_cut`, `drop_swap` ou `riser_drop_swap`, ou reordene.
+     `backspin_cut`, `drop_swap`, `riser_drop_swap`, `loop_out_blend` ou `drum_swap`, ou reordene.
    - `CUE_IN_NOT_BAR_ALIGNED` / `CUE_OUT_NOT_BAR_ALIGNED`: alinhe cues aos downbeats / frases (`beats_per_bar`) usando
      `inspect_track_structure`.
    - `PITCH_SHIFT_EXCESSIVE`: traga `pitch_shift_semitones` para `-1`, `0` ou `+1`.
@@ -189,25 +190,31 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
      transições adjacentes.
    - `FX_OUT_OF_BOUNDS` / `LOOP_OUT_OF_BOUNDS`: reposicione dentro de `[0..beats]` (transição) ou
      `[solo_start_beat..solo_end_beat]` (faixa), ou limpe com `clear_*`.
-   - `STYLE_FX_MISMATCH`: mantenha as 6 invariantes estilo ↔ FX/loop/stems:
+   - `STYLE_FX_MISMATCH`: mantenha as invariantes estilo ↔ FX/loop/stems:
      `echo_out` exige `fx_out` `echo_out`/`spiral_echo`; `vinyl_brake_cut` exige `vinyl_brake`;
      `backspin_cut` exige `backspin`; `riser_drop_swap` exige `noise_riser`/`beat_repeat`/`slip_roll`/`filter_sweep`;
-     `loop_out_blend` exige `loop_a` ou `loop_b` (ou mude para `bass_swap`);
+     `filter_sweep` usa `fx_out="filter_sweep"`; `loop_out_blend` exige `loop_a` ou `loop_b` (ou mude para `bass_swap`);
      `stem_vocal_bridge` exige `use_stems=True`.
    - `MISSING_DDSP_CURVES` / `DDSP_UNDERPERFORMING` / `LOUDNESS_CONTINUITY_DIP`: re-otimize DDSP (140–200 passos),
      ajuste `style` ou escolha janela melhor com `inspect_transition_window`.
    - `ENERGY_ARC_MISMATCH` / `REPETITIVE_STYLES`: se `allow_reorder=True` e aderência ao arco estiver baixa, avalie
-     `reorder_setlist`; com 3+ transições idênticas, considere variar estilos (`filter_sweep`, `echo_out`, `eq_blend`,
-     `loop_out_blend`, `riser_drop_swap`) quando fizer sentido musical.
+     `reorder_setlist`; se a entropia de estilos/arquétipos estiver baixa, varie estilos (`filter_sweep`, `echo_out`,
+     `eq_blend`, `loop_out_blend`, `riser_drop_swap`, `drop_swap`, `drum_swap`) quando fizer sentido musical.
 3. **Verifique o impacto de CADA mudança**:
    - Toda ferramenta de edição retorna `overall_score_before` vs `overall_score_after` e métricas antes/depois.
    - Se uma edição PIORAR o score ou as métricas sem ganho musical claro (e não for exigência explícita do usuário),
      chame `revert_last_change` imediatamente!
-4. **Auditoria física DSP (quando `audit_transition_audio` estiver habilitada)**:
+4. **Auditoria física DSP consciente do arquétipo (quando `audit_transition_audio` estiver habilitada)**:
    - Em transições sensíveis (salto de BPM, clash harmônico/vocal, `ddsp_improvement_pct` baixo ou pós-ajuste crítico),
-     chame `audit_transition_audio` e confirme metas físicas saudáveis:
-     `loudness_dip_db >= -2.8`, `loudness_surge_db <= +2.5`, `low_band_surge_db <= +2.2` (<250 Hz),
-     `true_peak_db <= -0.2`, `a_seam_coherence >= 0.72` e `b_seam_coherence >= 0.72`.
+     chame `audit_transition_audio` e confirme metas físicas saudáveis diferenciando o estilo:
+     - **Blends contínuos** (`bass_swap`, `eq_blend`, `filter_sweep`, `loop_out_blend`, `stem_vocal_bridge`):
+       continuidade Short-Term (3.0 s) `>= -3.5 dB` sem queda sustentada, `loudness_surge_db <= +2.5`,
+       `low_band_surge_db <= +2.2` (<250 Hz), `true_peak_db <= -0.2`,
+       `a_seam_coherence >= 0.72` e `b_seam_coherence >= 0.72`.
+     - **Transições de drop e corte** (`drop_swap`, `riser_drop_swap`, `vinyl_brake_cut`, `backspin_cut`,
+       `echo_out`): **tolere respiros pré-drop Momentary (400 ms)** até `-9.0 dB` antes do downbeat do drop
+       (NÃO os rejeite como erro!); exija apenas ausência de vazamento pós-stop, ausência de choque
+       dual-vocal > 2.0 s, ausência de truncamento vocal em bordas de loop e `low_band_surge_db <= +2.2`.
 5. **Economia de turnos e não-intervenção**:
    - Se o set já estiver impecável (score >= 90, zero críticos, zero warnings relevantes) e não houver instruções
      pendentes do usuário, NÃO faça mudanças desnecessárias apenas por fazer — aprove diretamente.

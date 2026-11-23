@@ -49,7 +49,7 @@ public struct TrainerView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                headerSection
+                summaryHeader
 
                 HStack(alignment: .top, spacing: 20) {
                     configPanel
@@ -72,6 +72,7 @@ public struct TrainerView: View {
             .frame(maxWidth: 1180)
             .frame(maxWidth: .infinity, alignment: .center)
         }
+        .studioScrollEdgeEffect()
         .background(Color.studioBase)
         .onAppear {
             syncSelectedTracks()
@@ -81,72 +82,65 @@ public struct TrainerView: View {
         }
     }
 
-    // MARK: - Cabeçalho
+    // MARK: - Cabeçalho Compacto
 
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("POLICY NETWORK")
-                .studioMono(size: 10, weight: .bold)
-                .tracking(1.4)
-                .foregroundStyle(Color.studioFX)
-            Text("Modelo de IA")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(Color.studioFG)
-            Text("Opcional. O AutoMix já funciona sem treino. Treinar ensina o modelo a escolher transições a partir das suas músicas, e o modelo treinado pode ser usado ao criar o mix.")
-                .font(.system(size: 13))
-                .foregroundStyle(Color.studioMuted)
-                .frame(maxWidth: 740, alignment: .leading)
-        }
+    private var summaryHeader: some View {
+        Text("Opcional. O AutoMix já funciona sem treino. Treinar ensina o modelo a escolher transições a partir das suas músicas, e o modelo treinado pode ser usado ao criar o mix.")
+            .font(.subheadline)
+            .foregroundStyle(Color.studioMuted)
+            .frame(maxWidth: 760, alignment: .leading)
     }
 
     // MARK: - Painel Esquerdo: Configuração de Treino
 
     private var configPanel: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Treinar")
-                .font(.system(size: 16, weight: .semibold))
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Configuração do treino")
+                .font(.headline)
                 .foregroundStyle(Color.studioFG)
 
             VStack(alignment: .leading, spacing: 6) {
                 fieldLabel("Rodadas de treino", value: "\(Int(epochs.rounded()))")
                 Slider(value: $epochs, in: 6...80, step: 2)
-                    .tint(.studioAccent)
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 fieldLabel("Exemplos de transição", value: "\(Int(nPairs.rounded()))")
                 Slider(value: $nPairs, in: 64...512, step: 32)
-                    .tint(.studioAccent)
                 Text("Mais exemplos e rodadas = melhor resultado, treino mais demorado.")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
 
             trainingDataSummaryBox
+
+            Divider()
 
             // Seleção opcional de músicas
             DisclosureGroup(isExpanded: $showTrackSubset) {
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Usar subconjunto específico de músicas", isOn: $useCustomSubset)
                         .toggleStyle(.switch)
-                        .font(.system(size: 12.5))
+                        .font(.subheadline)
 
                     if useCustomSubset {
                         HStack(spacing: 8) {
                             Button("Todas") {
                                 selectedTrackIds = Set(store.tracks.map(\.trackId))
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
 
                             Button("Nenhuma") {
                                 selectedTrackIds = []
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
 
                             Spacer()
 
                             Text("\(selectedTrackIds.count)/\(store.tracks.count)")
-                                .studioMono(size: 11)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioMuted)
                         }
 
@@ -165,12 +159,12 @@ public struct TrainerView: View {
                                             Image(systemName: checked ? "checkmark.square.fill" : "square")
                                                 .foregroundStyle(checked ? Color.studioAccent : Color.studioSubtle)
                                             Text(track.name)
-                                                .font(.system(size: 12))
+                                                .font(.callout)
                                                 .foregroundStyle(Color.studioFG)
                                                 .lineLimit(1)
                                             Spacer()
                                             Text(track.key)
-                                                .studioMono(size: 10.5)
+                                                .studioNumericFont(.caption2)
                                                 .foregroundStyle(Color.studioMuted)
                                         }
                                         .contentShape(Rectangle())
@@ -187,27 +181,26 @@ public struct TrainerView: View {
             } label: {
                 HStack {
                     Text("Músicas do treino")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.studioMuted)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.studioFG)
                     Spacer()
                     Text(useCustomSubset ? "\(selectedTrackIds.count) selecionadas" : "Todas (\(store.tracks.count))")
-                        .studioMono(size: 11)
+                        .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioSubtle)
                 }
             }
-            .tint(.studioMuted)
 
-            Divider().overlay(Color.studioLine)
+            Divider()
 
             DisclosureGroup(isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 14) {
                     Toggle(isOn: $useReviewed) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Aprender com as revisões da IA")
-                                .font(.system(size: 13))
+                                .font(.subheadline)
                                 .foregroundStyle(Color.studioFG)
                             Text("As transições aprovadas nas revisões contam mais que os exemplos sorteados.")
-                                .font(.system(size: 11))
+                                .font(.caption)
                                 .foregroundStyle(Color.studioSubtle)
                         }
                     }
@@ -216,10 +209,10 @@ public struct TrainerView: View {
                     Toggle(isOn: $includeForced) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Incluir trocas que só seguiram a conferência")
-                                .font(.system(size: 13))
+                                .font(.subheadline)
                                 .foregroundStyle(Color.studioFG)
                             Text("Quando a conferência aponta um problema, a IA segue uma regra pronta. Essas trocas repetem a regra, por isso ficam de fora por padrão.")
-                                .font(.system(size: 11))
+                                .font(.caption)
                                 .foregroundStyle(Color.studioSubtle)
                         }
                     }
@@ -229,102 +222,118 @@ public struct TrainerView: View {
                     VStack(alignment: .leading, spacing: 5) {
                         fieldLabel("Nome do arquivo", value: nil)
                         TextField("automix_policy.pt", text: $outputName)
-                            .textFieldStyle(.plain)
-                            .studioMono(size: 12)
-                            .foregroundStyle(Color.studioFG)
-                            .studioFieldChrome()
+                            .textFieldStyle(.roundedBorder)
+                            .studioNumericFont(.callout)
                     }
 
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel("Lote", value: nil)
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Tamanho do lote")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.studioMuted)
+                            Spacer()
                             Picker("Lote", selection: $batchSize) {
                                 Text("16").tag(16)
                                 Text("32").tag(32)
                                 Text("64").tag(64)
                             }
                             .labelsHidden()
+                            .frame(width: 110)
                         }
-                        .frame(maxWidth: .infinity)
 
-                        VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel("Taxa (LR)", value: nil)
+                        HStack {
+                            Text("Taxa de aprendizado")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.studioMuted)
+                            Spacer()
                             Picker("Taxa", selection: $lr) {
                                 Text("1e-3").tag(0.001)
                                 Text("2e-3").tag(0.002)
                                 Text("5e-3").tag(0.005)
                             }
                             .labelsHidden()
+                            .frame(width: 110)
                         }
-                        .frame(maxWidth: .infinity)
 
-                        VStack(alignment: .leading, spacing: 5) {
-                            fieldLabel("Processador", value: nil)
+                        HStack {
+                            Text("Processador")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.studioMuted)
+                            Spacer()
                             Picker("Processador", selection: $device) {
                                 Text("Auto (\(deviceDefault.uppercased()))").tag("auto")
                                 Text("GPU Apple (MPS)").tag("mps")
                                 Text("CPU").tag("cpu")
                             }
                             .labelsHidden()
+                            .frame(width: 150)
                         }
-                        .frame(maxWidth: .infinity)
                     }
                 }
                 .padding(.top, 10)
             } label: {
                 Text("Avançado")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.studioFG)
             }
-            .tint(.studioMuted)
+
+            Divider()
 
             // Botão iniciar treino + barra de progresso
             VStack(spacing: 8) {
                 Button {
                     Task { await startTraining() }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         if store.isTraining {
-                            ProgressView().controlSize(.small)
+                            ProgressView()
+                                .controlSize(.small)
                         } else {
                             Image(systemName: "play.fill")
                         }
                         Text(
                             store.isTraining
                                 ? "Treinando… \(Int((trainProgress * 100).rounded()))%"
-                                : "Treinar com \(selectedTrackCount) \(selectedTrackCount == 1 ? "música" : "músicas")"
+                                : "Treinar Modelo"
                         )
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
                 .disabled(store.isTraining || selectedTrackCount == 0 || outputName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 if store.isTraining {
                     VStack(alignment: .leading, spacing: 6) {
                         ProgressView(value: trainProgress)
-                            .tint(.studioAccent)
                         HStack {
                             Text(trainMessage)
-                                .font(.system(size: 11.5))
+                                .font(.caption)
                                 .foregroundStyle(Color.studioMuted)
                                 .lineLimit(2)
                             Spacer()
                             Button("Cancelar") {
                                 Task { await store.cancelActiveJob() }
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .tint(Color.studioBad)
                         }
                     }
                 } else if store.tracks.isEmpty {
                     Text("Adicione músicas primeiro.")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
                         .frame(maxWidth: .infinity, alignment: .center)
                 } else if useCustomSubset && selectedTrackIds.isEmpty {
                     Text("Selecione pelo menos 1 música para treinar.")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioWarn)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                } else {
+                    Text("\(selectedTrackCount) \(selectedTrackCount == 1 ? "música selecionada" : "músicas selecionadas")")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioSubtle)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
@@ -343,7 +352,7 @@ public struct TrainerView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Revisões da IA")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 if reviewed > 0 {
@@ -353,7 +362,7 @@ public struct TrainerView: View {
 
             if reviewed == 0 {
                 Text("Quando a IA revisa um mix, as transições aprovadas viram exemplos para o modelo. Nenhuma ainda.")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
             } else if useReviewed {
                 Text(
@@ -365,10 +374,10 @@ public struct TrainerView: View {
                             : " \(plural(forced, "troca que só seguiu", "trocas que só seguiram")) uma regra da conferência \(forced == 1 ? "fica" : "ficam") de fora (veja Avançado).")
                         : "")
                 )
-                .font(.system(size: 11.5))
+                .font(.caption)
                 .foregroundStyle(Color.studioMuted)
 
-                HStack(spacing: 6) {
+                TrainerTagFlowLayout(spacing: 6) {
                     BadgePill("\(reviewed) revisadas", color: .studioFX)
                     BadgePill("\(td.styleChanged) estilo trocado", color: .studioAccent)
                     BadgePill("\(free) livres", color: .studioOK)
@@ -380,10 +389,10 @@ public struct TrainerView: View {
                 .padding(.top, 2)
             } else {
                 Text("\(plural(reviewed, "transição guardada", "transições guardadas")), fora deste treino (veja Avançado).")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
 
-                HStack(spacing: 6) {
+                TrainerTagFlowLayout(spacing: 6) {
                     BadgePill("\(reviewed) revisadas", color: .studioSubtle)
                     BadgePill("\(td.styleChanged) estilo trocado", color: .studioSubtle)
                     BadgePill("\(free) livres", color: .studioSubtle)
@@ -394,7 +403,7 @@ public struct TrainerView: View {
             }
         }
         .padding(12)
-        .studioWell()
+        .studioCard(cornerRadius: 10)
     }
 
     // MARK: - Gráfico de Evolução (Swift Charts)
@@ -413,7 +422,7 @@ public struct TrainerView: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 12) {
                 Text("Evolução do treino")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
 
                 Spacer()
@@ -422,11 +431,11 @@ public struct TrainerView: View {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 1).fill(Color.studioFX).frame(width: 12, height: 2.5)
                         Text("Erro (menor é melhor)")
-                            .font(.system(size: 11.5))
+                            .font(.caption)
                             .foregroundStyle(Color.studioMuted)
                         if let latest {
                             Text(String(format: "%.3f", latest.loss))
-                                .studioMono(size: 12, weight: .semibold)
+                                .studioNumericFont(.caption, weight: .semibold)
                                 .foregroundStyle(Color.studioFG)
                         }
                     }
@@ -434,11 +443,11 @@ public struct TrainerView: View {
                     HStack(spacing: 5) {
                         RoundedRectangle(cornerRadius: 1).fill(Color.studioOK).frame(width: 12, height: 2.5)
                         Text("Acerto de estilo")
-                            .font(.system(size: 11.5))
+                            .font(.caption)
                             .foregroundStyle(Color.studioMuted)
                         if let latest {
                             Text(String(format: "%.0f%%", latest.accuracy))
-                                .studioMono(size: 12, weight: .semibold)
+                                .studioNumericFont(.caption, weight: .semibold)
                                 .foregroundStyle(Color.studioFG)
                         }
                     }
@@ -448,10 +457,10 @@ public struct TrainerView: View {
             if history.isEmpty {
                 VStack(spacing: 8) {
                     Image(systemName: "brain.head.profile")
-                        .font(.system(size: 24))
+                        .font(.title2)
                         .foregroundStyle(Color.studioSubtle)
                     Text("O gráfico aparece aqui durante o treino.")
-                        .font(.system(size: 13))
+                        .font(.subheadline)
                         .foregroundStyle(Color.studioMuted)
                 }
                 .frame(maxWidth: .infinity)
@@ -502,35 +511,42 @@ public struct TrainerView: View {
                     .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                     .annotation(position: .top, alignment: .center) {
                         Text("Melhor #\(bestEpoch)")
-                            .studioMono(size: 9.5, weight: .bold)
+                            .studioNumericFont(.caption2, weight: .bold)
                             .foregroundStyle(Color.studioCue)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.studioWell))
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.studioRaised)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.studioLine, lineWidth: 1)
+                            )
                     }
             }
         }
         .chartXScale(domain: 1...maxEpoch)
         .chartYScale(domain: 0...100)
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 6)) { value in
+            AxisMarks(values: .automatic(desiredCount: 6)) { _ in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6))
-                    .foregroundStyle(Color.white.opacity(0.06))
+                    .foregroundStyle(Color.studioLine)
                 AxisValueLabel()
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.caption2.monospaced())
                     .foregroundStyle(Color.studioSubtle)
             }
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: [0, 25, 50, 75, 100]) { value in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6))
-                    .foregroundStyle(Color.white.opacity(0.06))
+                    .foregroundStyle(Color.studioLine)
                 AxisValueLabel {
                     if let pct = value.as(Double.self) {
                         let lossVal = minLoss + (pct / 100.0) * lossSpan
                         Text(String(format: "%.2f", lossVal))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Color.studioFX.opacity(0.85))
+                            .studioNumericFont(.caption2)
+                            .foregroundStyle(Color.studioFX)
                     }
                 }
             }
@@ -538,8 +554,8 @@ public struct TrainerView: View {
                 AxisValueLabel {
                     if let pct = value.as(Double.self) {
                         Text("\(Int(pct.rounded()))%")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(Color.studioOK.opacity(0.85))
+                            .studioNumericFont(.caption2)
+                            .foregroundStyle(Color.studioOK)
                     }
                 }
             }
@@ -552,7 +568,7 @@ public struct TrainerView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("Último treino")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 if let bestEpoch = report.bestEpoch {
@@ -568,7 +584,7 @@ public struct TrainerView: View {
 
             if let netAgree = report.reviewedValNetAgreement, let ruleAgree = report.reviewedValRuleAgreement {
                 Text("Em \(plural(report.reviewedValExamples, "transição revisada", "transições revisadas")) de \(plural(report.reviewedValPairs, "par de músicas", "pares de músicas")), cada par testado sem ter entrado no treino, quantas vezes cada um escolheu o mesmo estilo que a IA:")
-                    .font(.system(size: 13))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
 
                 HStack(spacing: 12) {
@@ -597,43 +613,43 @@ public struct TrainerView: View {
                 }
 
                 Text("Com poucas revisões a margem é larga, a IA segue as regras do próprio sistema e o ponto de parada foi escolhido nesses mesmos grupos (o que deixa essa taxa um pouco otimista). Para decidir se usa o modelo, compare às cegas na tela de cada transição.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color.studioFG.opacity(0.9))
+                    .font(.caption)
+                    .foregroundStyle(Color.studioMuted)
             } else if report.reviewedExamples > 0 {
                 Text("Aprendeu com \(plural(report.reviewedExamples, "transição revisada", "transições revisadas")) pela IA, todas do mesmo par de músicas. Com revisões de pelo menos 2 pares diferentes, aparece aqui quanto o modelo concorda com a IA em pares que não viu no treino.")
-                    .font(.system(size: 13))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
             } else {
                 Text("Treinado só com exemplos sorteados das suas músicas, então o modelo aprende a imitar a regra fixa. Revise mixes com a IA para ele aprender além dela.")
-                    .font(.system(size: 13))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
             }
 
-            Divider().overlay(Color.studioLine)
+            Divider()
 
             // Detalhes técnicos do treino (épocas, seleção, valStyleAccuracy, loss)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 14) {
                     Text(String(format: "Loss: %.3f → %.3f", report.initialLoss, report.finalLoss))
-                        .studioMono(size: 11.5)
+                        .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioMuted)
 
                     if let valAcc = report.valStyleAccuracy {
                         Text("Imitação da regra (fora do treino): \(Int(valAcc.rounded()))%")
-                            .studioMono(size: 11.5)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioMuted)
                     }
                 }
 
                 if let maxEpochs = report.maxEpochs, let sel = report.epochSelection, sel != .none {
                     Text("Rodadas usadas: \(report.epochs) de \(maxEpochs), escolhidas pelo menor erro \(sel == .reviewed ? "nas transições revisadas de teste" : "nos exemplos de teste").")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
                 }
 
                 if let excluded = report.reviewedForcedExcluded, excluded > 0 {
                     Text("\(plural(excluded, "troca que só seguiu", "trocas que só seguiram")) uma regra da conferência \(excluded == 1 ? "ficou" : "ficaram") fora deste treino.")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
                 }
             }
@@ -645,34 +661,34 @@ public struct TrainerView: View {
     private func agreementCard(title: String, agreement: Double, ci: [Double]?, valueColor: Color) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(.system(size: 12))
+                .font(.caption)
                 .foregroundStyle(Color.studioMuted)
             Text("\(Int(agreement.rounded()))%")
-                .studioMono(size: 24, weight: .semibold)
+                .studioNumericFont(.title2, weight: .semibold)
                 .foregroundStyle(valueColor)
             if let ci, ci.count >= 2 {
                 Text("IC 95% Clopper-Pearson: entre \(Int(ci[0].rounded()))% e \(Int(ci[1].rounded()))%")
-                    .studioMono(size: 11)
+                    .studioNumericFont(.caption2)
                     .foregroundStyle(Color.studioSubtle)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .studioWell()
+        .studioCard(cornerRadius: 10)
     }
 
     private func confusionPill(_ label: String, count: Int, color: Color) -> some View {
         HStack(spacing: 5) {
             Text(label)
-                .font(.system(size: 11))
+                .font(.caption)
                 .foregroundStyle(Color.studioMuted)
             Text("\(count)")
-                .studioMono(size: 11.5, weight: .bold)
+                .studioNumericFont(.caption, weight: .bold)
                 .foregroundStyle(color)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .studioWell(cornerRadius: 6)
+        .studioCard(cornerRadius: 6)
     }
 
     // MARK: - Placar de Testes de Escuta às Cegas
@@ -682,7 +698,7 @@ public struct TrainerView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             Text("Testes de escuta às cegas (A/B)")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.headline)
                 .foregroundStyle(Color.studioFG)
 
             if let listening, listening.all.total > 0 || (listening.model?.total ?? 0) > 0 {
@@ -694,7 +710,7 @@ public struct TrainerView: View {
                 }
             } else {
                 Text("Nenhum voto registrado ainda. Compare transições às cegas na aba Mix para avaliar o modelo contra a regra fixa.")
-                    .font(.system(size: 12.5))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             }
         }
@@ -706,7 +722,7 @@ public struct TrainerView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
                 Spacer()
                 BadgePill("\(score.total) votos", color: .studioAccent)
@@ -720,16 +736,16 @@ public struct TrainerView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .studioWell()
+        .studioCard(cornerRadius: 10)
     }
 
     private func scoreColumn(label: String, value: Int, color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 11))
+                .font(.caption)
                 .foregroundStyle(Color.studioSubtle)
             Text("\(value)")
-                .studioMono(size: 18, weight: .semibold)
+                .studioNumericFont(.title3, weight: .semibold)
                 .foregroundStyle(color)
         }
     }
@@ -743,7 +759,7 @@ public struct TrainerView: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Text("Modelos salvos")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
 
                 Spacer()
@@ -753,13 +769,15 @@ public struct TrainerView: View {
                 } label: {
                     Label("Procurar modelo (.pt)…", systemImage: "folder")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
 
                 if activePath != nil {
                     Button("Voltar ao padrão") {
                         Task { await store.selectActiveModel(nil) }
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
                 }
             }
 
@@ -767,10 +785,10 @@ public struct TrainerView: View {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(URL(fileURLWithPath: extPath).lastPathComponent)
-                            .studioMono(size: 13, weight: .medium)
+                            .studioNumericFont(.callout, weight: .medium)
                             .foregroundStyle(Color.studioFG)
                         Text(extPath)
-                            .studioMono(size: 11)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioSubtle)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -779,12 +797,12 @@ public struct TrainerView: View {
                     BadgePill("Externo · Em uso", color: .studioOK, icon: "checkmark.circle.fill")
                 }
                 .padding(10)
-                .studioWell()
+                .studioCard(cornerRadius: 10)
             }
 
             if store.models.isEmpty {
                 Text("Nenhum modelo treinado ainda.")
-                    .font(.system(size: 13))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             } else {
                 VStack(spacing: 0) {
@@ -794,34 +812,29 @@ public struct TrainerView: View {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(model.name)
-                                    .studioMono(size: 13, weight: .medium)
+                                    .studioNumericFont(.callout, weight: .medium)
                                     .foregroundStyle(Color.studioFG)
                                     .lineLimit(1)
                                 Text(String(format: "%.0f KB", model.sizeKb))
-                                    .studioMono(size: 11)
+                                    .studioNumericFont(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
                             if isActive {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 13))
-                                    Text("Em uso")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .foregroundStyle(Color.studioOK)
+                                BadgePill("Em uso", color: .studioOK, icon: "checkmark.circle.fill")
                             } else {
                                 Button("Usar este") {
                                     Task { await store.selectActiveModel(model.path) }
                                 }
-                                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
                         }
                         .padding(.vertical, 9)
 
                         if idx < store.models.count - 1 {
-                            Divider().overlay(Color.studioLine)
+                            Divider()
                         }
                     }
                 }
@@ -836,12 +849,12 @@ public struct TrainerView: View {
     private func fieldLabel(_ title: String, value: String?) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color.studioMuted)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Color.studioFG)
             Spacer()
             if let value {
                 Text(value)
-                    .studioMono(size: 12, weight: .semibold)
+                    .studioNumericFont(.callout, weight: .semibold)
                     .foregroundStyle(Color.studioFG)
             }
         }
@@ -901,5 +914,49 @@ public struct TrainerView: View {
     private func pickExternalModel() async {
         guard let path = await NativeDialogs.pickModelFile() else { return }
         await store.selectActiveModel(path)
+    }
+}
+
+private struct TrainerTagFlowLayout: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            totalWidth = max(totalWidth, x + size.width)
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
+
+        return CGSize(width: min(maxWidth, totalWidth), height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            rowHeight = max(rowHeight, size.height)
+            x += size.width + spacing
+        }
     }
 }

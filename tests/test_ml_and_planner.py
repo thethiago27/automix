@@ -16,7 +16,19 @@ from automix.ml import (
     optimize_transition_ddsp,
     train_policy_net,
 )
-from automix.planner import AutoMixPlanner, PlanOptions, select_internal_cuts, sequence_tracks
+from automix.planner import (
+    AutoMixPlanner,
+    CuePairDecision,
+    PlanOptions,
+    choose_transition_length,
+    find_best_loop_in,
+    find_best_loop_out,
+    select_cue_pair,
+    select_internal_cuts,
+    sequence_tracks,
+    transition_edge_score,
+)
+from automix.planner.sequencer import target_energy_curve
 
 
 def _make_track(
@@ -244,3 +256,195 @@ def test_smart_dj_planner_modes_loops_cuts_and_new_styles(tmp_path) -> None:
     st_leg, probs_leg, _ = loaded_legacy.predict(ctx)
     assert st_leg in probs_leg
     assert len(probs_leg) == 7
+
+
+def _make_structured_long_track(
+    file: str,
+    bpm: float,
+    camelot: str,
+    energy: float,
+    *,
+    n_beats: int = 224,
+    drop_at: int = 64,
+    second_drop: int = 144,
+    intro_energy: float = 0.25,
+    intro_perc: float = 0.22,
+    vocal_in_mid: float = 0.05,
+) -> TrackAnalysis:
+    tr = _make_track(file, bpm, camelot, energy, n_beats=n_beats)
+    rms = np.full(n_beats, energy * 0.45, dtype=np.float32)
+    low_db = np.full(n_beats, -16.0, dtype=np.float32)
+    perc = np.full(n_beats, 0.45, dtype=np.float32)
+    voc = np.full(n_beats, 0.04, dtype=np.float32)
+
+    # Intro -> Buildup -> Drop 1 -> Breakdown -> Drop 2 -> Outro
+    rms[: drop_at - 16] = energy * intro_energy
+    perc[: drop_at - 16] = intro_perc
+    rms[drop_at - 16 : drop_at] = np.linspace(energy * 0.45, energy * 0.90, 16)
+    low_db[drop_at - 16 : drop_at] = -18.0
+    rms[drop_at : drop_at + 40] = energy * 1.15
+    low_db[drop_at : drop_at + 40] = -4.0
+    perc[drop_at : drop_at + 40] = 0.65
+
+    rms[drop_at + 40 : second_drop - 16] = energy * 0.30
+    perc[drop_at + 40 : second_drop - 16] = 0.20
+    voc[drop_at + 12 : drop_at + 28] = vocal_in_mid
+
+    rms[second_drop - 16 : second_drop] = np.linspace(energy * 0.40, energy * 0.90, 16)
+    rms[second_drop : second_drop + 40] = energy * 1.10
+    low_db[second_drop : second_drop + 40] = -4.5
+    perc[second_drop : second_drop + 40] = 0.62
+
+    rms[second_drop + 40 :] = energy * 0.45
+    perc[second_drop + 40 :] = 0.72
+
+    prof = BeatSpectralProfile(
+        rms=rms,
+        low_db=low_db,
+        mid_db=tr.profile.mid_db,
+        high_db=tr.profile.high_db,
+        peak=tr.profile.peak,
+        centroid=tr.profile.centroid,
+        flatness=tr.profile.flatness,
+        percussive_ratio=perc,
+        vocal_activity=voc,
+        chroma=tr.profile.chroma,
+        mfcc=tr.profile.mfcc,
+    )
+    secs = (
+        Section(0, drop_at - 16, "intro", float(np.mean(rms[: drop_at - 16]))),
+        Section(drop_at - 16, drop_at, "buildup", float(np.mean(rms[drop_at - 16 : drop_at]))),
+        Section(drop_at, drop_at + 40, "drop", float(np.mean(rms[drop_at : drop_at + 40]))),
+        Section(drop_at + 40, second_drop - 16, "breakdown", float(np.mean(rms[drop_at + 40 : second_drop - 16]))),
+        Section(second_drop - 16, second_drop, "buildup", float(np.mean(rms[second_drop - 16 : second_drop]))),
+        Section(second_drop, second_drop + 40, "drop", float(np.mean(rms[second_drop : second_drop + 40]))),
+        Section(second_drop + 40, n_beats, "outro", float(np.mean(rms[second_drop + 40 :]))),
+    )
+    loops = find_loop_candidates(prof, secs, tr.grid)
+    hls = find_highlights(prof, secs, tr.grid, drop_beat=drop_at)
+    return TrackAnalysis(
+        file=file,
+        grid=tr.grid,
+        duration=tr.duration,
+        key=tr.key,
+        key_confidence=0.92,
+        lufs=-10.0,
+        true_peak_db=-0.5,
+        profile=prof,
+        sections=secs,
+        drop=drop_at,
+        risers=((drop_at - 16, drop_at), (second_drop - 16, second_drop)),
+        cue_in_candidates=(0, 16, drop_at - 16),
+        cue_out_candidates=(drop_at + 40, second_drop + 40, n_beats - 16),
+        loop_candidates=loops,
+        highlights=hls,
+        embedding=tr.embedding,
+    )
+
+
+def test_transition_lengths_archetypes_drop_sustain_and_sequencer_wave() -> None:
+    a = _make_structured_long_track("long_a.wav", 124.0, "8A", 0.55, n_beats=224)
+    b = _make_structured_long_track("long_b.wav", 124.5, "8A", 0.65, n_beats=224)
+    c_fast = _make_structured_long_track("fast_c.wav", 150.0, "3B", 0.80, n_beats=224)
+
+    # 1. Desbloqueia 32/64 batidas em club/full e 4/8 batidas para drop_x_drop / cortes extremos
+    assert choose_transition_length(a, b, camelot_score=1.0, mix_mode="club") in (32, 64)
+    assert choose_transition_length(a, b, camelot_score=1.0, mix_mode="full") == 64
+    assert choose_transition_length(a, c_fast, camelot_score=0.35, mix_mode="club", creativity="festival") == 4
+    assert choose_transition_length(
+        a, b, camelot_score=0.50, mix_mode="club", creativity="festival", archetype="drop_x_drop",
+    ) == 4
+
+    # 2. CuePairDecision mantém retrocompatibilidade e avalia arquétipos + entrega exata de drop + Turrell sustain
+    legacy_dec = CuePairDecision(100, 16, 16, 0.0, 0.1, 0.1, 0.9)
+    assert legacy_dec.archetype == "outro_intro"
+
+    dec_ab = select_cue_pair(a, b, camelot_score=1.0, mix_mode="club", creativity="festival")
+    assert dec_ab.archetype in ("drop_outro_x_buildup_drop", "drop_x_drop", "drop_x_intro_buildup", "outro_x_intro")
+    if dec_ab.archetype == "drop_outro_x_buildup_drop":
+        assert min(abs((dec_ab.cue_in_b + dec_ab.transition_beats) - d) for d in (64, 144)) <= 1
+    # Turrell (2025): se A tiver drop em 64, não pode sair antes de 64 + 32 = 96
+    dec_sustain = select_cue_pair(
+        a, b, camelot_score=0.95, min_cue_in_a=48, requested_beats=16,
+        mix_mode="festival", creativity="festival", min_drop_sustain_until=96,
+    )
+    assert dec_sustain.cue_out_a >= 96
+
+    # 3. Sequenciador não penaliza energia ascendente e target_energy_curve produz ondas macro
+    low_t = _make_track("lo.wav", 124.0, "8A", 0.35)
+    high_t = _make_track("hi.wav", 124.0, "8A", 0.70)
+    assert transition_edge_score(low_t, high_t) >= transition_edge_score(high_t, low_t)
+    wave = target_energy_curve(8, "club_peak")
+    assert float(np.ptp(wave)) > 0.18
+
+
+def test_loop_modes_loop_in_dual_loop_creativity_diversity_and_drum_swap(tmp_path) -> None:
+    # Faixas com intro real mais suave (e_win ~ 0.12, perc_win ~ 0.22) e contraste tonal
+    a = _make_structured_long_track("s1.wav", 124.0, "8A", 0.55, n_beats=192, intro_energy=0.28, intro_perc=0.22)
+    b = _make_structured_long_track("s2.wav", 124.5, "3B", 0.65, n_beats=192, intro_energy=0.28, intro_perc=0.22)
+    c = _make_structured_long_track("s3.wav", 125.0, "8A", 0.70, n_beats=192, intro_energy=0.30, intro_perc=0.24)
+    d = _make_structured_long_track("s4.wav", 125.5, "9A", 0.75, n_beats=192, intro_energy=0.30, intro_perc=0.24)
+    e = _make_structured_long_track("s5.wav", 126.0, "10A", 0.80, n_beats=192, intro_energy=0.30, intro_perc=0.24)
+
+    # Relaxamento do Loop-In Tease (e_win >= 0.10, perc_win >= 0.18) e seleção musical de modos
+    lp_in = find_best_loop_in(b, cue_in=0, transition_beats=16, creativity="club")
+    assert lp_in is not None
+    assert lp_in.role == "loop_in"
+
+    lp_out_fest = find_best_loop_out(a, cue_out=len(a.profile), transition_beats=16, creativity="festival")
+    assert lp_out_fest is not None
+    assert lp_out_fest.mode in ("roll_halving", "ramp_hpf", "echo_fade")
+
+    # Política neural degenerada prevendo sempre "bass_swap": variedade deve atuar fora de subtle
+    const_net = TransitionPolicyNet()
+    with torch.no_grad():
+        for p in const_net.style_head.parameters():
+            p.zero_()
+        const_net.style_head[-1].bias[0] = 10.0  # índice 0 = "bass_swap"
+    ckpt = tmp_path / "const_bass.pt"
+    const_net.save_checkpoint(ckpt)
+
+    plan_div = AutoMixPlanner(PlanOptions(
+        mix_mode="club",
+        creativity="festival",
+        use_stems=True,
+        ddsp_steps=15,
+        model_path=ckpt,
+    )).plan([a, b, c, d, e])
+    plan_div.validate()
+    styles = [tr.style for tr in plan_div.transitions]
+    for k in range(len(styles) - 2):
+        assert not (styles[k] == styles[k + 1] == styles[k + 2]), f"3 idênticos seguidos: {styles}"
+
+    # Verifica ativação de drum_swap em contraste harmônico (8A -> 3B) e Dual-Loop / Loop-In Tease
+    assert any(tr.stem_mode == "drum_swap" and tr.use_stems for tr in plan_div.transitions)
+    assert any(tr.loop_b is not None for tr in plan_div.transitions)
+
+    # Política prevendo sempre "stem_vocal_bridge" com vocal_overlap=0 não deve gerar use_stems=False
+    stem_net = TransitionPolicyNet()
+    with torch.no_grad():
+        for p in stem_net.style_head.parameters():
+            p.zero_()
+        stem_net.style_head[-1].bias[4] = 10.0  # índice 4 = "stem_vocal_bridge"
+    stem_ckpt = tmp_path / "const_stem.pt"
+    stem_net.save_checkpoint(stem_ckpt)
+    plan_stem = AutoMixPlanner(PlanOptions(
+        mix_mode="club", creativity="subtle", use_stems=False, ddsp_steps=15, model_path=stem_ckpt,
+    )).plan([a, c])
+    assert plan_stem.transitions[0].style == "stem_vocal_bridge"
+    assert plan_stem.transitions[0].use_stems is True
+
+    # Verifica agendamento de filter_sweep FX quando style == "filter_sweep"
+    flt_net = TransitionPolicyNet()
+    with torch.no_grad():
+        for p in flt_net.style_head.parameters():
+            p.zero_()
+        flt_net.style_head[-1].bias[2] = 10.0  # índice 2 = "filter_sweep"
+    flt_ckpt = tmp_path / "const_flt.pt"
+    flt_net.save_checkpoint(flt_ckpt)
+    plan_flt = AutoMixPlanner(PlanOptions(
+        mix_mode="club", creativity="subtle", ddsp_steps=15, model_path=flt_ckpt,
+    )).plan([a, c])
+    assert plan_flt.transitions[0].style == "filter_sweep"
+    assert plan_flt.transitions[0].fx_out is not None
+    assert plan_flt.transitions[0].fx_out.kind == "filter_sweep"

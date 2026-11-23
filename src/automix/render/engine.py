@@ -12,6 +12,7 @@ Executa:
 
 from __future__ import annotations
 
+import math
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from ..domain import (
     AutomationCurves,
     BeatCut,
     BeatGrid,
+    EffectSpec,
     LoopSpec,
     MixPlan,
     TempoRamp,
@@ -52,6 +54,7 @@ from ..dsp import (
     dj_color_filter,
     ensure_stereo,
     estimate_alignment_lag,
+    fit_length,
     measure_lufs,
     measure_true_peak_db,
     normalize_loudness,
@@ -65,6 +68,9 @@ from ..dsp import (
 from ..io import load_analysis
 
 ProgressCallback = Callable[[str], None]
+
+POST_FADER_FX_KINDS: frozenset[str] = frozenset({"echo_out", "spiral_echo", "reverb_wash"})
+STOP_DECK_FX_KINDS: frozenset[str] = frozenset({"vinyl_brake", "backspin"})
 
 # Contexto extra renderizado antes/depois de cada transição (aquecer filtros, deslocar fase, casar emendas)
 _PAD_SECONDS = 0.6
@@ -554,6 +560,7 @@ def _choose_b_switch(
     end_out_samples: int,
     sr: int,
     xfade: int,
+    source_time_offset_s: float = 0.0,
 ) -> tuple[int, float, float]:
     """Escolhe onde a virada devolve B ao solo: `(amostras_após_o_fim, retomada_s, coerência)`.
 
@@ -569,7 +576,8 @@ def _choose_b_switch(
     hi = max(lo, min(hi, b_full.shape[1] - end_idx - half - 1))
     # Alinhamento de conteúdo (lag) medido no meio da janela de busca, onde B já está em razão 1.0
     mid = (lo + hi) // 2
-    nominal = float(tempo_ramp_source_times(grid_b, start_b, ramp, np.array([(end_out_samples + mid) / sr]))[0])
+    nominal_virt = float(tempo_ramp_source_times(grid_b, start_b, ramp, np.array([(end_out_samples + mid) / sr]))[0])
+    nominal = nominal_virt - float(source_time_offset_s)
     mid_src = int(round(_match_source_position(b_full, end_idx + mid, deck_b, nominal, sr) * sr))
 
     tol = int(round(0.004 * sr))
@@ -614,6 +622,78 @@ def _hold_curve(curve: np.ndarray, extra: int) -> np.ndarray:
     return np.concatenate([curve, np.full(extra, curve[-1], dtype=curve.dtype)])
 
 
+def _detect_active_vocal_mask(
+    vocals: np.ndarray,
+    sr: int,
+    threshold_db: float = -40.0,
+    min_active_s: float = 0.4,
+    bridge_gap_s: float = 0.25,
+) -> np.ndarray:
+    """Detecta segmentos vocais ativos (> -40 dBFS, >= 400 ms) à la Mosaikbox (Sowula & Knees 2024)."""
+    n = vocals.shape[1]
+    if n < 32:
+        return np.zeros(n, dtype=bool)
+
+    hop = max(1, int(round(0.010 * sr)))
+    win = max(hop, int(round(0.025 * sr)))
+    n_frames = max(1, (n + hop - 1) // hop)
+    mono_sq = np.mean(vocals.astype(np.float64) ** 2, axis=0)
+    csum = np.concatenate(([0.0], np.cumsum(mono_sq)))
+    active_f = np.zeros(n_frames, dtype=bool)
+    thresh_lin = 10.0 ** (float(threshold_db) / 10.0)
+    for fi in range(n_frames):
+        s0 = fi * hop
+        s1 = min(n, s0 + win)
+        if s1 > s0 and (csum[s1] - csum[s0]) / float(s1 - s0) > thresh_lin:
+            active_f[fi] = True
+
+    # Fecha micro-pausas entre sílabas (< bridge_gap_s)
+    max_gap = max(0, int(round(bridge_gap_s / 0.010)))
+    if max_gap > 0:
+        idx = 0
+        while idx < n_frames:
+            if not active_f[idx]:
+                end = idx
+                while end < n_frames and not active_f[end]:
+                    end += 1
+                if idx > 0 and end < n_frames and (end - idx) <= max_gap:
+                    active_f[idx:end] = True
+                idx = end
+            else:
+                idx += 1
+
+    # Descarta fragmentos vocais curtos (< min_active_s)
+    min_run = max(1, int(round(min_active_s / 0.010)))
+    idx = 0
+    while idx < n_frames:
+        if active_f[idx]:
+            end = idx
+            while end < n_frames and active_f[end]:
+                end += 1
+            if (end - idx) < min_run:
+                active_f[idx:end] = False
+            idx = end
+        else:
+            idx += 1
+
+    mask = np.zeros(n, dtype=bool)
+    for fi in range(n_frames):
+        if active_f[fi]:
+            mask[fi * hop : min(n, (fi + 1) * hop)] = True
+    return mask
+
+
+def _smooth_gain_envelope(env: np.ndarray, sr: int, smooth_ms: float = 120.0) -> np.ndarray:
+    win = max(1, int(round(smooth_ms * 1e-3 * sr)))
+    if win <= 1 or len(env) < win:
+        return env.astype(np.float32)
+    kernel = np.ones(win, dtype=np.float64) / float(win)
+    pad_l = win // 2
+    pad_r = win - 1 - pad_l
+    padded = np.pad(env.astype(np.float64), (pad_l, pad_r), mode="edge")
+    return np.convolve(padded, kernel, mode="valid").astype(np.float32)
+
+
 def _apply_stem_transition_shaping(
     seg_a: np.ndarray,
     seg_b: np.ndarray,
@@ -621,35 +701,113 @@ def _apply_stem_transition_shaping(
     stem_mode: str,
     cache_dir: Path | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Aplica modelagem por stems (HTDemucs / DSP fallback) para eliminar choques vocais ou trocar baterias."""
-    if stem_mode == "none":
+    """Aplica modelagem multi-deck por stems (Mosaikbox 2024 / Yeh et al. 2026) com guarda vocal e sem flamming."""
+    if stem_mode not in ("vocal_duck_a", "vocal_bridge_a", "drum_swap"):
         return seg_a, seg_b
 
     n = min(seg_a.shape[1], seg_b.shape[1])
+    if n < 32:
+        return seg_a, seg_b
     u = np.linspace(0.0, 1.0, n, dtype=np.float32)
 
     stems_a = separate_stems(seg_a[:, :n], sr=sr, cache_dir=cache_dir)
-    if stem_mode == "vocal_duck_a":
-        # Atenua rapidamente o vocal da faixa A nos primeiros 40% da transição mantendo groove limpo
-        voc_a_g = np.clip(1.0 - u / 0.40, 0.0, 1.0) ** 1.5
-        a_out = stems_a.mix(drums=1.0, bass=1.0, vocals=voc_a_g, other=1.0)
-        return a_out, seg_b[:, :n]
+    stems_b = separate_stems(seg_b[:, :n], sr=sr, cache_dir=cache_dir)
 
-    if stem_mode == "vocal_bridge_a":
-        # Mantém o vocal da faixa A flutuando até 75% enquanto bateria e baixo da A saem cedo!
+    if stem_mode in ("vocal_duck_a", "vocal_bridge_a"):
+        active_a = _detect_active_vocal_mask(stems_a.vocals, sr)
+        active_b = _detect_active_vocal_mask(stems_b.vocals, sr)
+        overlap_samples = int(np.sum(active_a & active_b))
+        max_overlap_samples = int(round(2.0 * sr))
+
+        if stem_mode == "vocal_duck_a":
+            voc_a_g = (np.clip(1.0 - u / 0.40, 0.0, 1.0) ** 1.5).astype(np.float32)
+            voc_b_g = np.ones(n, dtype=np.float32)
+            if overlap_samples > max_overlap_samples or np.any(active_b & (voc_a_g > 0.15)):
+                # Atenua o vocal de A assim que o vocal ativo de B entra (sem sobreposição > 2.0 s)
+                suppress_a = active_b.astype(np.float32)
+                duck_mask = _smooth_gain_envelope(1.0 - suppress_a, sr, smooth_ms=160.0)
+                voc_a_g = np.minimum(voc_a_g, duck_mask)
+            a_out = stems_a.mix(drums=1.0, bass=1.0, vocals=voc_a_g, other=1.0)
+            b_out = stems_b.mix(drums=1.0, bass=1.0, vocals=voc_b_g, other=1.0)
+            return a_out, b_out
+
+        # vocal_bridge_a: mantém o vocal principal de A contínuo enquanto instrumentos trocam; evita choque > 2.0 s
         inst_a_g = np.clip(1.0 - u / 0.45, 0.0, 1.0)
         voc_a_g = np.clip(1.0 - np.maximum(0.0, u - 0.35) / 0.50, 0.0, 1.0)
+        voc_b_g = np.ones(n, dtype=np.float32)
+        if overlap_samples > 0:
+            # Enquanto o vocal de A está ativo e audível na ponte, segura o vocal de B e cruza no final
+            bridge_active = active_a & (voc_a_g > 0.15)
+            if int(np.sum(bridge_active & active_b)) > int(round(0.4 * sr)):
+                suppress_b = (bridge_active & (u < 0.78)).astype(np.float32)
+                voc_b_g = _smooth_gain_envelope(1.0 - suppress_b, sr, smooth_ms=200.0)
+                # Garante que se ainda restasse choque > 1.5s, A cede para B no trecho final
+                rem_overlap = active_a & active_b & (voc_a_g > 0.15) & (voc_b_g > 0.15)
+                if int(np.sum(rem_overlap)) > int(round(1.5 * sr)):
+                    voc_a_g = np.minimum(voc_a_g, _smooth_gain_envelope((u < 0.65).astype(np.float32), sr, 180.0))
         a_out = stems_a.mix(drums=inst_a_g, bass=inst_a_g, vocals=voc_a_g, other=inst_a_g)
-        return a_out, seg_b[:, :n]
-
-    if stem_mode == "drum_swap":
-        stems_b = separate_stems(seg_b[:, :n], sr=sr, cache_dir=cache_dir)
-        swap = (1.0 / (1.0 + np.exp(-20.0 * (u - 0.5)))).astype(np.float32)
-        a_out = stems_a.mix(drums=1.0 - swap, bass=1.0, vocals=1.0, other=1.0)
-        b_out = stems_b.mix(drums=swap, bass=1.0, vocals=1.0, other=1.0)
+        b_out = stems_b.mix(drums=1.0, bass=1.0, vocals=voc_b_g, other=1.0)
         return a_out, b_out
 
-    return seg_a, seg_b
+    # drum_swap: entrada escalonada canônica (drums -> bass -> other -> vocals, Yeh et al. 2026) sem flamming
+    def _sig(center: float, width_s: float = 0.08) -> np.ndarray:
+        dur_s = max(0.25, n / float(sr))
+        sharp = float(np.clip(4.4 * dur_s / max(0.02, width_s), 24.0, 120.0))
+        arg = np.clip(-sharp * (u.astype(np.float64) - center), -60.0, 60.0)
+        return (1.0 / (1.0 + np.exp(arg))).astype(np.float32)
+
+    g_drums_b = _sig(0.25, width_s=0.06)
+    g_bass_b = _sig(0.45, width_s=0.06)
+    g_other_b = _sig(0.65, width_s=0.20)
+    g_voc_b = _sig(0.80, width_s=0.20)
+
+    g_drums_a = 1.0 - g_drums_b
+    g_bass_a = 1.0 - g_bass_b
+    g_other_a = 1.0 - _sig(0.60, width_s=0.25)
+    g_voc_a = 1.0 - _sig(0.68, width_s=0.20)
+
+    # Evita flamming de bumbo duplo (< 140 Hz) enquanto bass_a ainda está presente antes de u=0.45
+    drums_b_shaped = stems_b.drums
+    if n > 64:
+        sos_b2 = signal.butter(2, min(140.0 / (0.5 * sr), 0.45), btype="highpass", output="sos")
+        drums_b_hp = signal.sosfilt(np.vstack([sos_b2, sos_b2]), stems_b.drums, axis=1).astype(np.float32)
+        sub_open = g_bass_b[None, :]
+        drums_b_shaped = (drums_b_hp * (1.0 - sub_open) + stems_b.drums * sub_open).astype(np.float32)
+
+    a_out = stems_a.mix(drums=g_drums_a, bass=g_bass_a, vocals=g_voc_a, other=g_other_a)
+    b_out = (
+        drums_b_shaped * g_drums_b[None, :]
+        + stems_b.mix(drums=0.0, bass=g_bass_b, vocals=g_voc_b, other=g_other_b)
+    ).astype(np.float32)
+    return a_out, b_out
+
+
+def _align_loop_slice_to_beat_duration(
+    loop_slice: np.ndarray,
+    sr: int,
+    src_beat_s: float,
+    target_beat_s: float,
+    length_beats: float,
+) -> np.ndarray:
+    """Re-alinha o recorte do loop à duração média de batida do trecho alvo para evitar deriva na grade."""
+    if src_beat_s <= 1e-6 or target_beat_s <= 1e-6:
+        return loop_slice
+    rel_diff = abs(src_beat_s - target_beat_s) / target_beat_s
+    if rel_diff <= 1e-4:
+        return loop_slice
+    target_samples = max(64, int(round(length_beats * target_beat_s * sr)))
+    if target_samples == loop_slice.shape[1]:
+        return loop_slice
+    if rel_diff > 0.002:
+        speed_ratio = float(np.clip(loop_slice.shape[1] / float(target_samples), 0.5, 2.0))
+        stretched = time_stretch_constant(loop_slice, sr, speed_ratio=speed_ratio, high_quality=True)
+        return fit_length(stretched, target_samples)
+    t_orig = np.linspace(0.0, 1.0, loop_slice.shape[1], dtype=np.float64)
+    t_new = np.linspace(0.0, 1.0, target_samples, dtype=np.float64)
+    out = np.empty((2, target_samples), dtype=np.float32)
+    for ch in range(2):
+        out[ch] = np.interp(t_new, t_orig, loop_slice[ch].astype(np.float64)).astype(np.float32)
+    return out
 
 
 def _build_looped_deck_a(
@@ -668,11 +826,20 @@ def _build_looped_deck_a(
     s_i1 = max(s_i0 + 64, int(round(s_t1 * sr)))
     loop_slice = take_samples(src, s_i0, s_i1 - s_i0)
 
-    dst_i0 = max(0, int(round(grid_a.time(start_a) * sr)))
+    t_dst0 = grid_a.time(start_a)
+    t_dst1 = grid_a.time(start_a + beats)
+    dst_i0 = max(0, int(round(t_dst0 * sr)))
     # Estende além do fim da transição (+8 batidas) para alimentar o pad_after do Rubber Band sem silêncio
     dst_i1 = int(round(grid_a.time(start_a + beats + 8.0) * sr))
     needed = max(64, dst_i1 - dst_i0)
-    looped = render_loop_clip(loop_slice, sr=sr, bpm=grid_a.bpm, spec=loop_spec, target_samples=needed)
+
+    src_beat_s = (s_t1 - s_t0) / max(1e-6, float(loop_spec.length_beats))
+    target_beat_s = (t_dst1 - t_dst0) / max(1e-6, float(beats))
+    aligned_slice = _align_loop_slice_to_beat_duration(
+        loop_slice, sr, src_beat_s, target_beat_s, float(loop_spec.length_beats),
+    )
+    target_bpm = 60.0 / max(1e-4, target_beat_s)
+    looped = render_loop_clip(aligned_slice, sr=sr, bpm=target_bpm, spec=loop_spec, target_samples=needed)
 
     out_len = max(src.shape[1], dst_i0 + needed)
     out = np.zeros((2, out_len), dtype=np.float32)
@@ -682,9 +849,78 @@ def _build_looped_deck_a(
     orig_head = out[:, dst_i0 : dst_i0 + xf].copy() if xf > 1 else None
     out[:, dst_i0 : dst_i0 + needed] = looped[:, :needed]
     if orig_head is not None and xf > 1:
-        w = _raised_cosine(xf)[None, :]
-        out[:, dst_i0 : dst_i0 + xf] = orig_head * (1.0 - w) + out[:, dst_i0 : dst_i0 + xf] * w
+        coh = max(0.0, _coherence(orig_head, out[:, dst_i0 : dst_i0 + xf]))
+        w_out, w_in = _xfade_pair(xf, coh)
+        out[:, dst_i0 : dst_i0 + xf] = orig_head * w_out[None, :] + out[:, dst_i0 : dst_i0 + xf] * w_in[None, :]
     return out
+
+
+def _build_looped_deck_b_with_shift(
+    audio_b: np.ndarray,
+    grid_b: BeatGrid,
+    start_b: float,
+    beats: float,
+    loop_spec: LoopSpec,
+    sr: int,
+) -> tuple[np.ndarray, float, float, float]:
+    """Insere Loop-In Tease no Deck B ANTES da continuação em `start_b + length_beats` sem engolir compassos.
+
+    Retorna `(deck_b_virtual, teaser_beats, extra_beats, delta_seconds)`.
+    """
+    src = ensure_stereo(audio_b)
+    s_t0 = grid_b.time(loop_spec.at_beat)
+    s_t1 = grid_b.time(loop_spec.at_beat + loop_spec.length_beats)
+    s_i0 = max(0, int(round(s_t0 * sr)))
+    s_i1 = max(s_i0 + 64, int(round(s_t1 * sr)))
+    loop_slice = take_samples(src, s_i0, s_i1 - s_i0)
+
+    # Libera sempre antes do final da virada para re-travar a fase no áudio real de B
+    max_teaser = max(float(loop_spec.length_beats), float(beats) - min(4.0, float(beats) * 0.25))
+    teaser_beats = min(float(loop_spec.total_beats), max_teaser)
+    extra_beats = max(0.0, teaser_beats - float(loop_spec.length_beats))
+
+    t_dst0 = grid_b.time(start_b)
+    t_dst1 = grid_b.time(start_b + teaser_beats)
+    t_cont = grid_b.time(start_b + float(loop_spec.length_beats))
+    dst_i0 = max(0, int(round(t_dst0 * sr)))
+    dst_i1 = max(dst_i0 + 64, int(round(t_dst1 * sr)))
+    cont_i0 = max(dst_i0 + 64, int(round(t_cont * sr)))
+    needed = max(cont_i0 - dst_i0, dst_i1 - dst_i0)
+
+    src_beat_s = (s_t1 - s_t0) / max(1e-6, float(loop_spec.length_beats))
+    target_beat_s = (t_dst1 - t_dst0) / max(1e-6, teaser_beats)
+    aligned_slice = _align_loop_slice_to_beat_duration(
+        loop_slice, sr, src_beat_s, target_beat_s, float(loop_spec.length_beats),
+    )
+    target_bpm = 60.0 / max(1e-4, target_beat_s)
+    looped = fit_length(
+        render_loop_clip(aligned_slice, sr=sr, bpm=target_bpm, spec=loop_spec, target_samples=needed),
+        needed,
+    ).copy()
+
+    head = src[:, :dst_i0]
+    tail_src = src[:, cont_i0:] if cont_i0 < src.shape[1] else np.zeros((2, 0), dtype=np.float32)
+
+    xf = min(int(round(0.010 * sr)), needed // 4)
+    if xf > 1 and dst_i0 + xf <= src.shape[1]:
+        entry_ref = src[:, dst_i0 : dst_i0 + xf]
+        coh_in = max(0.0, _coherence(entry_ref, looped[:, :xf]))
+        w_out, w_in = _xfade_pair(xf, coh_in)
+        looped[:, :xf] = (entry_ref * w_out[None, :] + looped[:, :xf] * w_in[None, :]).astype(np.float32)
+
+    if xf > 1 and cont_i0 >= xf:
+        pre_cont = src[:, cont_i0 - xf : cont_i0]
+        coh_exit = max(0.0, _coherence(looped[:, -xf:], pre_cont))
+        w_out, w_in = _xfade_pair(xf, coh_exit)
+        looped[:, -xf:] = (looped[:, -xf:] * w_out[None, :] + pre_cont * w_in[None, :]).astype(np.float32)
+    elif xf > 1 and tail_src.shape[1] >= xf:
+        coh_exit = max(0.0, _coherence(looped[:, -xf:], tail_src[:, :xf]))
+        w_out, w_in = _xfade_pair(xf, coh_exit)
+        looped[:, -xf:] = (looped[:, -xf:] * w_out[None, :] + tail_src[:, :xf] * w_in[None, :]).astype(np.float32)
+
+    out = np.concatenate([head, looped, tail_src], axis=1).astype(np.float32)
+    delta_seconds = float((dst_i0 + needed) - cont_i0) / float(sr)
+    return out, teaser_beats, extra_beats, delta_seconds
 
 
 def _build_looped_deck_b(
@@ -695,36 +931,38 @@ def _build_looped_deck_b(
     loop_spec: LoopSpec,
     sr: int,
 ) -> np.ndarray:
-    """Monta uma cópia virtual do Deck B com Loop-In Teaser no início da transição, liberando em slip no compasso."""
-    src = ensure_stereo(audio_b)
-    s_t0 = grid_b.time(loop_spec.at_beat)
-    s_t1 = grid_b.time(loop_spec.at_beat + loop_spec.length_beats)
-    s_i0 = max(0, int(round(s_t0 * sr)))
-    s_i1 = max(s_i0 + 64, int(round(s_t1 * sr)))
-    loop_slice = take_samples(src, s_i0, s_i1 - s_i0)
-
-    # Libera sempre antes do final da virada para re-travar a fase no áudio real de B
-    max_teaser = max(loop_spec.length_beats, beats - min(4.0, beats * 0.25))
-    teaser_beats = min(float(loop_spec.total_beats), max_teaser)
-    dst_i0 = max(0, int(round(grid_b.time(start_b) * sr)))
-    dst_i1 = int(round(grid_b.time(start_b + teaser_beats) * sr))
-    needed = max(64, dst_i1 - dst_i0)
-    looped = render_loop_clip(loop_slice, sr=sr, bpm=grid_b.bpm, spec=loop_spec, target_samples=needed)
-
-    out = src.copy()
-    if dst_i0 + needed > out.shape[1]:
-        pad = np.zeros((2, dst_i0 + needed - out.shape[1]), dtype=np.float32)
-        out = np.concatenate([out, pad], axis=1)
-
-    xf = min(int(round(0.010 * sr)), needed // 4, max(0, out.shape[1] - (dst_i0 + needed)))
-    orig_tail = out[:, dst_i0 + needed - xf : dst_i0 + needed].copy() if xf > 1 else None
-    out[:, dst_i0 : dst_i0 + needed] = looped[:, :needed]
-    if orig_tail is not None and xf > 1:
-        w = _raised_cosine(xf)[None, :]
-        out[:, dst_i0 + needed - xf : dst_i0 + needed] = (
-            out[:, dst_i0 + needed - xf : dst_i0 + needed] * (1.0 - w) + orig_tail * w
-        )
+    """Monta uma cópia virtual do Deck B com Loop-In Teaser no início da transição sem engolir compassos."""
+    out, _, _, _ = _build_looped_deck_b_with_shift(audio_b, grid_b, start_b, beats, loop_spec, sr)
     return out
+
+
+def _shift_grid_after_loop_b(
+    grid_b: BeatGrid,
+    start_b: float,
+    teaser_beats: float,
+    extra_beats: float,
+    delta_seconds: float,
+) -> BeatGrid:
+    """Atualiza os timestamps de `grid_b` após o exit do teaser para acompanhar `tail_src` deslocado."""
+    if extra_beats <= 1e-6:
+        return grid_b
+    b_cut = start_b + teaser_beats
+    period = grid_b.period
+    n_beats = max(len(grid_b), int(math.ceil(len(grid_b) + extra_beats)) + 4)
+    new_times: list[float] = []
+    for k in range(n_beats):
+        if k < b_cut - 1e-6:
+            t = grid_b.time(float(k))
+        else:
+            t = grid_b.time(float(k) - extra_beats) + delta_seconds
+        if new_times and t <= new_times[-1] + 0.1 * period:
+            t = new_times[-1] + 0.25 * period
+        new_times.append(float(t))
+    return BeatGrid(
+        times=tuple(new_times),
+        downbeats=grid_b.downbeats,
+        beats_per_bar=grid_b.beats_per_bar,
+    )
 
 
 def resolve_tempo_scale(bpm_a: float, bpm_b: float) -> float:
@@ -741,6 +979,120 @@ def resolve_tempo_scale(bpm_a: float, bpm_b: float) -> float:
     if ratio < 0.68:
         return 2.0
     return 1.0
+
+
+def _apply_insert_fx(
+    buf: np.ndarray,
+    sr: int,
+    avg_bpm: float,
+    ramp: TempoRamp,
+    fx_spec: EffectSpec,
+    n: int,
+    n_ext: int,
+    stop_deck_after: bool = False,
+) -> None:
+    """Aplica FX pré-fader (Insert) com micro-crossfades suaves e zera após parada completa (brake/backspin)."""
+    i0 = max(0, min(n - 32, int(round(ramp.time(fx_spec.at_beat) * sr))))
+    i1 = max(i0 + 32, min(n, int(round(ramp.time(fx_spec.at_beat + fx_spec.duration_beats) * sr))))
+    dry_seg = buf[:, i0:i1].copy()
+    fx_chunk = apply_effect_clip(dry_seg, sr, bpm=avg_bpm, spec=fx_spec)
+    take = min(fx_chunk.shape[1], n - i0)
+    if take <= 0:
+        return
+
+    if stop_deck_after:
+        xf_in = min(int(round(0.005 * sr)), max(2, take // 8))
+        xf_out = min(int(round(0.005 * sr)), max(2, take // 8))
+        buf[:, i0 : i0 + take] = fx_chunk[:, :take]
+        if xf_in > 1:
+            w_in = np.linspace(0.0, 1.0, xf_in, dtype=np.float32)[None, :]
+            buf[:, i0 : i0 + xf_in] = dry_seg[:, :xf_in] * (1.0 - w_in) + buf[:, i0 : i0 + xf_in] * w_in
+        if xf_out > 1:
+            w_out = np.linspace(1.0, 0.0, xf_out, dtype=np.float32)[None, :]
+            buf[:, i0 + take - xf_out : i0 + take] *= w_out
+        buf[:, i0 + take : n_ext] = 0.0
+        return
+
+    xf = min(int(round(0.008 * sr)), max(2, take // 8))
+    dry_tail = buf[:, i0 + take - xf : i0 + take].copy() if (xf > 1 and i0 + take < n_ext) else None
+    buf[:, i0 : i0 + take] = fx_chunk[:, :take]
+    if xf > 1:
+        w = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
+        buf[:, i0 : i0 + xf] = dry_seg[:, :xf] * (1.0 - w) + buf[:, i0 : i0 + xf] * w
+        if dry_tail is not None:
+            buf[:, i0 + take - xf : i0 + take] = (
+                buf[:, i0 + take - xf : i0 + take] * (1.0 - w) + dry_tail * w
+            )
+
+
+def _accumulate_post_fader_wet(
+    post_fader_bus: np.ndarray,
+    dry_buf: np.ndarray,
+    wet_curve: np.ndarray,
+    sr: int,
+    avg_bpm: float,
+    ramp: TempoRamp,
+    fx_spec: EffectSpec,
+    n: int,
+    n_ext: int,
+) -> None:
+    """Processa send pré-fader isolado em MID+HI (>= 200 Hz) e soma cauda wet no barramento pós-fader."""
+    i0 = max(0, min(n - 32, int(round(ramp.time(fx_spec.at_beat) * sr))))
+    i1 = max(i0 + 32, min(n, int(round(ramp.time(fx_spec.at_beat + fx_spec.duration_beats) * sr))))
+    feed = dry_buf[:, i0:i1].copy()
+    if float(np.max(wet_curve)) > 0.05 and float(np.max(wet_curve[i0:i1])) > 0.05:
+        feed = (feed * wet_curve[i0:i1][None, :]).astype(np.float32)
+
+    raw_tb = float(fx_spec.params.get("tail_beats", 0.0))
+    tail_beats = 2.0 if raw_tb <= 0.0 else raw_tb
+    fx_params = dict(fx_spec.params)
+    fx_params["tail_beats"] = tail_beats
+    if fx_spec.kind == "reverb_wash" and float(fx_params.get("tail_seconds", 0.0)) <= 0.0:
+        fx_params["tail_seconds"] = tail_beats * (60.0 / max(20.0, float(avg_bpm)))
+
+    wet_spec = EffectSpec(
+        kind=fx_spec.kind,
+        at_beat=fx_spec.at_beat,
+        duration_beats=fx_spec.duration_beats,
+        params=fx_params,
+    )
+    wet = apply_effect_clip(feed, sr, bpm=avg_bpm, spec=wet_spec, wet_only=True)
+    take = min(wet.shape[1], n_ext - i0)
+    if take <= 0:
+        return
+    wet_seg = wet[:, :take].copy()
+    xf_in = min(int(round(0.005 * sr)), max(2, take // 8))
+    if xf_in > 1:
+        wet_seg[:, :xf_in] *= np.linspace(0.0, 1.0, xf_in, dtype=np.float32)[None, :]
+    if i0 + take < n_ext:
+        xf_out = min(int(round(0.005 * sr)), max(2, take // 8))
+        if xf_out > 1:
+            wet_seg[:, -xf_out:] *= np.linspace(1.0, 0.0, xf_out, dtype=np.float32)[None, :]
+    post_fader_bus[:, i0 : i0 + take] += wet_seg
+
+
+def _inject_sub_drop_post_fader(
+    post_fader_bus: np.ndarray,
+    ref_buf: np.ndarray,
+    sr: int,
+    avg_bpm: float,
+    ramp: TempoRamp,
+    fx_spec: EffectSpec,
+    n: int,
+    n_ext: int,
+) -> None:
+    """Injeta `sub_drop` diretamente no barramento pós-fader com fade-in de 5 ms (sem atenuação de gb)."""
+    i0 = max(0, min(n - 32, int(round(ramp.time(fx_spec.at_beat) * sr))))
+    i1 = max(i0 + 32, min(n, int(round(ramp.time(fx_spec.at_beat + fx_spec.duration_beats) * sr))))
+    sub_wet = apply_effect_clip(ref_buf[:, i0:i1], sr, bpm=avg_bpm, spec=fx_spec, wet_only=True)
+    take = min(sub_wet.shape[1], n_ext - i0)
+    if take <= 0:
+        return
+    seg = sub_wet[:, :take].copy()
+    xf_in = min(int(round(0.005 * sr)), max(2, take // 8))
+    if xf_in > 1:
+        seg[:, :xf_in] *= np.linspace(0.0, 1.0, xf_in, dtype=np.float32)[None, :]
+    post_fader_bus[:, i0 : i0 + take] += seg
 
 
 def render_transition(
@@ -782,22 +1134,28 @@ def render_transition(
         if spec.loop_a is not None
         else audio_a
     )
-    deck_b_src = (
-        _build_looped_deck_b(audio_b, grid_b, start_b, b_span_beats, spec.loop_b, sr)
-        if spec.loop_b is not None
-        else audio_b
-    )
+    loop_b_delta_s = 0.0
+    if spec.loop_b is not None:
+        deck_b_src, loop_b_teaser_beats, loop_b_extra_beats, loop_b_delta_s = _build_looped_deck_b_with_shift(
+            audio_b, grid_b, start_b, b_span_beats, spec.loop_b, sr,
+        )
+        grid_b_src = _shift_grid_after_loop_b(
+            grid_b, start_b, loop_b_teaser_beats, loop_b_extra_beats, loop_b_delta_s,
+        )
+    else:
+        deck_b_src = audio_b
+        grid_b_src = grid_b
 
     # Re-escala grade efetiva de B quando half-time/double-time está ativo
     if b_scale == 0.5:
         phase = int(round(start_b)) % 2
-        grid_b_eff = grid_b.half_tempo(phase=phase)
+        grid_b_eff = grid_b_src.half_tempo(phase=phase)
         start_b_eff = (start_b - phase) / 2.0
     elif b_scale == 2.0:
-        grid_b_eff = grid_b.double_tempo()
+        grid_b_eff = grid_b_src.double_tempo()
         start_b_eff = start_b * 2.0
     else:
-        grid_b_eff = grid_b
+        grid_b_eff = grid_b_src
         start_b_eff = start_b
 
     # 2. Rampa de BPM ancorada no andamento LOCAL real das duas pontas (velocidade 1.0 nas emendas)
@@ -817,11 +1175,7 @@ def render_transition(
         deck_b_src, sr, grid_b_eff, start_beat=start_b_eff, ramp=ramp, pad_before=pad, pad_after=pad,
     )
 
-    # 4. Compensa a latência residual do time-stretcher, que varia com a razão de velocidade (ex.: B
-    #    entrando a 1.16x chega ~7 ms atrasado em relação a A em 1.0x). Medida com piloto sintético na
-    #    MESMA trajetória de razão: determinística e imune a trechos sem kick claro ou a transientes
-    #    borrados pelo stretch (que enganariam uma medida feita na própria música).
-    #    Aplicada pelo ponto de corte de B (o pad traz áudio real; nada de inserir silêncio).
+    # 4. Compensa a latência residual do time-stretcher, que varia com a razão de velocidade
     max_shift = max(0, min(int(round(0.030 * sr)), pad - warm))
     lat_a, conf_a = _stretcher_timing_error(grid_a, start_a, ramp, sr, pad)
     lat_b, conf_b = _stretcher_timing_error(grid_b_eff, start_b_eff, ramp, sr, pad)
@@ -829,14 +1183,29 @@ def render_transition(
     kick_shift = int(np.clip(int(round((lat_a - lat_b) * sr)), -max_shift, max_shift))
 
     # 5. Pontos exatos de emenda com os solos (conteúdo de A no 1º sample; de B logo após o último).
-    #    Do lado de B, a troca acontece onde B esticado e B original estão mais em fase.
     xf = int(round(_SEAM_XFADE_SECONDS * sr))
-    a_handoff = _match_source_position(a_full, pad, audio_a, grid_a.time(start_a), sr)
-    a_coherence = _coherence(
-        a_full[:, pad : pad + xf], take_samples(audio_a, int(round(a_handoff * sr)), xf),
-    )
+    if spec.loop_a is not None:
+        a_handoff = _match_source_position(a_full, pad, deck_a_src, grid_a.time(start_a), sr)
+        a_coherence = _coherence(
+            a_full[:, pad - xf : pad],
+            take_samples(audio_a, int(round(a_handoff * sr)) - xf, xf),
+        )
+    else:
+        a_handoff = _match_source_position(a_full, pad, audio_a, grid_a.time(start_a), sr)
+        a_coherence = _coherence(
+            a_full[:, pad : pad + xf], take_samples(audio_a, int(round(a_handoff * sr)), xf),
+        )
     relock, b_resume, b_coherence = _choose_b_switch(
-        b_full, pad - kick_shift + n, audio_b, grid_b_eff, start_b_eff, ramp, n - kick_shift, sr, xf,
+        b_full,
+        pad - kick_shift + n,
+        audio_b,
+        grid_b_eff,
+        start_b_eff,
+        ramp,
+        n - kick_shift,
+        sr,
+        xf,
+        source_time_offset_s=loop_b_delta_s,
     )
     n_ext = n + relock
 
@@ -870,32 +1239,39 @@ def render_transition(
     a_flt = dj_color_filter(a_eq, sr, _curve("filter_a_knob"))[:, warm:]
     b_flt = dj_color_filter(b_eq, sr, _curve("filter_b_knob"))[:, warm:]
 
-    # 8. Efeitos dedicados de saída/entrada na transição (echo_out, vinyl_brake, reverb_wash...)
+    # 8. Roteamento estrito Pré-Fader (Insert / Stop-Deck) vs Pós-Fader (Caudas Echo/Reverb/Spiral e Sub-Drop)
     avg_bpm = 0.5 * (ramp.bpm_start + ramp.bpm_end)
+    fx_a_wet = _hold_curve(curves.sample_curve("fx_a_wet", n), relock)
+    fx_b_wet = _hold_curve(curves.sample_curve("fx_b_wet", n), relock)
+    post_fader_bus = np.zeros((2, n_ext), dtype=np.float32)
+
     if spec.fx_out is not None:
-        i0 = max(0, min(n - 32, int(round(ramp.time(spec.fx_out.at_beat) * sr))))
-        i1 = max(i0 + 32, min(n, int(round(ramp.time(spec.fx_out.at_beat + spec.fx_out.duration_beats) * sr))))
-        fx_chunk = apply_effect_clip(a_flt[:, i0:i1], sr, bpm=avg_bpm, spec=spec.fx_out)
-        # Se o efeito tiver cauda (echo/reverb), mistura até o fim da transição
-        take = min(fx_chunk.shape[1], n - i0)
-        xf = min(int(0.012 * sr), max(4, (i1 - i0) // 8))
-        orig_head = a_flt[:, i0 : i0 + xf].copy()
-        a_flt[:, i0 : i0 + take] = fx_chunk[:, :take]
-        if xf > 1:
-            w = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
-            a_flt[:, i0 : i0 + xf] = orig_head * (1.0 - w) + a_flt[:, i0 : i0 + xf] * w
+        if spec.fx_out.kind in POST_FADER_FX_KINDS:
+            _accumulate_post_fader_wet(
+                post_fader_bus, a_flt, fx_a_wet, sr, avg_bpm, ramp, spec.fx_out, n, n_ext,
+            )
+        else:
+            _apply_insert_fx(
+                a_flt, sr, avg_bpm, ramp, spec.fx_out, n, n_ext,
+                stop_deck_after=(spec.fx_out.kind in STOP_DECK_FX_KINDS),
+            )
 
     if spec.fx_in is not None:
-        i0 = max(0, min(n - 32, int(round(ramp.time(spec.fx_in.at_beat) * sr))))
-        i1 = max(i0 + 32, min(n, int(round(ramp.time(spec.fx_in.at_beat + spec.fx_in.duration_beats) * sr))))
-        fx_chunk = apply_effect_clip(b_flt[:, i0:i1], sr, bpm=avg_bpm, spec=spec.fx_in)
-        take = min(fx_chunk.shape[1], n - i0)
-        b_flt[:, i0 : i0 + take] = fx_chunk[:, :take]
+        if spec.fx_in.kind in POST_FADER_FX_KINDS:
+            _accumulate_post_fader_wet(
+                post_fader_bus, b_flt, fx_b_wet, sr, avg_bpm, ramp, spec.fx_in, n, n_ext,
+            )
+        elif spec.fx_in.kind == "sub_drop":
+            _inject_sub_drop_post_fader(
+                post_fader_bus, b_flt, sr, avg_bpm, ramp, spec.fx_in, n, n_ext,
+            )
+        else:
+            _apply_insert_fx(b_flt, sr, avg_bpm, ramp, spec.fx_in, n, n_ext, stop_deck_after=False)
 
-    # 9. Faders finais sample-accurate (mantidos no valor final durante o trecho de re-travamento de fase)
+    # 9. Faders finais sample-accurate + soma do barramento Pós-Fader (caudas intactas mesmo com ga == 0.0)
     ga = _hold_curve(curves.sample_curve("gain_a", n), relock)[None, :]
     gb = _hold_curve(curves.sample_curve("gain_b", n), relock)[None, :]
-    mixed = (a_flt * ga + b_flt * gb).astype(np.float32)
+    mixed = (a_flt * ga + b_flt * gb + post_fader_bus).astype(np.float32)
 
     return RenderedTransition(
         from_id=spec.from_id,

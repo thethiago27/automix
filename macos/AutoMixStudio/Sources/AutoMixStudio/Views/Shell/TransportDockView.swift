@@ -67,16 +67,9 @@ public struct TransportDockView: View {
                 fullDock
             }
         }
-        .background(
-            LinearGradient(
-                colors: [Color(hex: "#141A26"), Color(hex: "#0C1018"), Color(hex: "#090C12")],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.white.opacity(0.11)).frame(height: 1)
-        }
+        // Camada funcional: uma única superfície de vidro no contêiner. Pads, LCDs e wells
+        // internos continuam sólidos para não empilhar vidro sobre vidro.
+        .studioFloatingBarGlass(minimumRadius: compact ? 14 : 18)
     }
 
     // MARK: - Modo Compacto (60px)
@@ -90,39 +83,39 @@ public struct TransportDockView: View {
                     HStack(spacing: 6) {
                         BadgePill(meta.deckLabel ?? meta.badge ?? "DECK", color: accentColor)
                         Text(meta.title)
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.studioFG)
                             .lineLimit(1)
                     }
                     HStack(spacing: 8) {
                         if let effectiveBpm {
                             Text(String(format: "%.1f BPM", effectiveBpm))
-                                .studioMono(size: 11)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioMuted)
                         }
                         if let key = meta.musicalKey, !key.isEmpty {
                             Text(key)
-                                .studioMono(size: 11)
-                                .foregroundStyle(Color.studioSubtle)
+                                .studioNumericFont(.caption)
+                                .foregroundStyle(Color.studioMuted)
                         }
                         if effectiveBpm == nil {
                             Text(meta.subtitle)
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.studioSubtle)
+                                .font(.caption)
+                                .foregroundStyle(Color.studioMuted)
                                 .lineLimit(1)
                         }
                     }
                 } else {
                     Text("Deck pronto · escolha uma música")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.studioSubtle)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.studioMuted)
                 }
             }
             .frame(width: 220, alignment: .leading)
 
             HStack(spacing: 8) {
                 Text(MusicMetadata.formatTimePrecise(audio.currentTime))
-                    .studioMono(size: 11)
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioMuted)
                     .frame(width: 54, alignment: .trailing)
 
@@ -136,11 +129,12 @@ public struct TransportDockView: View {
                             ? "-\(MusicMetadata.formatTimePrecise(remainingSec))"
                             : MusicMetadata.formatTimePrecise(audio.duration)
                     )
-                    .studioMono(size: 11)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioMuted)
                     .frame(width: 58, alignment: .leading)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
+                .controlSize(.small)
                 .help("Alternar entre tempo restante e duração total")
             }
 
@@ -159,6 +153,7 @@ public struct TransportDockView: View {
                     ),
                     in: 0...1
                 )
+                .controlSize(.small)
                 .frame(width: 72)
                 .tint(Color.studioAccent)
 
@@ -166,12 +161,11 @@ public struct TransportDockView: View {
                     compact = false
                 } label: {
                     Image(systemName: "chevron.up")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Color.studioFG)
-                        .frame(width: 26, height: 26)
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .help("Expandir Console DJ")
+                .accessibilityLabel("Expandir Console DJ")
             }
         }
         .padding(.horizontal, 14)
@@ -230,11 +224,11 @@ public struct TransportDockView: View {
                     audio.setCuePoint()
                 } label: {
                     Text("SET CUE")
-                        .studioMono(size: 9.5, weight: .bold)
-                        .foregroundStyle(hasMeta ? Color.studioMuted : Color.studioSubtle)
+                        .studioNumericFont(.caption2, weight: .bold)
+                        .foregroundStyle(hasMeta ? Color.studioFG : Color.studioSubtle)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
-                        .studioWell(cornerRadius: 4)
+                        .modifier(AdaptiveDockPadModifier())
                 }
                 .buttonStyle(.plain)
                 .disabled(!hasMeta)
@@ -245,20 +239,21 @@ public struct TransportDockView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "repeat")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.caption2.weight(.bold))
                         Text("RPT")
-                            .studioMono(size: 9.5, weight: .bold)
+                            .studioNumericFont(.caption2, weight: .bold)
                     }
-                    .foregroundStyle(audio.loop ? Color.studioAccent : Color.studioMuted)
+                    .foregroundStyle(
+                        audio.loop
+                            ? Color.studioAccent
+                            : (hasMeta ? Color.studioFG : Color.studioSubtle)
+                    )
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(audio.loop ? Color.studioAccent.opacity(0.16) : Color.studioWell)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(audio.loop ? Color.studioAccent.opacity(0.55) : Color.studioLine, lineWidth: 1)
+                    .modifier(
+                        AdaptiveDockPadModifier(
+                            activeColor: audio.loop ? .studioAccent : nil
+                        )
                     )
                 }
                 .buttonStyle(.plain)
@@ -276,26 +271,24 @@ public struct TransportDockView: View {
             // Botão CUE (clique ou segure)
             ZStack {
                 Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color(hex: "#1D2638"), Color(hex: "#111622"), Color(hex: "#0B0E17")],
-                            center: .topLeading,
-                            startRadius: 2,
-                            endRadius: cueSize
-                        )
-                    )
+                    .fill(Color.studioRaised)
+                if isHoldingCue {
+                    Circle()
+                        .fill(Color.studioCue.opacity(0.18))
+                }
                 Circle()
                     .strokeBorder(
-                        hasMeta ? Color.studioCue.opacity(isHoldingCue ? 1.0 : 0.78) : Color.white.opacity(0.15),
+                        hasMeta ? Color.studioCue.opacity(isHoldingCue ? 1.0 : 0.78) : Color.studioLineStrong,
                         lineWidth: 2
                     )
                 Text("CUE")
-                    .studioMono(size: compact ? 8.5 : 10, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .foregroundStyle(Color.studioCue)
             }
             .frame(width: cueSize, height: cueSize)
-            .shadow(color: hasMeta ? Color.studioCue.opacity(isHoldingCue ? 0.55 : 0.25) : .clear, radius: 8)
-            .opacity(hasMeta ? 1.0 : 0.4)
+            .opacity(hasMeta ? 1.0 : 0.45)
             .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
@@ -311,6 +304,7 @@ public struct TransportDockView: View {
                     }
             )
             .help("CUE (tecla C): tocando = volta ao CUE · pausado longe = marca CUE · segure no CUE para ouvir")
+            .accessibilityLabel("CUE")
 
             // Botão Play / Pause
             Button {
@@ -318,31 +312,28 @@ public struct TransportDockView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(
-                            RadialGradient(
-                                colors: [Color(hex: "#1D2638"), Color(hex: "#111622"), Color(hex: "#0B0E17")],
-                                center: .topLeading,
-                                startRadius: 2,
-                                endRadius: playSize
-                            )
-                        )
+                        .fill(Color.studioRaised)
+                    if audio.playing {
+                        Circle()
+                            .fill(Color.studioOK.opacity(0.18))
+                    }
                     Circle()
                         .strokeBorder(
-                            audio.playing ? Color.studioOK : (hasMeta ? Color.studioOK.opacity(0.45) : Color.white.opacity(0.15)),
+                            audio.playing ? Color.studioOK : (hasMeta ? Color.studioOK.opacity(0.50) : Color.studioLineStrong),
                             lineWidth: 2
                         )
                     Image(systemName: audio.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: compact ? 13 : 16, weight: .bold))
+                        .font((compact ? Font.caption : Font.callout).weight(.bold))
                         .foregroundStyle(Color.studioOK)
                         .offset(x: audio.playing ? 0 : 1)
                 }
                 .frame(width: playSize, height: playSize)
-                .shadow(color: audio.playing ? Color.studioOK.opacity(0.50) : .clear, radius: 10)
             }
             .buttonStyle(.plain)
             .disabled(!hasMeta)
-            .opacity(hasMeta ? 1.0 : 0.4)
+            .opacity(hasMeta ? 1.0 : 0.45)
             .help(audio.playing ? "Pausar (Espaço)" : "Tocar (Espaço)")
+            .accessibilityLabel(audio.playing ? "Pausar" : "Tocar")
         }
     }
 
@@ -352,23 +343,23 @@ public struct TransportDockView: View {
         HStack(spacing: 8) {
             BadgePill(
                 audio.meta?.deckLabel ?? audio.meta?.badge ?? "STANDBY",
-                color: hasMeta ? accentColor : .studioSubtle
+                color: hasMeta ? accentColor : .studioMuted
             )
 
             if let meta = audio.meta {
                 Text(meta.title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.studioFG)
                     .lineLimit(1)
 
                 Text(meta.subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.studioSubtle)
+                    .font(.caption)
+                    .foregroundStyle(Color.studioMuted)
                     .lineLimit(1)
             } else {
                 Text("Deck pronto · clique em Play em qualquer música, transição ou efeito")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.studioSubtle)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.studioMuted)
                     .lineLimit(1)
             }
 
@@ -386,24 +377,24 @@ public struct TransportDockView: View {
                 if let effectiveBpm {
                     HStack(spacing: 3) {
                         Text(String(format: "%.1f", effectiveBpm))
-                            .studioMono(size: 11, weight: .semibold)
-                            .foregroundStyle(Color.studioFG)
+                            .studioNumericFont(.caption, weight: .semibold)
+                            .foregroundStyle(Color.studioWellFG)
                         Text("BPM")
-                            .studioMono(size: 10)
-                            .foregroundStyle(Color.studioSubtle)
+                            .studioNumericFont(.caption2)
+                            .foregroundStyle(Color.studioWellMuted)
                     }
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .studioWell(cornerRadius: 5)
+                    .studioLCD(cornerRadius: 5)
                 }
 
                 HStack(spacing: 4) {
                     Text(MusicMetadata.formatTimePrecise(audio.currentTime))
-                        .studioMono(size: 11, weight: .semibold)
-                        .foregroundStyle(Color.studioFG)
+                        .studioNumericFont(.caption, weight: .semibold)
+                        .foregroundStyle(Color.studioWellFG)
                     Text("/")
-                        .studioMono(size: 11)
-                        .foregroundStyle(Color.studioSubtle)
+                        .studioNumericFont(.caption)
+                        .foregroundStyle(Color.studioWellMuted)
                     Button {
                         showRemaining.toggle()
                     } label: {
@@ -412,15 +403,16 @@ public struct TransportDockView: View {
                                 ? "-\(MusicMetadata.formatTimePrecise(remainingSec))"
                                 : MusicMetadata.formatTimePrecise(audio.duration)
                         )
-                        .studioMono(size: 11)
-                        .foregroundStyle(Color.studioMuted)
+                        .studioNumericFont(.caption)
+                        .foregroundStyle(Color.studioWellMuted)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
+                    .controlSize(.mini)
                     .help("Clique para alternar tempo restante / duração total")
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .studioWell(cornerRadius: 5)
+                .studioLCD(cornerRadius: 5)
             }
         }
     }
@@ -455,7 +447,8 @@ public struct TransportDockView: View {
         )
         .overlay(alignment: .topLeading) {
             if let reg = audio.loopRegion {
-                BadgePill("LOOP \(reg.label)", color: .studioAccent)
+                BadgePill("LOOP \(reg.label)", color: .studioWellAccent)
+                    .background(Color.studioWell.opacity(0.82), in: Capsule())
                     .padding(4)
                     .allowsHitTesting(false)
             }
@@ -466,8 +459,8 @@ public struct TransportDockView: View {
         HStack(spacing: 8) {
             HStack(spacing: 4) {
                 Text("JUMP")
-                    .studioMono(size: 9, weight: .semibold)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2, weight: .semibold)
+                    .foregroundStyle(Color.studioMuted)
 
                 ForEach([-8, -4, -1, 1, 4, 8], id: \.self) { delta in
                     let label = hasBpm
@@ -477,11 +470,11 @@ public struct TransportDockView: View {
                         audio.beatJump(Double(delta))
                     } label: {
                         Text(delta == 1 ? "+1b" : delta == -1 ? "-1b" : label)
-                            .studioMono(size: 9.5, weight: .medium)
-                            .foregroundStyle(hasMeta ? Color.studioMuted : Color.studioSubtle)
+                            .studioNumericFont(.caption2, weight: .medium)
+                            .foregroundStyle(hasMeta ? Color.studioFG : Color.studioSubtle)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .studioWell(cornerRadius: 4)
+                            .modifier(AdaptiveDockPadModifier())
                     }
                     .buttonStyle(.plain)
                     .disabled(!hasMeta)
@@ -492,25 +485,22 @@ public struct TransportDockView: View {
 
             HStack(spacing: 4) {
                 Text("LOOP")
-                    .studioMono(size: 9, weight: .semibold)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2, weight: .semibold)
+                    .foregroundStyle(Color.studioMuted)
 
                 if hasHighlight {
                     Button {
                         audio.toggleHighlightLoop()
                     } label: {
                         Text("TRECHO")
-                            .studioMono(size: 9.5, weight: .bold)
-                            .foregroundStyle(highlightLoopActive ? Color.studioFX : Color.studioMuted)
+                            .studioNumericFont(.caption2, weight: .bold)
+                            .foregroundStyle(highlightLoopActive ? Color.studioFX : Color.studioFG)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(highlightLoopActive ? Color.studioFX.opacity(0.20) : Color.studioWell)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(highlightLoopActive ? Color.studioFX : Color.studioLine, lineWidth: 1)
+                            .modifier(
+                                AdaptiveDockPadModifier(
+                                    activeColor: highlightLoopActive ? .studioFX : nil
+                                )
                             )
                     }
                     .buttonStyle(.plain)
@@ -523,16 +513,17 @@ public struct TransportDockView: View {
                         audio.setBeatLoop(beats)
                     } label: {
                         Text("\(Int(beats))")
-                            .studioMono(size: 9.5, weight: .bold)
-                            .foregroundStyle(active ? Color.studioAccent : Color.studioMuted)
-                            .frame(width: 24, height: 18)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(active ? Color.studioAccent.opacity(0.20) : Color.studioWell)
+                            .studioNumericFont(.caption2, weight: .bold)
+                            .foregroundStyle(
+                                active
+                                    ? Color.studioAccent
+                                    : (hasMeta && hasBpm ? Color.studioFG : Color.studioSubtle)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(active ? Color.studioAccent : Color.studioLine, lineWidth: 1)
+                            .frame(width: 24, height: 18)
+                            .modifier(
+                                AdaptiveDockPadModifier(
+                                    activeColor: active ? .studioAccent : nil
+                                )
                             )
                     }
                     .buttonStyle(.plain)
@@ -545,17 +536,12 @@ public struct TransportDockView: View {
                         audio.clearLoopRegion()
                     } label: {
                         Text("EXIT")
-                            .studioMono(size: 9.5, weight: .bold)
+                            .studioNumericFont(.caption2, weight: .bold)
                             .foregroundStyle(Color.studioBad)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.studioBad.opacity(0.15))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(Color.studioBad.opacity(0.45), lineWidth: 1)
+                            .modifier(
+                                AdaptiveDockPadModifier(activeColor: .studioBad)
                             )
                     }
                     .buttonStyle(.plain)
@@ -571,33 +557,29 @@ public struct TransportDockView: View {
         VStack(spacing: 4) {
             HStack {
                 Text("MONITOR EQ · FILTER")
-                    .studioMono(size: 8.5, weight: .semibold)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2, weight: .semibold)
+                    .foregroundStyle(Color.studioMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer()
                 Button {
                     audio.resetMixer()
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 8, weight: .bold))
                         Text("FLAT")
-                            .studioMono(size: 8.5, weight: .bold)
                     }
-                    .foregroundStyle(audio.hasActiveDsp() ? Color.studioCue : Color.studioSubtle)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(audio.hasActiveDsp() ? Color.studioCue.opacity(0.18) : Color.clear)
-                    )
+                    .studioNumericFont(.caption2, weight: .bold)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(Color.studioCue)
                 .disabled(!audio.hasActiveDsp())
                 .help("Zerar EQ, Color Filter e Pitch")
             }
 
             HStack(spacing: 8) {
-                eqChannel(label: "HI", short: "H", band: .high, value: audio.eqHigh, killed: audio.killHigh, color: Color(hex: "#7DD3FC"))
+                eqChannel(label: "HI", short: "H", band: .high, value: audio.eqHigh, killed: audio.killHigh, color: Color.studioAdaptiveHex("#7DD3FC"))
                 eqChannel(label: "MID", short: "M", band: .mid, value: audio.eqMid, killed: audio.killMid, color: .studioAccent)
                 eqChannel(label: "LOW", short: "L", band: .low, value: audio.eqLow, killed: audio.killLow, color: .studioDeckB)
 
@@ -626,19 +608,17 @@ public struct TransportDockView: View {
                         audio.setFilterKnob(0)
                     } label: {
                         let isFlat = abs(audio.filterKnob) < 0.035
-                        let col: Color = isFlat ? .studioSubtle : (audio.filterKnob < 0 ? .studioAccent : .studioCue)
+                        let col: Color = isFlat ? .studioMuted : (audio.filterKnob < 0 ? .studioAccent : .studioCue)
                         Text(filterTag)
-                            .studioMono(size: 8.5, weight: .bold)
+                            .studioNumericFont(.caption2, weight: .bold)
                             .foregroundStyle(col)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .fill(isFlat ? Color.studioWell : col.opacity(0.20))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .strokeBorder(isFlat ? Color.studioLine : col, lineWidth: 1)
+                            .modifier(
+                                AdaptiveDockPadModifier(
+                                    cornerRadius: 4,
+                                    activeColor: isFlat ? nil : col
+                                )
                             )
                     }
                     .buttonStyle(.plain)
@@ -646,7 +626,7 @@ public struct TransportDockView: View {
                 }
             }
         }
-        .frame(width: 196)
+        .frame(width: 204)
     }
 
     private func eqChannel(label: String, short: String, band: EQBand, value: Double, killed: Bool, color: Color) -> some View {
@@ -673,17 +653,15 @@ public struct TransportDockView: View {
                 audio.toggleKill(band: band)
             } label: {
                 Text(killed ? "×\(short)" : label)
-                    .studioMono(size: 8.5, weight: .bold)
-                    .foregroundStyle(killed ? Color.studioBad : Color.studioSubtle)
+                    .studioNumericFont(.caption2, weight: .bold)
+                    .foregroundStyle(killed ? Color.studioBad : Color.studioMuted)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(killed ? Color.studioBad.opacity(0.22) : Color.studioWell)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(killed ? Color.studioBad : Color.studioLine, lineWidth: 1)
+                    .modifier(
+                        AdaptiveDockPadModifier(
+                            cornerRadius: 4,
+                            activeColor: killed ? .studioBad : nil
+                        )
                     )
             }
             .buttonStyle(.plain)
@@ -695,31 +673,23 @@ public struct TransportDockView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("TEMPO")
-                    .studioMono(size: 8.5, weight: .semibold)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2, weight: .semibold)
+                    .foregroundStyle(Color.studioMuted)
                 Spacer()
                 Button {
                     audio.toggleKeyLock()
                 } label: {
-                    HStack(spacing: 2) {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 7.5))
-                        Text("KEY")
-                            .studioMono(size: 8.5, weight: .bold)
+                    StudioToggleButtonLabel(isActive: audio.keyLock) {
+                        HStack(spacing: 2) {
+                            Image(systemName: audio.keyLock ? "lock.fill" : "lock.open")
+                            Text("KEY")
+                        }
+                        .studioNumericFont(.caption2, weight: .bold)
                     }
-                    .foregroundStyle(audio.keyLock ? Color.studioAccent : Color.studioSubtle)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(audio.keyLock ? Color.studioAccent.opacity(0.16) : Color.studioWell)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(audio.keyLock ? Color.studioAccent.opacity(0.45) : Color.studioLine, lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
+                .modifier(StudioNativeToggleModifier(isActive: audio.keyLock, tint: .studioAccent))
+                .controlSize(.mini)
+                .accessibilityAddTraits(audio.keyLock ? .isSelected : [])
                 .help(audio.keyLock ? "Key Lock ligado (mantém o tom)" : "Key Lock desligado (modo vinil)")
             }
 
@@ -731,6 +701,7 @@ public struct TransportDockView: View {
                 in: -12...12,
                 step: 0.1
             )
+            .controlSize(.small)
             .tint(Color.studioAccent)
 
             HStack {
@@ -738,20 +709,21 @@ public struct TransportDockView: View {
                     audio.resetPitch()
                 } label: {
                     Text(String(format: "%@%.1f%%", audio.pitchPct > 0 ? "+" : "", audio.pitchPct))
-                        .studioMono(size: 10, weight: abs(audio.pitchPct) > 0.05 ? .semibold : .regular)
+                        .studioNumericFont(.caption2, weight: abs(audio.pitchPct) > 0.05 ? .semibold : .regular)
                         .foregroundStyle(abs(audio.pitchPct) > 0.05 ? Color.studioAccent : Color.studioMuted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
+                .controlSize(.mini)
                 .help("Clique para voltar a 0.0%")
 
                 Spacer()
 
                 Text("±12%")
-                    .studioMono(size: 8.5)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2)
+                    .foregroundStyle(Color.studioMuted)
             }
         }
-        .frame(width: 92)
+        .frame(width: 104)
     }
 
     // MARK: - Master: Espectro 64-bandas + VU + Volume + Recolher
@@ -771,10 +743,10 @@ public struct TransportDockView: View {
                     let x = CGFloat(i) * (barW + gap)
                     let rect = CGRect(x: x, y: size.height - barH - 2, width: barW, height: barH)
                     let frac = Double(i) / Double(max(1, count - 1))
-                    let color: Color = frac < 0.33 ? .studioDeckB : (frac < 0.72 ? .studioAccent : .studioFX)
+                    let color: Color = frac < 0.33 ? .studioWellDeckB : (frac < 0.72 ? .studioWellAccent : .studioWellFX)
                     context.fill(
                         Path(roundedRect: rect, cornerRadius: 0.8),
-                        with: .color(audio.playing ? color.opacity(0.45 + 0.55 * Double(level)) : Color.white.opacity(0.08))
+                        with: .color(audio.playing ? color.opacity(0.45 + 0.55 * Double(level)) : Color.studioWellTrack)
                     )
                 }
             }
@@ -790,27 +762,29 @@ public struct TransportDockView: View {
                     .padding(4)
                     .studioLCD(cornerRadius: 5)
                 Text("L · R")
-                    .studioMono(size: 8)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(Color.studioMuted)
             }
 
             // Master volume & collapse
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("MASTER")
-                        .studioMono(size: 8.5, weight: .semibold)
-                        .foregroundStyle(Color.studioSubtle)
+                        .studioNumericFont(.caption2, weight: .semibold)
+                        .foregroundStyle(Color.studioMuted)
                     Spacer()
                     Button {
                         compact = true
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color.studioMuted)
-                            .frame(width: 22, height: 18)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .foregroundStyle(Color.studioMuted)
                     .help("Recolher Console DJ")
+                    .accessibilityLabel("Recolher Console DJ")
                 }
 
                 Slider(
@@ -820,12 +794,13 @@ public struct TransportDockView: View {
                     ),
                     in: 0...1
                 )
+                .controlSize(.small)
                 .tint(Color.studioAccent)
 
                 HStack {
                     muteButton
                     Text(audio.muted ? "MUTE" : "\(Int((audio.volume * 100).rounded()))%")
-                        .studioMono(size: 10, weight: .medium)
+                        .studioNumericFont(.caption2, weight: .medium)
                         .foregroundStyle(audio.muted ? Color.studioBad : Color.studioMuted)
                 }
             }
@@ -838,10 +813,86 @@ public struct TransportDockView: View {
             audio.toggleMute()
         } label: {
             Image(systemName: (audio.muted || audio.volume == 0) ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                .font(.system(size: 12))
                 .foregroundStyle((audio.muted || audio.volume == 0) ? Color.studioBad : Color.studioAccent)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
         .help((audio.muted || audio.volume == 0) ? "Ativar som" : "Silenciar")
+        .accessibilityLabel((audio.muted || audio.volume == 0) ? "Ativar som" : "Silenciar")
+    }
+}
+
+private struct AdaptiveDockPadModifier: ViewModifier {
+    var cornerRadius: CGFloat = 5
+    var activeColor: Color?
+    var borderColor: Color = .studioLineStrong
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let tintAlpha = colorScheme == .dark ? 0.20 : 0.13
+
+        content
+            .background {
+                shape
+                    .fill(Color.studioRaised)
+                    .overlay {
+                        if let activeColor {
+                            shape.fill(activeColor.opacity(tintAlpha))
+                        }
+                    }
+            }
+            .overlay(
+                shape.strokeBorder(
+                    activeColor ?? borderColor,
+                    lineWidth: activeColor != nil ? 1.2 : 1
+                )
+            )
+    }
+}
+
+private struct StudioToggleButtonLabel<Content: View>: View {
+    let isActive: Bool
+    let content: Content
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    init(isActive: Bool, @ViewBuilder content: () -> Content) {
+        self.isActive = isActive
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .foregroundStyle(foregroundColor)
+    }
+
+    private var foregroundColor: Color {
+        if isActive {
+            if isEnabled && controlActiveState != .inactive {
+                return .studioAccentFG
+            }
+            return isEnabled ? .primary : .secondary
+        }
+        return isEnabled ? .studioMuted : .studioSubtle
+    }
+}
+
+private struct StudioNativeToggleModifier: ViewModifier {
+    let isActive: Bool
+    let tint: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isActive {
+            content
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+        } else {
+            content
+                .buttonStyle(.bordered)
+        }
     }
 }

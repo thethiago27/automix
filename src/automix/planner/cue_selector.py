@@ -6,8 +6,19 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..domain import BeatCut, CreativityLevel, LoopSpec, MixMode, TrackAnalysis, tonnetz_distance
-from ..ml.trainer import STRETCH_COST_BACKSPIN, STRETCH_COST_SHORT, transition_stretch_cost
+from ..analysis import detect_all_drops, strong_weak_beat_alignment_score, vocal_boundary_cleanliness
+from ..domain import (
+    BeatCut,
+    CreativityLevel,
+    LoopMode,
+    LoopRole,
+    LoopSpec,
+    MixMode,
+    TrackAnalysis,
+    tiv_beatwise_similarity,
+    tonnetz_distance,
+)
+from ..ml.trainer import STRETCH_COST_BACKSPIN, STRETCH_COST_CUT, STRETCH_COST_SHORT, transition_stretch_cost
 
 
 @dataclass(frozen=True)
@@ -19,6 +30,38 @@ class CuePairDecision:
     harmonic_clash: float
     energy_jump: float
     score: float
+    archetype: str = "outro_intro"
+    tiv_similarity: float = 0.7
+
+
+def _track_drops(track: TrackAnalysis) -> list[int]:
+    n = len(track.profile)
+    drops = list(detect_all_drops(track.profile, track.grid))
+    if track.drop is not None and 0 <= track.drop < n and track.drop not in drops:
+        drops.append(track.drop)
+    return sorted(set(drops))
+
+
+def _section_at(track: TrackAnalysis, beat: int) -> str:
+    if not track.sections:
+        return "verse"
+    b = max(0, beat)
+    for sec in track.sections:
+        if sec.start_beat <= b < sec.end_beat:
+            return sec.label
+    if b >= track.sections[-1].end_beat:
+        return track.sections[-1].label
+    return track.sections[0].label
+
+
+def _snap_p2_bars(target: int, max_beats: int, bpb: int) -> int:
+    if bpb == 4:
+        cap = min(target, max_beats)
+        for cand in (64, 32, 16, 8, 4):
+            if cand <= cap:
+                return cand
+        return 4
+    return max(4, min(target, max_beats))
 
 
 def choose_transition_length(
@@ -27,10 +70,13 @@ def choose_transition_length(
     camelot_score: float = 1.0,
     requested_beats: int | None = None,
     mix_mode: MixMode = "club",
+    *,
+    creativity: CreativityLevel = "club",
+    archetype: str | None = None,
 ) -> int:
-    """Define a duração ideal da transição em batidas (múltiplo de compasso: 8, 16 ou 32)."""
+    """Define a duração ideal da transição em batidas (4, 8, 16, 32 ou 64 batidas — Kim 2020 Fig. 6)."""
     max_possible = min(len(a.profile) // 3, len(b.profile) // 3)
-    bpb = a.grid.beats_per_bar
+    bpb = max(1, a.grid.beats_per_bar)
     max_bars = max(1, max_possible // bpb)
     max_beats = max(4, max_bars * bpb)
 
@@ -39,27 +85,73 @@ def choose_transition_length(
         return min(snapped, max_beats)
 
     cost = transition_stretch_cost(a.bpm, b.bpm)
+    min_len = min(len(a.profile), len(b.profile))
+    voc_avg = 0.5 * (a.vocal_density + b.vocal_density)
 
-    # Quick-mix / Festival: viradas mais ágeis e dinâmicas (8 ou 16 batidas)
-    if mix_mode in ("quick_mix", "festival"):
-        if cost > STRETCH_COST_SHORT:
+    # Preserva faixas curtas de teste/demo (< 80 batidas) dentro de limites seguros
+    if min_len < 80:
+        if cost > STRETCH_COST_CUT:
+            target = 4 if (creativity == "festival" or mix_mode in ("quick_mix", "festival")) else 8
+        elif mix_mode in ("quick_mix", "festival") or cost > STRETCH_COST_SHORT:
             target = 8
-        elif cost <= 0.05 and max_beats >= 16:
+        else:
+            target = 16
+        return _snap_p2_bars(target, max_beats, bpb)
+
+    # Cortes rápidos (4 ou 8 batidas) para saltos extremos de BPM ou drop-swaps decisivos
+    if cost > STRETCH_COST_CUT:
+        target = 4 if (creativity == "festival" or mix_mode in ("quick_mix", "festival")) else 8
+        return _snap_p2_bars(target, max_beats, bpb)
+
+    if cost > STRETCH_COST_BACKSPIN:
+        target = 4 if (creativity == "festival" and camelot_score < 0.55) else 8
+        return _snap_p2_bars(target, max_beats, bpb)
+
+    if mix_mode in ("quick_mix", "festival"):
+        if cost > STRETCH_COST_SHORT or camelot_score < 0.58:
+            target = 4 if (creativity == "festival" and camelot_score < 0.50) else 8
+        elif archetype == "drop_x_drop" and creativity != "subtle":
+            target = 4 if (creativity == "festival" and camelot_score < 0.65) else 8
+        elif cost <= 0.05 and max_beats >= 16 and voc_avg <= 0.35:
             target = 16
         else:
             target = 8
-        return min(target, max_beats)
+        return _snap_p2_bars(target, max_beats, bpb)
 
-    # Mudança brusca de andamento -> transição curta e decisiva (8 batidas)
-    if cost > STRETCH_COST_BACKSPIN:
+    if mix_mode == "full":
+        if cost <= 0.03 and camelot_score >= 0.78 and voc_avg <= 0.28 and max_beats >= 64:
+            target = 64
+        elif cost <= 0.06 and max_beats >= 32:
+            target = 32
+        elif cost <= STRETCH_COST_SHORT and max_beats >= 16:
+            target = 16
+        else:
+            target = 8
+        return _snap_p2_bars(target, max_beats, bpb)
+
+    # Modo club: desbloqueia 32/64 batidas para blends estruturais e 4/8 batidas para drop-swaps/cortes
+    if cost > STRETCH_COST_SHORT:
+        target = 4 if (creativity == "festival" and camelot_score < 0.45) else 8
+    elif archetype == "drop_x_drop" and creativity != "subtle":
+        target = 4 if (creativity == "festival" and camelot_score < 0.60) else 8
+    elif archetype == "drop_x_intro_buildup" and creativity == "festival" and voc_avg > 0.35:
         target = 8
-    # Andamento próximo -> mix longo de frase completa (32 ou 16 batidas)
-    elif cost <= 0.05 and max_beats >= 32:
-        target = 32 if mix_mode == "full" else 16
-    else:
+    elif (
+        cost <= 0.03
+        and camelot_score >= 0.85
+        and voc_avg <= 0.22
+        and max_beats >= 64
+        and archetype in (None, "outro_x_intro", "drop_outro_x_buildup_drop")
+    ):
+        target = 64
+    elif cost <= 0.055 and camelot_score >= 0.70 and voc_avg <= 0.32 and max_beats >= 32:
+        target = 32
+    elif max_beats >= 16 and voc_avg <= 0.48:
         target = 16
+    else:
+        target = 8
 
-    return min(target, max_beats)
+    return _snap_p2_bars(target, max_beats, bpb)
 
 
 def _smart_excerpt_candidates(
@@ -67,58 +159,124 @@ def _smart_excerpt_candidates(
     n_beats: int,
     mix_mode: MixMode,
     min_cue_in: int = 0,
+    *,
+    creativity: CreativityLevel = "club",
 ) -> tuple[list[int], list[int]]:
-    """Enriquece os candidatos de Cue-In e Cue-Out de acordo com o modo de seleção de trechos."""
+    """Enriquece os candidatos de Cue-In e Cue-Out cobrindo os 4 arquétipos empíricos (Kim 2024)."""
     n = len(track.profile)
     bpb = max(1, track.grid.beats_per_bar)
     in_cands = [c for c in track.cue_in_candidates if 0 <= c <= max(0, n - n_beats - 4)]
     out_cands = [c for c in track.cue_out_candidates if min_cue_in + n_beats + 4 <= c <= n]
 
-    # Em faixas curtas (< 80 batidas, ex.: demos e testes), preserva candidatos originais sem cortar demais
+    # Em faixas curtas (< 80 batidas) ou modo full, preserva candidatos originais sem cortar demais
     if mix_mode == "full" or n < 80:
         return in_cands, out_cands
 
     hl_in: list[int] = []
     hl_out: list[int] = []
+    drops = _track_drops(track)
+
+    # 1. Candidatos guiados por múltiplos drops (Arquétipos Drop->Outro x Buildup->Drop e Drop x Drop)
+    for d in drops:
+        d_bar = track.grid.snap_to_bar(d)
+        # Entrega exata do drop ao fim da transição: cue_in_b + n_beats == drop_b
+        c_deliver = d_bar - n_beats
+        if 0 <= c_deliver <= n - n_beats - 4 and (n - d_bar >= 32):
+            hl_in.append(c_deliver)
+        # Entrega alinhada à frase mais próxima (4 compassos) quando próximo do buildup
+        c_phrase = track.grid.snap_to_phrase(max(0, c_deliver), phrase_bars=4)
+        if 0 <= c_phrase <= n - n_beats - 4 and abs((c_phrase + n_beats) - d_bar) <= bpb:
+            hl_in.append(c_phrase)
+        # Entrada direta no drop (Drop x Drop) respeitando sustentação >= 32 batidas
+        if 0 <= d_bar <= n - n_beats - 4 and (n - d_bar >= 32):
+            hl_in.append(d_bar)
+        # Saída após sustentação mínima de 32 batidas no drop/core (Turrell et al. 2025)
+        for sustain in (32 + n_beats, 48 + n_beats, 32):
+            c_out_d = track.grid.snap_to_bar(min(n, d_bar + sustain), "floor")
+            if min_cue_in + n_beats + 4 <= c_out_d <= n and c_out_d >= d_bar + 32:
+                hl_out.append(c_out_d)
 
     if mix_mode in ("quick_mix", "festival"):
-        # Prioriza os melhores trechos detectados (buildup + drop principal / clímax)
         for hl in track.highlights:
-            c_in = track.grid.snap_to_bar(max(0, hl.start_beat))
-            # Em quick_mix/festival queremos 1 frase completa + transição (~40 a 72 batidas no total)
+            c_in = track.grid.snap_to_phrase(max(0, hl.start_beat), phrase_bars=4)
+            if c_in > n - n_beats - 4:
+                c_in = track.grid.snap_to_bar(max(0, hl.start_beat))
             target_len = 48 if mix_mode == "festival" else 64
             c_out = track.grid.snap_to_bar(min(n - bpb, max(hl.end_beat, c_in + target_len)), "floor")
-            if c_in <= n - n_beats - 4:
+            if 0 <= c_in <= n - n_beats - 4:
                 hl_in.append(c_in)
-            if c_out >= max(min_cue_in + n_beats + 8, c_in + n_beats + 16) and c_out <= n:
+            if min_cue_in + n_beats + 8 <= c_out <= n and c_out >= c_in + n_beats + 16:
                 hl_out.append(c_out)
 
-        if track.drop is not None:
-            d_bar = track.grid.snap_to_bar(track.drop)
-            # Entra 8-16 batidas antes do drop (buildup) e sai 32-48 batidas depois
-            pre = bpb * (2 if mix_mode == "festival" else 4)
-            post = bpb * (8 if mix_mode == "festival" else 12)
-            c_in = max(track.grid.downbeat_phase, d_bar - pre)
-            c_out = min(n, track.grid.snap_to_bar(min(n, d_bar + post), "floor"))
-            if c_in <= n - n_beats - 4:
-                hl_in.append(c_in)
-            if c_out >= max(min_cue_in + n_beats + 8, c_in + n_beats + 16):
-                hl_out.append(c_out)
-    elif mix_mode == "club":
-        # Modo Club: pula intros muito vazios e encerra após o pico/outro rítmico (~55% a 85% da faixa)
-        for sec in track.sections:
-            if sec.label in ("verse", "buildup") and sec.start_beat <= int(n * 0.35):
-                c_in = track.grid.snap_to_bar(sec.start_beat)
-                if c_in <= n - n_beats - 4:
-                    hl_in.append(c_in)
-            if sec.label in ("outro", "breakdown") and sec.start_beat >= int(n * 0.55):
-                c_out = track.grid.snap_to_bar(min(n, sec.start_beat + n_beats), "floor")
-                if c_out >= min_cue_in + n_beats + 16:
-                    hl_out.append(c_out)
+    # 2. Candidatos alinhados à frase por seções (Intro / Buildup / Drop / Breakdown / Outro)
+    for sec in track.sections:
+        if sec.label in ("buildup", "intro", "verse", "drop"):
+            c_phrase = track.grid.snap_to_phrase(max(0, sec.start_beat), phrase_bars=4)
+            c_bar = track.grid.snap_to_bar(max(0, sec.start_beat))
+            for cand in (c_phrase, c_bar):
+                ok_club = mix_mode != "club" or sec.start_beat <= int(n * 0.60) or sec.label == "buildup"
+                if 0 <= cand <= n - n_beats - 4 and ok_club:
+                    hl_in.append(cand)
+        if sec.label in ("outro", "breakdown", "drop") and sec.end_beat >= min_cue_in + n_beats + 8:
+            c_end_p = track.grid.snap_to_phrase(min(n, sec.end_beat), phrase_bars=4)
+            c_end_b = track.grid.snap_to_bar(min(n, sec.start_beat + n_beats), "floor")
+            for cand in (c_end_p, sec.end_beat, c_end_b):
+                c_ok = track.grid.snap_to_bar(min(n, cand), "floor")
+                if min_cue_in + n_beats + 8 <= c_ok <= n and (sec.start_beat >= int(n * 0.35) or sec.label == "drop"):
+                    hl_out.append(c_ok)
 
-    merged_in = list(dict.fromkeys(hl_in + in_cands))
-    merged_out = list(dict.fromkeys(hl_out + out_cands))
+    if creativity == "subtle":
+        # Em criatividade sutil, prioriza entradas clássicas (intro/outro) antes dos saltos de drop
+        merged_in = list(dict.fromkeys(in_cands + hl_in))
+        merged_out = list(dict.fromkeys(out_cands + hl_out))
+    else:
+        merged_in = list(dict.fromkeys(hl_in + in_cands))
+        merged_out = list(dict.fromkeys(hl_out + out_cands))
     return merged_in, merged_out
+
+
+def _classify_archetype(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    cue_out_a: int,
+    cue_in_b: int,
+    n_beats: int,
+    drops_a: list[int],
+    drops_b: list[int],
+) -> tuple[str, int, bool]:
+    """Classifica o par `(cue_out_a, cue_in_b)` num dos 4 arquétipos empíricos de Kim (2024, §5.3.5).
+
+    Retorna `(archetype, dist_to_delivered_drop_b, b_delivers_or_enters_drop)`.
+    """
+    bpb_b = max(1, b.grid.beats_per_bar)
+    sec_a = _section_at(a, max(0, cue_out_a - max(1, n_beats // 2)))
+    sec_a_start = _section_at(a, max(0, cue_out_a - n_beats))
+    sec_b_in = _section_at(b, cue_in_b)
+    sec_b_mid = _section_at(b, min(len(b.profile) - 1, cue_in_b + max(0, n_beats // 2)))
+    sec_b_end = _section_at(b, min(len(b.profile) - 1, cue_in_b + n_beats))
+
+    deliver_dists = [abs((cue_in_b + n_beats) - d) for d in drops_b]
+    deliver_dist = min(deliver_dists, default=999)
+    exact_deliver = deliver_dist <= 1
+
+    b_direct_drop = any(abs(cue_in_b - d) <= min(2, bpb_b) for d in drops_b) or (
+        sec_b_in == "drop" and not exact_deliver
+    )
+    a_from_drop = (
+        sec_a == "drop"
+        or sec_a_start == "drop"
+        or any(d <= cue_out_a - max(1, n_beats // 2) and cue_out_a <= d + 64 for d in drops_a)
+    )
+
+    if b_direct_drop and (a_from_drop or sec_a in ("drop", "verse")):
+        return "drop_x_drop", deliver_dist, True
+    if exact_deliver or (sec_b_in == "buildup" and sec_b_end == "drop"):
+        return "drop_outro_x_buildup_drop", deliver_dist, True
+    if a_from_drop and (sec_b_in in ("intro", "buildup", "verse") or sec_b_mid in ("intro", "buildup")):
+        return "drop_x_intro_buildup", deliver_dist, False
+    if b_direct_drop:
+        return "drop_x_drop", deliver_dist, True
+    return "outro_x_intro", deliver_dist, False
 
 
 def select_cue_pair(
@@ -128,20 +286,50 @@ def select_cue_pair(
     min_cue_in_a: int = 0,
     requested_beats: int | None = None,
     mix_mode: MixMode = "club",
+    *,
+    creativity: CreativityLevel = "club",
+    min_drop_sustain_until: int | None = None,
 ) -> CuePairDecision:
-    """Avalia pares candidatos `(cue_out_a, cue_in_b)` por choque vocal, Tonnetz, energia e modo de seleção."""
-    n_beats = choose_transition_length(a, b, camelot_score, requested_beats=requested_beats, mix_mode=mix_mode)
+    """Avalia os 4 arquétipos empíricos de Kim (2024), TIV, ritmo forte/fraco e sustentação de drop (Turrell 2025)."""
+    n_beats = choose_transition_length(
+        a, b, camelot_score, requested_beats=requested_beats, mix_mode=mix_mode, creativity=creativity,
+    )
 
     na = len(a.profile)
     nb = len(b.profile)
-    min_out_a = min(na, max(min_cue_in_a + n_beats + 4, n_beats))
+    min_solo_pad = 12 if na >= min_cue_in_a + n_beats + 12 else 4
+    min_out_a = min(na, max(min_cue_in_a + n_beats + min_solo_pad, n_beats))
 
-    _, out_cands = _smart_excerpt_candidates(a, n_beats, mix_mode=mix_mode, min_cue_in=min_cue_in_a)
+    _, out_cands = _smart_excerpt_candidates(
+        a, n_beats, mix_mode=mix_mode, min_cue_in=min_cue_in_a, creativity=creativity,
+    )
     out_cands = [c for c in out_cands if min_out_a <= c <= na]
+
+    drops_a = _track_drops(a)
+    drops_b = _track_drops(b)
+
+    # Condição de contorno de Turrell et al. (2025): se A recebeu/possui drop ativo, sustenta >= 32 batidas
+    sustain_floor = min_drop_sustain_until
+    if sustain_floor is None and na >= 80:
+        for d in drops_a:
+            if min_cue_in_a - 4 <= d <= min_cue_in_a + 32 and na >= d + 32 + n_beats + 4:
+                sustain_floor = d + 32
+                break
+    if sustain_floor is not None and na >= sustain_floor + n_beats:
+        sustained_out = [c for c in out_cands if c - n_beats >= sustain_floor]
+        if sustained_out:
+            out_cands = sustained_out
+        else:
+            sustained_exit = [c for c in out_cands if c >= sustain_floor]
+            if sustained_exit:
+                out_cands = sustained_exit
+            else:
+                out_cands.append(min(na, max(min_out_a, a.grid.snap_to_bar(sustain_floor + n_beats, "ceil"))))
+
     if not out_cands:
         out_cands = [max(min_out_a, a.grid.snap_to_bar(na - a.grid.beats_per_bar, "floor"))]
 
-    in_cands, _ = _smart_excerpt_candidates(b, n_beats, mix_mode=mix_mode, min_cue_in=0)
+    in_cands, _ = _smart_excerpt_candidates(b, n_beats, mix_mode=mix_mode, min_cue_in=0, creativity=creativity)
     in_cands = [c for c in in_cands if 0 <= c <= max(0, nb - n_beats - 4)]
     if not in_cands:
         in_cands = [min(b.grid.downbeat_phase, max(0, nb - n_beats))]
@@ -149,6 +337,8 @@ def select_cue_pair(
     best: CuePairDecision | None = None
     ea_full = a.profile.energy_normalized()
     eb_full = b.profile.energy_normalized()
+    bpb_a = max(1, a.grid.beats_per_bar)
+    bpb_b = max(1, b.grid.beats_per_bar)
 
     # Alvo de duração solo da faixa A dependendo do mix_mode (apenas para faixas longas)
     target_span_a: float | None = None
@@ -159,6 +349,29 @@ def select_cue_pair(
             target_span_a = 72.0
         elif mix_mode == "club":
             target_span_a = max(80.0, na * 0.68)
+        if sustain_floor is not None and target_span_a is not None:
+            target_span_a = max(target_span_a, float(sustain_floor + n_beats - min_cue_in_a))
+
+    arch_weights: dict[CreativityLevel, dict[str, float]] = {
+        "subtle": {
+            "outro_x_intro": 0.08,
+            "drop_outro_x_buildup_drop": 0.07,
+            "drop_x_intro_buildup": 0.05,
+            "drop_x_drop": 0.02,
+        },
+        "club": {
+            "drop_outro_x_buildup_drop": 0.14,
+            "drop_x_intro_buildup": 0.10,
+            "drop_x_drop": 0.09,
+            "outro_x_intro": 0.06,
+        },
+        "festival": {
+            "drop_outro_x_buildup_drop": 0.20,
+            "drop_x_drop": 0.17,
+            "drop_x_intro_buildup": 0.10,
+            "outro_x_intro": 0.03,
+        },
+    }
 
     for idx_a, cue_out in enumerate(out_cands):
         pa = a.profile.slice_beats(cue_out - n_beats, cue_out)
@@ -167,33 +380,82 @@ def select_cue_pair(
         pacing_bonus = 0.0
         if target_span_a is not None:
             span = float(cue_out - min_cue_in_a)
-            pacing_bonus = 0.14 * max(0.0, 1.0 - abs(span - target_span_a) / max(32.0, target_span_a))
+            pacing_bonus = 0.12 * max(0.0, 1.0 - abs(span - target_span_a) / max(32.0, target_span_a))
+
+        a_phrase_dist = abs(cue_out - a.grid.snap_to_phrase(cue_out, phrase_bars=4))
+        a_bar_aligned = ((cue_out - a.grid.downbeat_phase) % bpb_a) == 0
 
         for idx_b, cue_in in enumerate(in_cands):
             pb = b.profile.slice_beats(cue_in, cue_in + n_beats)
             eb_win = float(np.mean(eb_full[cue_in : min(nb, cue_in + n_beats)]))
 
-            # Choque vocal simultâneo na janela (queremos próximo de 0)
             voc_ov = float(np.mean(pa.vocal_activity * pb.vocal_activity))
-            # Dissonância harmônica local Tonnetz
             td = float(np.mean(tonnetz_distance(pa.chroma, pb.chroma)))
-            # Salto de energia entre o fim da A e o início da B
+            tiv_sim = float(np.mean(tiv_beatwise_similarity(pa.chroma, pb.chroma)))
+            rhythm_align = strong_weak_beat_alignment_score(a.profile, b.profile, cue_out, cue_in, n_beats)
             e_jump = eb_win - ea_win
 
-            # Bônus estrutural (os primeiros candidatos já vêm ranqueados por seção/highlight)
-            prior_bonus = 0.08 * (1.0 - idx_a / max(1, len(out_cands))) + 0.08 * (1.0 - idx_b / max(1, len(in_cands)))
+            archetype, deliver_dist, enters_drop_b = _classify_archetype(
+                a, b, cue_out, cue_in, n_beats, drops_a, drops_b,
+            )
 
-            # Em modos rápidos/festival, entrar perto de um highlight/drop ganha bônus energético
+            # Bônus de alinhamento à frase de 4/8 compassos + entrega exata no drop de B
+            b_phrase_dist = abs(cue_in - b.grid.snap_to_phrase(cue_in, phrase_bars=4))
+            b_bar_aligned = ((cue_in - b.grid.downbeat_phase) % bpb_b) == 0
+            phrase_bonus = (0.04 if a_phrase_dist <= 1 else (0.02 if a_bar_aligned else 0.0)) + (
+                0.04 if (b_phrase_dist <= 1 or deliver_dist <= 1) else (0.02 if b_bar_aligned else 0.0)
+            )
+
+            drop_delivery_bonus = 0.0
+            if deliver_dist == 0:
+                drop_delivery_bonus = 0.22 if creativity != "subtle" else 0.10
+            elif deliver_dist == 1:
+                drop_delivery_bonus = 0.18 if creativity != "subtle" else 0.08
+            elif deliver_dist <= 2:
+                drop_delivery_bonus = 0.08
+
+            # Turrell et al. (2025): penaliza entrada em drop que não permita >= 32 batidas de permanência;
+            # em faixas curtas (< 80 batidas), evita cue_in tardio demais que comprima o trecho solo futuro
+            sustain_penalty = 0.0
+            if nb >= 80 and enters_drop_b:
+                drop_at_b = cue_in + n_beats if deliver_dist <= 2 else cue_in
+                if nb - drop_at_b < 32:
+                    sustain_penalty = 0.42
+            elif nb >= 36 and nb < 80 and (nb - cue_in) < (n_beats + 24):
+                sustain_penalty = 0.28
+
+            # NÃO penaliza lift positivo de energia em drops; apenas colapso brusco não intencional
+            if e_jump >= 0.0:
+                energy_term = (
+                    0.11 * min(0.6, e_jump)
+                    if archetype in ("drop_outro_x_buildup_drop", "drop_x_drop")
+                    else 0.04 * min(0.5, e_jump)
+                )
+            else:
+                thresh = -0.35 if archetype == "drop_x_intro_buildup" else -0.14
+                excess_drop = max(0.0, -(e_jump - thresh))
+                energy_term = -0.18 * min(1.0, excess_drop)
+
+            arch_bonus = arch_weights[creativity].get(archetype, 0.06)
+            prior_bonus = 0.05 * (1.0 - idx_a / max(1, len(out_cands))) + 0.05 * (
+                1.0 - idx_b / max(1, len(in_cands))
+            )
             energy_bonus = 0.08 * eb_win if mix_mode in ("quick_mix", "festival") else 0.0
 
             score = (
                 1.0
-                - 0.45 * voc_ov
-                - 0.30 * td
-                - 0.20 * min(1.0, abs(e_jump))
+                - 0.34 * voc_ov
+                - 0.18 * td
+                + 0.22 * tiv_sim
+                + 0.12 * rhythm_align
+                + energy_term
+                + phrase_bonus
+                + drop_delivery_bonus
+                + arch_bonus
                 + prior_bonus
                 + pacing_bonus
                 + energy_bonus
+                - sustain_penalty
             )
 
             cand = CuePairDecision(
@@ -204,6 +466,8 @@ def select_cue_pair(
                 harmonic_clash=td,
                 energy_jump=e_jump,
                 score=score,
+                archetype=archetype,
+                tiv_similarity=tiv_sim,
             )
             if best is None or cand.score > best.score:
                 best = cand
@@ -293,41 +557,91 @@ def select_internal_cuts(
     return tuple(chosen)
 
 
+def _choose_loop_mode(
+    role: LoopRole,
+    creativity: CreativityLevel,
+    perc_mean: float,
+    voc_mean: float,
+    low_db_mean: float,
+    transition_beats: int,
+) -> LoopMode:
+    if role == "loop_in":
+        if creativity == "subtle":
+            return "repeat"
+        if creativity == "festival":
+            if perc_mean >= 0.52 and transition_beats >= 16:
+                return "roll_halving"
+            if low_db_mean >= -9.5:
+                return "ramp_hpf"
+            return "repeat"
+        if low_db_mean >= -9.0 and transition_beats >= 16:
+            return "ramp_hpf"
+        return "repeat"
+
+    if creativity == "subtle":
+        return "ramp_hpf" if (low_db_mean >= -8.0 and transition_beats >= 16) else "repeat"
+    if creativity == "festival":
+        if perc_mean >= 0.42 and transition_beats >= 8:
+            return "roll_halving"
+        if voc_mean >= 0.14:
+            return "echo_fade"
+        return "ramp_hpf"
+    # club
+    if low_db_mean >= -9.5 or perc_mean < 0.45:
+        return "ramp_hpf"
+    if perc_mean >= 0.55 and transition_beats >= 16:
+        return "roll_halving"
+    if voc_mean >= 0.14:
+        return "echo_fade"
+    return "repeat"
+
+
 def find_best_loop_out(
     track: TrackAnalysis,
     cue_out: int,
     transition_beats: int,
+    *,
+    creativity: CreativityLevel = "club",
 ) -> LoopSpec | None:
-    """Encontra o melhor groove instrumental (4 ou 8 batidas) perto da saída da faixa para Loop-Out na virada."""
+    """Encontra o melhor groove instrumental (4, 8 ou 16 batidas) perto da saída com bordas livres de vocal."""
     start_tr = max(0, cue_out - transition_beats)
     bpb = max(1, track.grid.beats_per_bar)
     # 1. Prefere candidatos de loop instrumental pré-analisados próximos à zona de saída
     best_cand = None
-    best_score = -1.0
+    best_score = -1e9
     for lc in track.loop_candidates:
         if lc.kind != "instrumental_groove":
             continue
         if lc.start_beat + lc.length_beats > cue_out:
             continue
-        # Proximidade ao início da transição dá bônus (mais natural!)
+        if lc.vocal_mean >= 0.32:
+            continue
+        vbc = vocal_boundary_cleanliness(track.profile, lc.start_beat, lc.length_beats)
+        if vbc < 0.35:
+            continue
         dist = abs(lc.start_beat - start_tr)
         prox = max(0.0, 1.0 - dist / max(32.0, float(len(track.profile)) * 0.5))
-        sc = lc.score + 0.25 * prox - 0.35 * lc.vocal_mean
-        if sc > best_score and lc.vocal_mean < 0.32:
+        vbc_bonus = 0.25 * vbc if vbc >= 0.55 else -0.30 * (0.55 - vbc)
+        sc = lc.score + 0.25 * prox - 0.35 * lc.vocal_mean + vbc_bonus
+        if sc > best_score:
             best_score = sc
             best_cand = lc
 
     if best_cand is not None:
+        win = track.profile.slice_beats(best_cand.start_beat, best_cand.start_beat + best_cand.length_beats)
+        perc_m = float(np.mean(win.percussive_ratio))
+        low_m = float(np.mean(win.low_db))
+        mode = _choose_loop_mode("loop_out", creativity, perc_m, best_cand.vocal_mean, low_m, transition_beats)
         reps = max(2, int(np.ceil(transition_beats / max(1, best_cand.length_beats))))
         return LoopSpec(
             at_beat=float(best_cand.start_beat),
             length_beats=float(best_cand.length_beats),
             repeats=reps,
-            mode="repeat",
+            mode=mode,
             role="loop_out",
         )
 
-    # 2. Fallback determinístico: varre compassos de 4 batidas antes de cue_out pelo menor nível vocal
+    # 2. Fallback determinístico: varre compassos de 4/8 batidas antes de cue_out por limpeza vocal nas bordas
     n = len(track.profile)
     loop_len = bpb * 2 if transition_beats >= bpb * 4 else bpb
     lo_search = max(track.grid.downbeat_phase, start_tr - bpb * 4)
@@ -337,37 +651,69 @@ def find_best_loop_out(
     for b in range(track.grid.snap_to_bar(lo_search, "ceil"), hi_search + 1, bpb):
         v = float(np.mean(track.profile.vocal_activity[b : b + loop_len]))
         p = float(np.mean(track.profile.percussive_ratio[b : b + loop_len]))
-        cost = v - 0.25 * p
+        vbc = vocal_boundary_cleanliness(track.profile, b, loop_len)
+        cost = v - 0.25 * p - (0.45 * vbc if vbc >= 0.55 else 0.15 * vbc)
         if cost < best_v:
             best_v = cost
             best_b = b
     if best_b is None:
         return None
+    win = track.profile.slice_beats(best_b, best_b + loop_len)
+    mode = _choose_loop_mode(
+        "loop_out",
+        creativity,
+        float(np.mean(win.percussive_ratio)),
+        float(np.mean(win.vocal_activity)),
+        float(np.mean(win.low_db)),
+        transition_beats,
+    )
     reps = max(2, int(np.ceil(transition_beats / max(1, loop_len))))
-    return LoopSpec(at_beat=float(best_b), length_beats=float(loop_len), repeats=reps, mode="repeat", role="loop_out")
+    return LoopSpec(at_beat=float(best_b), length_beats=float(loop_len), repeats=reps, mode=mode, role="loop_out")
 
 
 def find_best_loop_in(
     track: TrackAnalysis,
     cue_in: int,
     transition_beats: int,
+    *,
+    creativity: CreativityLevel = "club",
 ) -> LoopSpec | None:
-    """Encontra um groove limpo na entrada da faixa B para Loop-In Teaser (4 batidas × 2)."""
+    """Encontra um groove limpo na entrada da faixa B para Active Loop-In Tease (4 ou 8 batidas × 2)."""
     bpb = max(1, track.grid.beats_per_bar)
     if transition_beats < bpb * 3:
         return None
+    n = len(track.profile)
     loop_len = bpb
-    end_b = min(len(track.profile), cue_in + loop_len)
+    if transition_beats >= bpb * 8 and cue_in + bpb * 2 <= n:
+        if vocal_boundary_cleanliness(track.profile, cue_in, bpb * 2) >= 0.55:
+            loop_len = bpb * 2
+    end_b = min(n, cue_in + loop_len)
     if end_b - cue_in < loop_len:
         return None
+
     e_win = float(np.mean(track.profile.energy_normalized()[cue_in:end_b]))
     perc_win = float(np.mean(track.profile.percussive_ratio[cue_in:end_b]))
-    if e_win < 0.18 or perc_win < 0.30:
+    voc_win = float(np.mean(track.profile.vocal_activity[cue_in:end_b]))
+    low_win = float(np.mean(track.profile.low_db[cue_in:end_b]))
+    vbc = vocal_boundary_cleanliness(track.profile, cue_in, loop_len)
+
+    clean_cand_near = any(
+        abs(lc.start_beat - cue_in) <= bpb
+        and lc.kind in ("instrumental_groove", "buildup_groove")
+        and lc.vocal_mean < 0.35
+        and vocal_boundary_cleanliness(track.profile, lc.start_beat, lc.length_beats) >= 0.55
+        for lc in track.loop_candidates
+    )
+
+    if not ((e_win >= 0.10 and perc_win >= 0.18 and vbc >= 0.45) or clean_cand_near):
         return None
+
+    mode = _choose_loop_mode("loop_in", creativity, perc_win, voc_win, low_win, transition_beats)
+    reps = 3 if (creativity == "festival" and transition_beats >= 24 and loop_len * 3 <= transition_beats - 4) else 2
     return LoopSpec(
         at_beat=float(cue_in),
         length_beats=float(loop_len),
-        repeats=2,
-        mode="repeat",
+        repeats=reps,
+        mode=mode,
         role="loop_in",
     )

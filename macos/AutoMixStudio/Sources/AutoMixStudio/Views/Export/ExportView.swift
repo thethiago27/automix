@@ -40,7 +40,7 @@ public struct ExportView: View {
         if let plan = store.plan, !plan.tracks.isEmpty {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    headerSection(plan: plan)
+                    summarySection(plan: plan)
 
                     exportSettingsCard(plan: plan)
 
@@ -56,6 +56,7 @@ public struct ExportView: View {
                 .padding(24)
                 .frame(maxWidth: .infinity, alignment: .center)
             }
+            .studioScrollEdgeEffect()
             .background(Color.studioBase)
             .onAppear { syncMasterDefaults(from: plan) }
             .onChange(of: plan.version) { _, _ in
@@ -78,64 +79,41 @@ public struct ExportView: View {
     // MARK: - Estado Vazio
 
     private var emptyStateView: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.studioPanel)
-                    .frame(width: 64, height: 64)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(Color.studioLineStrong, lineWidth: 1)
-                    )
-                Image(systemName: "waveform.badge.plus")
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(Color.studioAccent)
-            }
-
-            Text("Nada para exportar ainda")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(Color.studioFG)
-
+        ContentUnavailableView {
+            Label("Nada para exportar ainda", systemImage: "square.and.arrow.up")
+        } description: {
             Text("Crie o mix primeiro. Depois é só escolher o formato de masterização e exportar.")
-                .font(.system(size: 13.5))
-                .foregroundStyle(Color.studioMuted)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
-
+        } actions: {
             Button {
                 store.setTab(.library)
             } label: {
-                Label("Criar o mix", systemImage: "arrow.right")
+                Label("Ir para Músicas", systemImage: "music.note.list")
             }
-            .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
         .background(Color.studioBase)
     }
 
-    // MARK: - Cabeçalho
+    // MARK: - Resumo Compacto
 
     @ViewBuilder
-    private func headerSection(plan: MixPlanData) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("MASTERIZAÇÃO & RENDER")
-                .studioMono(size: 10.5, weight: .bold)
-                .foregroundStyle(Color.studioAccent)
-
-            Text("Exportar Master")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(Color.studioFG)
-
+    private func summarySection(plan: MixPlanData) -> some View {
+        HStack(alignment: .center, spacing: 12) {
             Text(
                 "Gera um único arquivo contínuo com as \(plan.tracks.count) faixas (~\(MusicMetadata.formatTime(plan.estimatedDurationSec))), normalizado para \(String(format: "%.1f", targetLufs)) LUFS e true peak \(String(format: "%.1f", truePeakDb)) dBTP."
             )
-            .font(.system(size: 13))
+            .font(.subheadline)
             .foregroundStyle(Color.studioMuted)
+
+            Spacer(minLength: 8)
+
+            BadgePill(format.uppercased(), color: .studioAccent)
         }
     }
 
-    // MARK: - Formulário de Exportação
+    // MARK: - Configurações de Exportação
 
     @ViewBuilder
     private func exportSettingsCard(plan: MixPlanData) -> some View {
@@ -143,8 +121,8 @@ public struct ExportView: View {
             // Seletor de Formato
             VStack(alignment: .leading, spacing: 8) {
                 Text("Formato de saída")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
+                    .font(.headline)
+                    .foregroundStyle(Color.studioFG)
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 8)], spacing: 8) {
                     ForEach(FormatOption.all) { option in
@@ -157,52 +135,55 @@ public struct ExportView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(option.label)
-                                        .studioMono(size: 14, weight: .bold)
+                                        .studioNumericFont(.callout, weight: .bold)
                                         .foregroundStyle(active ? Color.studioAccent : Color.studioFG)
                                     Spacer()
                                     Text(option.spec)
-                                        .studioMono(size: 10)
+                                        .studioNumericFont(.caption2)
                                         .foregroundStyle(Color.studioSubtle)
                                 }
                                 Text(option.hint)
-                                    .font(.system(size: 11))
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioMuted)
                                     .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
                             }
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(active ? Color.studioAccentSoft : Color.studioWell.opacity(0.75))
+                                    .fill(active ? Color.studioAccentSoft : Color.studioRaised)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(active ? Color.studioAccent.opacity(0.65) : Color.studioLine, lineWidth: 1)
+                                    .strokeBorder(active ? Color.studioAccent : Color.studioLine, lineWidth: 1)
                             )
-                            .opacity(disabled ? 0.35 : 1.0)
+                            .opacity(disabled ? 0.42 : 1.0)
                         }
                         .buttonStyle(.plain)
                         .disabled(disabled)
+                        .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
             }
+
+            Divider()
 
             // Target LUFS e True Peak dB
             HStack(alignment: .top, spacing: 20) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Volume-alvo (LUFS)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.studioMuted)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.studioFG)
                         Spacer()
                         Text(String(format: "%.1f LUFS", targetLufs))
-                            .studioMono(size: 12, weight: .semibold)
+                            .studioNumericFont(.callout, weight: .semibold)
                             .foregroundStyle(Color.studioOK)
                     }
                     HStack(spacing: 8) {
                         Slider(value: $targetLufs, in: -24.0 ... -4.0, step: 0.5)
-                            .tint(.studioAccent)
-                        Stepper("", value: $targetLufs, in: -24.0 ... -4.0, step: 0.5)
+                        Stepper("Volume-alvo", value: $targetLufs, in: -24.0 ... -4.0, step: 0.5)
                             .labelsHidden()
                     }
                 }
@@ -211,41 +192,40 @@ public struct ExportView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("True Peak máximo (dBTP)")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.studioMuted)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.studioFG)
                         Spacer()
                         Text(String(format: "%.1f dBTP", truePeakDb))
-                            .studioMono(size: 12, weight: .semibold)
+                            .studioNumericFont(.callout, weight: .semibold)
                             .foregroundStyle(Color.studioFG)
                     }
                     HStack(spacing: 8) {
                         Slider(value: $truePeakDb, in: -6.0 ... 0.0, step: 0.1)
-                            .tint(.studioAccent)
-                        Stepper("", value: $truePeakDb, in: -6.0 ... 0.0, step: 0.1)
+                        Stepper("True Peak máximo", value: $truePeakDb, in: -6.0 ... 0.0, step: 0.1)
                             .labelsHidden()
                     }
                 }
                 .frame(maxWidth: .infinity)
             }
 
+            Divider()
+
             // Destino opcional
             VStack(alignment: .leading, spacing: 6) {
                 Text("Destino do arquivo (opcional)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.studioFG)
 
                 HStack(spacing: 8) {
                     TextField("Pasta do projeto (renders/automix_set.\(format))", text: $outputPath)
-                        .textFieldStyle(.plain)
-                        .studioMono(size: 12)
-                        .foregroundStyle(Color.studioFG)
-                        .studioFieldChrome()
+                        .textFieldStyle(.roundedBorder)
+                        .studioNumericFont(.callout)
 
                     if !outputPath.isEmpty {
                         Button("Limpar") {
                             outputPath = ""
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .md))
+                        .buttonStyle(.borderless)
                     }
 
                     Button {
@@ -260,50 +240,60 @@ public struct ExportView: View {
                     } label: {
                         Label("Escolher…", systemImage: "folder")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                    .buttonStyle(.bordered)
                 }
             }
 
-            Divider().background(Color.studioLine)
+            Divider()
 
             // Prévia das transições + gráfico PNG
             Toggle(isOn: $includePreview) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Gerar também prévia só das transições + relatório visual")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(Color.studioFG)
                     Text("Cria um arquivo curto costurando cada transição e um gráfico PNG com espectrogramas e curvas.")
-                        .font(.system(size: 11.5))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
                 }
             }
             .toggleStyle(.switch)
 
-            // Botão principal de renderização
-            Button {
-                let trimmed = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                let payload = RenderMixRequestPayload(
-                    outputPath: trimmed.isEmpty ? nil : trimmed,
-                    format: format,
-                    includePreview: includePreview,
-                    targetLufs: targetLufs,
-                    truePeakDb: truePeakDb
-                )
-                Task { await store.renderMix(payload) }
-            } label: {
-                HStack(spacing: 8) {
-                    if store.isRendering {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.down.circle.fill")
+            Divider()
+
+            // Ação principal única à direita (trailing)
+            HStack {
+                Text("Formato \(format.uppercased()) · \(String(format: "%.1f LUFS", targetLufs))")
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioMuted)
+
+                Spacer()
+
+                Button {
+                    let trimmed = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let payload = RenderMixRequestPayload(
+                        outputPath: trimmed.isEmpty ? nil : trimmed,
+                        format: format,
+                        includePreview: includePreview,
+                        targetLufs: targetLufs,
+                        truePeakDb: truePeakDb
+                    )
+                    Task { await store.renderMix(payload) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if store.isRendering {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down.circle.fill")
+                        }
+                        Text(store.isRendering ? "Exportando Master…" : "Exportar Master")
                     }
-                    Text(store.isRendering ? "Renderizando Set Masterizado…" : "Renderizar Set Masterizado (\(format.uppercased()))")
                 }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(store.isBusy)
             }
-            .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
-            .disabled(store.isBusy)
         }
         .padding(18)
         .studioPanel()
@@ -321,14 +311,14 @@ public struct ExportView: View {
                             .controlSize(.small)
                     }
                     Text(job.message.isEmpty ? "Processando masterização…" : job.message)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.body.weight(.medium))
                         .foregroundStyle(Color.studioFG)
                 }
 
                 Spacer()
 
                 Text("\(Int((job.progress * 100).rounded()))%")
-                    .studioMono(size: 12, weight: .semibold)
+                    .studioNumericFont(.callout, weight: .semibold)
                     .foregroundStyle(Color.studioAccent)
 
                 if job.isActive {
@@ -337,32 +327,33 @@ public struct ExportView: View {
                     } label: {
                         Label(job.cancelRequested == true ? "Cancelando…" : "Cancelar", systemImage: "xmark.circle")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .tint(Color.studioBad)
                     .disabled(job.cancelRequested == true)
                 }
             }
 
             ProgressView(value: max(0.02, min(1.0, job.progress)))
-                .tint(.studioAccent)
 
             if !job.logs.isEmpty {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(job.logs.enumerated()), id: \.offset) { _, line in
                             Text(line)
-                                .studioMono(size: 10.5)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioMuted)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    .padding(8)
+                    .padding(10)
                 }
                 .frame(maxHeight: 110)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
             }
         }
-        .padding(14)
-        .studioPanel(borderColor: Color.studioAccent.opacity(0.4))
+        .padding(16)
+        .studioPanel(borderColor: Color.studioAccent.opacity(0.45))
     }
 
     // MARK: - Resultado Renderizado
@@ -378,15 +369,12 @@ public struct ExportView: View {
         }
 
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("MASTER PRONTO")
-                        .studioMono(size: 10, weight: .bold)
-                        .foregroundStyle(Color.studioOK)
-                    Text("Último arquivo exportado")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.studioFG)
-                }
+            HStack(spacing: 10) {
+                Text("Último arquivo exportado")
+                    .font(.headline)
+                    .foregroundStyle(Color.studioFG)
+
+                BadgePill("Pronto", color: .studioOK, icon: "checkmark.circle.fill")
 
                 Spacer()
 
@@ -397,9 +385,9 @@ public struct ExportView: View {
                         store.playFullMix()
                     }
                 } label: {
-                    Label(isPlayingMaster ? "Pausar master" : "Ouvir Master", systemImage: isPlayingMaster ? "pause.fill" : "play.fill")
+                    Label(isPlayingMaster ? "Pausar Master" : "Ouvir Master", systemImage: isPlayingMaster ? "pause.fill" : "play.fill")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
+                .buttonStyle(.bordered)
             }
 
             // Waveform completo do Master com spans de transições
@@ -418,7 +406,7 @@ public struct ExportView: View {
 
                     HStack {
                         Text("Clique na forma de onda para saltar para qualquer trecho do set no Player.")
-                            .font(.system(size: 11))
+                            .font(.caption)
                             .foregroundStyle(Color.studioSubtle)
                         Spacer()
                         HStack(spacing: 5) {
@@ -426,7 +414,7 @@ public struct ExportView: View {
                                 .fill(Color.studioFX.opacity(0.75))
                                 .frame(width: 8, height: 8)
                             Text("\(spans.count) transições destacadas")
-                                .studioMono(size: 11)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioFX)
                         }
                     }
@@ -442,12 +430,12 @@ public struct ExportView: View {
             }
 
             Text(render.exportedPath)
-                .studioMono(size: 11.5)
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioMuted)
                 .textSelection(.enabled)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
 
             // Ações de pós-exportação
             HStack(spacing: 8) {
@@ -457,7 +445,7 @@ public struct ExportView: View {
                     } label: {
                         Label("Ouvir Prévia (transições)", systemImage: "play.circle")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                    .buttonStyle(.bordered)
                 }
 
                 if render.diagnosticUrl != nil {
@@ -467,7 +455,7 @@ public struct ExportView: View {
                     } label: {
                         Label("Relatório visual", systemImage: "photo")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                    .buttonStyle(.bordered)
                 }
 
                 Button {
@@ -475,14 +463,14 @@ public struct ExportView: View {
                 } label: {
                     Label("Mostrar no Finder", systemImage: "folder")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .md))
+                .buttonStyle(.bordered)
             }
 
             // Miniatura clicável do PNG diagnóstico
             if let diagStr = render.diagnosticUrl, let diagURL = store.api.resolveURL(diagStr) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Relatório visual (espectrogramas & curvas das transições)")
-                        .font(.system(size: 12, weight: .medium))
+                    Text("Relatório visual (espectrogramas e curvas das transições)")
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.studioMuted)
 
                     Button {
@@ -510,8 +498,8 @@ public struct ExportView: View {
                                         Image(systemName: "photo.badge.exclamationmark")
                                         Text("Clique para abrir relatório visual")
                                     }
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.studioMuted)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.studioWellMuted)
                                     .frame(maxWidth: .infinity, minHeight: 100)
                                 @unknown default:
                                     EmptyView()
@@ -534,12 +522,12 @@ public struct ExportView: View {
 
             // Tracklist com timestamps
             if let tracklist = render.tracklist, !tracklist.isEmpty {
-                Divider().background(Color.studioLine)
+                Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label("Tracklist com timestamps", systemImage: "list.bullet.rectangle")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.studioFG)
 
                         Spacer()
@@ -556,7 +544,8 @@ public struct ExportView: View {
                         } label: {
                             Label(copiedTracklist ? "Copiado!" : "Copiar tracklist", systemImage: copiedTracklist ? "checkmark" : "doc.on.doc")
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
 
                     VStack(spacing: 0) {
@@ -566,19 +555,19 @@ public struct ExportView: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     Text(item.timestamp)
-                                        .studioMono(size: 12, weight: .semibold)
+                                        .studioNumericFont(.caption, weight: .semibold)
                                         .foregroundStyle(Color.studioAccent)
                                         .frame(width: 56, alignment: .leading)
 
                                     Text(item.name)
-                                        .font(.system(size: 13))
+                                        .font(.body)
                                         .foregroundStyle(Color.studioFG)
                                         .lineLimit(1)
 
                                     Spacer()
 
                                     Text(String(format: "%.1f BPM", item.bpm))
-                                        .studioMono(size: 11)
+                                        .studioNumericFont(.caption)
                                         .foregroundStyle(Color.studioMuted)
 
                                     CamelotBadgeView(musicalKey: item.key, compact: true)
@@ -591,11 +580,11 @@ public struct ExportView: View {
                             .help("Ouvir a partir de \(item.timestamp)")
 
                             if idx < tracklist.count - 1 {
-                                Divider().background(Color.studioLine)
+                                Divider()
                             }
                         }
                     }
-                    .studioWell(cornerRadius: 10)
+                    .studioCard(cornerRadius: 10)
                 }
             }
         }
@@ -617,16 +606,16 @@ private struct ResultMetricBox: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(label.uppercased())
-                .studioMono(size: 9.5, weight: .medium)
+            Text(label)
+                .font(.caption)
                 .foregroundStyle(Color.studioSubtle)
             Text(value)
-                .studioMono(size: 14, weight: .semibold)
+                .studioNumericFont(.callout, weight: .semibold)
                 .foregroundStyle(color)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 }

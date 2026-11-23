@@ -8,8 +8,26 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from automix.domain import BeatCut, EffectSpec, LoopSpec, MasterConfig, MixPlan, TrackEntry, TransitionSpec
+from automix.domain import (
+    AutomationCurves,
+    BeatCut,
+    BeatGrid,
+    EffectSpec,
+    LoopSpec,
+    MasterConfig,
+    MixPlan,
+    TrackEntry,
+    TransitionSpec,
+)
 from automix.render import TimelinePart, assemble_timeline, build_tracklist_and_cue, render_mix
+from automix.render.engine import (
+    POST_FADER_FX_KINDS,
+    STOP_DECK_FX_KINDS,
+    _apply_stem_transition_shaping,
+    _build_looped_deck_b,
+    _detect_active_vocal_mask,
+    render_transition,
+)
 
 
 def test_assemble_timeline_is_lossless_for_identical_overlaps() -> None:
@@ -202,3 +220,226 @@ def test_build_tracklist_and_cue_offsets(tmp_path: Path) -> None:
     assert "TRACK 02 AUDIO" in cue_text
     assert "REM BPM 124.00" in cue_text
     assert "REM KEY 9A" in cue_text
+
+
+def test_stop_deck_fx_prevents_track_a_resurrection() -> None:
+    """P0.1: vinyl_brake_cut e backspin_cut zeram explicitamente Track A pós-parada (<= -80 dBFS)."""
+    assert STOP_DECK_FX_KINDS == frozenset({"vinyl_brake", "backspin"})
+    assert POST_FADER_FX_KINDS == frozenset({"echo_out", "spiral_echo", "reverb_wash"})
+
+    sr = 44100
+    bpm = 120.0
+    n = sr * 16
+    t = np.arange(n, dtype=np.float32) / sr
+    audio_a = np.stack([0.35 * np.sin(2.0 * np.pi * 440.0 * t)] * 2, axis=0).astype(np.float32)
+    audio_b = np.zeros_like(audio_a)
+    grid = BeatGrid.regular(bpm=bpm, count=64)
+    ea = TrackEntry(id="a", file="a.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=24)
+    eb = TrackEntry(id="b", file="b.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=24)
+
+    # Curva adversária: fader A permanece em 0.85 após o corte em u=0.5 para testar trava pós-stop
+    u = np.linspace(0.0, 1.0, 33)
+    ones = tuple(1.0 for _ in u)
+    zeros = tuple(0.0 for _ in u)
+    curves = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(0.85 for _ in u),
+        gain_b=zeros,
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+
+    for fx_kind, style in (("vinyl_brake", "vinyl_brake_cut"), ("backspin", "backspin_cut")):
+        spec = TransitionSpec(
+            from_id="a", to_id="b", style=style, beats=8,
+            fx_out=EffectSpec(kind=fx_kind, at_beat=2.0, duration_beats=2.0, params={}),
+            curves=curves,
+        )
+        rtr = render_transition(audio_a, grid, ea, audio_b, grid, eb, spec, sr)
+        # Após beat 4 (2.0 s em 120 BPM), Track A nunca pode ressuscitar
+        post_stop = rtr.audio[:, int(round(2.02 * sr)) :]
+        post_db = 20.0 * np.log10(float(np.sqrt(np.mean(post_stop**2))) + 1e-12)
+        assert post_db <= -80.0, f"{style}: Track A vazou pós-stop ({post_db:.1f} dBFS)"
+
+
+def test_post_fader_tail_fx_and_sub_drop_routing() -> None:
+    """P0.1: echo_out/reverb_wash/spiral_echo preservam cauda MID+HI (> -40 dBFS) com LOW <= -50 dBFS após ga==0."""
+    sr = 44100
+    bpm = 120.0
+    n = sr * 16
+    t = np.arange(n, dtype=np.float32) / sr
+    audio_a = np.stack([
+        0.35 * np.sin(2.0 * np.pi * 75.0 * t) + 0.25 * np.sin(2.0 * np.pi * 880.0 * t),
+        0.35 * np.sin(2.0 * np.pi * 75.0 * t) + 0.25 * np.sin(2.0 * np.pi * 660.0 * t),
+    ], axis=0).astype(np.float32)
+    audio_b = np.zeros_like(audio_a)
+    grid = BeatGrid.regular(bpm=bpm, count=64)
+    ea = TrackEntry(id="a", file="a.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=24)
+    eb = TrackEntry(id="b", file="b.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=24)
+
+    u = np.linspace(0.0, 1.0, 33)
+    ga = tuple(float(1.0 if x < 0.5 else 0.0) for x in u)
+    gb = tuple(float(0.0 if x < 0.5 else 1.0) for x in u)
+    ones = tuple(1.0 for _ in u)
+    zeros = tuple(0.0 for _ in u)
+    curves = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=ga, gain_b=gb,
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+
+    sos_lo = signal.butter(4, 180.0 / (0.5 * sr), btype="lowpass", output="sos")
+    sos_hi = signal.butter(4, 200.0 / (0.5 * sr), btype="highpass", output="sos")
+
+    for kind in ("echo_out", "reverb_wash", "spiral_echo"):
+        spec = TransitionSpec(
+            from_id="a", to_id="b", style="echo_out", beats=8,
+            fx_out=EffectSpec(kind=kind, at_beat=0.0, duration_beats=4.0, params={}),
+            curves=curves,
+        )
+        rtr = render_transition(audio_a, grid, ea, audio_b, grid, eb, spec, sr)
+        low_full = signal.sosfiltfilt(sos_lo, rtr.audio, axis=1)
+        mh_full = signal.sosfiltfilt(sos_hi, rtr.audio, axis=1)
+        # Primeira batida pós-corte de gain_a (em u=0.5 => t=2.0 s)
+        s0 = int(round(2.05 * sr))
+        s1 = int(round(2.85 * sr))
+        mh_db = 20.0 * np.log10(float(np.sqrt(np.mean(mh_full[:, s0:s1] ** 2))) + 1e-12)
+        low_db = 20.0 * np.log10(float(np.sqrt(np.mean(low_full[:, s0:s1] ** 2))) + 1e-12)
+        assert mh_db > -40.0, f"{kind}: cauda pós-fader apagada ({mh_db:.1f} dBFS)"
+        assert low_db <= -60.0, f"{kind}: sub-grave < 180 Hz vazou na cauda ({low_db:.1f} dBFS)"
+
+    # sub_drop em fx_in é injetado pós-fader sem atenuação de gb = 0.5
+    audio_b_mid = np.stack([0.22 * np.sin(2.0 * np.pi * 880.0 * t)] * 2, axis=0).astype(np.float32)
+    curves_half_b = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(0.0 for _ in u),
+        gain_b=tuple(0.5 for _ in u),
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    curves_full_b = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(0.0 for _ in u),
+        gain_b=ones,
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    sub_spec = EffectSpec(kind="sub_drop", at_beat=4.0, duration_beats=2.0, params={"level": 0.45, "decay_beats": 2.0})
+    rtr_half = render_transition(
+        audio_b * 0.0, grid, ea, audio_b_mid, grid, eb,
+        TransitionSpec(from_id="a", to_id="b", style="riser_drop_swap", beats=8, fx_in=sub_spec, curves=curves_half_b),
+        sr,
+    )
+    rtr_full = render_transition(
+        audio_b * 0.0, grid, ea, audio_b_mid, grid, eb,
+        TransitionSpec(from_id="a", to_id="b", style="riser_drop_swap", beats=8, fx_in=sub_spec, curves=curves_full_b),
+        sr,
+    )
+    low_half = signal.sosfiltfilt(sos_lo, rtr_half.audio, axis=1)[:, int(2.02 * sr) : int(2.5 * sr)]
+    low_full_b = signal.sosfiltfilt(sos_lo, rtr_full.audio, axis=1)[:, int(2.02 * sr) : int(2.5 * sr)]
+    # A energia do sub_drop abaixo de 180 Hz é praticamente idêntica com gb=0.5 ou gb=1.0 (não cai -6 dB!)
+    ratio_db = 20.0 * np.log10(
+        float(np.sqrt(np.mean(low_half**2))) / (float(np.sqrt(np.mean(low_full_b**2))) + 1e-12)
+    )
+    assert abs(ratio_db) < 0.8, f"sub_drop foi atenuado por gb=0.5 ({ratio_db:+.2f} dB)"
+
+
+def test_loop_b_non_swallowing_and_loop_a_alignment() -> None:
+    """P1.4: _build_looped_deck_b não engole compassos e retoma com alta coerência."""
+    sr = 44100
+    bpm = 120.0
+    n = sr * 32
+    beat_n = int(round(sr * 60.0 / bpm))
+    y_b = np.zeros(n, dtype=np.float32)
+    for k in range(64):
+        i0 = k * beat_n
+        i1 = min(n, (k + 1) * beat_n)
+        tk = np.arange(i1 - i0, dtype=np.float32) / sr
+        y_b[i0:i1] = 0.28 * np.sin(2.0 * np.pi * (300.0 + 40.0 * k) * tk)
+    audio_b = np.stack([y_b, y_b], axis=0).astype(np.float32)
+
+    t_a = np.arange(n, dtype=np.float32) / sr
+    audio_a = np.stack([0.25 * np.sin(2.0 * np.pi * 220.0 * t_a)] * 2, axis=0).astype(np.float32)
+    grid = BeatGrid.regular(bpm=bpm, count=64)
+
+    # Verifica buffer virtual diretamente: continuação a partir da batida 8 (4+4) preservada após 12 batidas de teaser
+    loop_b = LoopSpec(at_beat=4.0, length_beats=4.0, repeats=3, mode="repeat", role="loop_in")
+    virt_b = _build_looped_deck_b(audio_b, grid, start_b=4.0, beats=16.0, loop_spec=loop_b, sr=sr)
+    # Em virt_b, beat 4..16 = teaser (3x [4..8]), e após beat 16 toca beat 8..12 original (620..740 Hz)
+    assert np.allclose(
+        virt_b[:, 16 * beat_n + 500 : 17 * beat_n - 500],
+        audio_b[:, 8 * beat_n + 500 : 9 * beat_n - 500],
+        atol=1e-4,
+    )
+
+    ea = TrackEntry(id="a", file="a.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=32)
+    eb = TrackEntry(id="b", file="b.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=4, cue_out=40)
+    spec = TransitionSpec(
+        from_id="a", to_id="b", style="loop_out_blend", beats=16,
+        loop_a=LoopSpec(at_beat=8.0, length_beats=4.0, repeats=4, mode="repeat", role="loop_out"),
+        loop_b=loop_b,
+    )
+    rtr = render_transition(audio_a, grid, ea, audio_b, grid, eb, spec, sr)
+    resume_beat = float(rtr.b_resume_seconds or 0.0) * (bpm / 60.0)
+    assert 12.0 <= resume_beat <= 13.0, f"b_resume_seconds engoliu compassos (beat={resume_beat:.2f})"
+    assert rtr.b_seam_coherence > 0.90, f"b_seam_coherence baixa: {rtr.b_seam_coherence:.3f}"
+    assert rtr.a_seam_coherence > 0.90, f"a_seam_coherence falsamente penalizada com loop_a: {rtr.a_seam_coherence:.3f}"
+
+
+def test_multi_deck_stem_vocal_guard_and_staggered_drum_swap() -> None:
+    """P3: vocal_duck_a/vocal_bridge_a impedem choque vocal > 2.0 s e drum_swap escalona entrada sem flamming."""
+    sr = 22050
+    n = sr * 8
+    t = np.arange(n, dtype=np.float32) / sr
+
+    # Proxy harmônico mono central na banda vocal (280..3600 Hz) + grave < 210 Hz em ambos os decks
+    va_wave = 0.28 * np.sin(2.0 * np.pi * 1150.0 * t) + 0.22 * np.sin(2.0 * np.pi * 80.0 * t)
+    vb_wave = 0.28 * np.sin(2.0 * np.pi * 1450.0 * t) + 0.22 * np.sin(2.0 * np.pi * 95.0 * t)
+    voc_a = np.stack([va_wave, va_wave], axis=0).astype(np.float32)
+    voc_b = np.stack([vb_wave, vb_wave], axis=0).astype(np.float32)
+
+    from automix.analysis import separate_stems
+
+    for mode in ("vocal_duck_a", "vocal_bridge_a"):
+        a_out, b_out = _apply_stem_transition_shaping(voc_a, voc_b, sr, mode, cache_dir=None)
+        sa = separate_stems(a_out, sr=sr, backend="dsp")
+        sb = separate_stems(b_out, sr=sr, backend="dsp")
+        act_a = _detect_active_vocal_mask(sa.vocals, sr)
+        act_b = _detect_active_vocal_mask(sb.vocals, sr)
+        overlap_s = float(np.sum(act_a & act_b)) / float(sr)
+        assert overlap_s <= 2.0, f"{mode}: sobreposição vocal simultânea durou {overlap_s:.2f} s (> 2.0 s)"
+
+    # drum_swap: entrada escalonada drums (0.25) -> bass (0.45) -> other/vocals (>=0.65) em b_out
+    beat_n = int(round(sr * 0.5))
+    b_sig = np.zeros((2, n), dtype=np.float32)
+    # Transientes percussivos em todas as batidas + sub 80 Hz contínuo + harmonia 1300 Hz
+    for k in range(16):
+        i0 = k * beat_n
+        kt = np.arange(min(int(0.02 * sr), n - i0), dtype=np.float32) / sr
+        click = (0.5 * np.sin(2.0 * np.pi * 3500.0 * kt) * np.exp(-kt * 250.0)).astype(np.float32)
+        b_sig[:, i0 : i0 + len(click)] += click[None, :]
+    b_bed = 0.22 * np.sin(2.0 * np.pi * 80.0 * t) + 0.18 * np.sin(2.0 * np.pi * 1300.0 * t)
+    a_bed = 0.22 * np.sin(2.0 * np.pi * 95.0 * t) + 0.18 * np.sin(2.0 * np.pi * 900.0 * t)
+    b_sig += np.stack([b_bed, b_bed], axis=0).astype(np.float32)
+    a_sig = np.stack([a_bed, a_bed], axis=0).astype(np.float32)
+
+    _, b_swapped = _apply_stem_transition_shaping(a_sig, b_sig, sr, "drum_swap", cache_dir=None)
+    sb_out = separate_stems(b_swapped, sr=sr, backend="dsp")
+    # Entre u=0.30 e u=0.40, drums de B já entraram enquanto bass e vocals de B ainda estão suprimidos
+    w0, w1 = int(0.30 * n), int(0.40 * n)
+    drums_mid_rms = float(np.sqrt(np.mean(sb_out.drums[:, w0:w1] ** 2)))
+    bass_mid_rms = float(np.sqrt(np.mean(sb_out.bass[:, w0:w1] ** 2)))
+    voc_mid_rms = float(np.sqrt(np.mean(sb_out.vocals[:, w0:w1] ** 2)))
+    bass_end_rms = float(np.sqrt(np.mean(sb_out.bass[:, int(0.85 * n) :] ** 2)))
+    assert drums_mid_rms > 1.5 * bass_mid_rms
+    assert bass_mid_rms < 0.25 * bass_end_rms
+    assert voc_mid_rms < 0.15 * float(np.sqrt(np.mean(sb_out.vocals[:, int(0.88 * n) :] ** 2)) + 1e-12)

@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Biblioteca ("Crate de Músicas") com tabela nativa ordenável, drag-and-drop,
-/// importação via NSOpenPanel, estado vazio com Pack Demo e inspetor de waveform da faixa selecionada.
+/// importação via NSOpenPanel, estado vazio com Pack Demo e inspetor lateral nativo da faixa selecionada.
 public struct LibraryView: View {
     @Bindable private var store: StudioStore
     private let onOpenCreateMix: () -> Void
@@ -12,6 +12,7 @@ public struct LibraryView: View {
     @State private var sortOrder: [KeyPathComparator<TrackSummary>] = []
     @State private var isDropTargeted = false
     @State private var pendingDeleteTrack: TrackSummary?
+    @State private var showInspector = true
 
     public init(store: StudioStore, onOpenCreateMix: @escaping () -> Void) {
         self.store = store
@@ -44,6 +45,10 @@ public struct LibraryView: View {
         let bpms = store.tracks.map(\.bpm)
         let avgEnergy = store.tracks.reduce(0.0) { $0 + $1.meanEnergy } / Double(store.tracks.count)
         return (total, bpms.min() ?? 0, bpms.max() ?? 0, avgEnergy)
+    }
+
+    private var reanalyzablePaths: [String] {
+        store.tracks.map(\.path).filter { !$0.isEmpty }
     }
 
     private var tableSelection: Binding<TrackSummary.ID?> {
@@ -102,224 +107,204 @@ public struct LibraryView: View {
     // MARK: - Empty State
 
     private var emptyStateView: some View {
-        ScrollView {
-            VStack {
-                Spacer(minLength: 40)
-                VStack(spacing: 20) {
-                    if let project = store.project {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(Color.studioAccent)
-                                .frame(width: 6, height: 6)
-                            Text("Projeto: \(project.name)")
-                                .studioMono(size: 11)
-                                .foregroundStyle(Color.studioMuted)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .studioWell(cornerRadius: 20)
-                    }
-
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(Color.studioWell)
-                            .frame(width: 64, height: 64)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .strokeBorder(Color.studioAccent.opacity(0.38), lineWidth: 1)
-                            )
-                            .shadow(color: Color.studioAccent.opacity(0.25), radius: 16)
-                        Image(systemName: "opticaldisc")
-                            .font(.system(size: 28, weight: .semibold))
-                            .foregroundStyle(Color.studioAccent)
-                    }
-
-                    VStack(spacing: 8) {
-                        Text("Monte seu crate de músicas")
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(Color.studioFG)
-
-                        Text("Arraste arquivos ou pastas para cá, ou importe do Finder. Tudo fica salvo automaticamente neste projeto para você continuar de onde parou.")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(Color.studioMuted)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: 460)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            Task { await store.pickAndImportAudioFiles() }
-                        } label: {
-                            Label("Adicionar músicas", systemImage: "plus")
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
-                        .disabled(store.isBusy)
-
-                        Button {
-                            Task { await store.pickAndImportAudioFolder() }
-                        } label: {
-                            Label("Importar pasta", systemImage: "folder.badge.plus")
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .lg))
-                        .disabled(store.isBusy)
-
-                        Button {
-                            Task { await store.loadDemoPack() }
-                        } label: {
-                            Label("Carregar Pack Demo", systemImage: "sparkles")
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .lg))
-                        .disabled(store.isBusy)
-                    }
-
-                    if store.otherProjectsCount > 0 {
-                        Button {
-                            store.projectsStartCreating = false
-                            store.projectsOpen = true
-                        } label: {
-                            Text(
-                                "Ou abrir um dos seus \(store.otherProjectsCount) \(store.otherProjectsCount == 1 ? "outro projeto" : "outros projetos")…"
-                            )
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.studioMuted)
-                            .underline()
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Divider().overlay(Color.studioLine).padding(.top, 4)
-
-                    HStack(spacing: 8) {
-                        ForEach(["WAV", "FLAC", "MP3", "M4A", "OGG", "AIFF"], id: \.self) { fmt in
-                            BadgePill(fmt, color: .studioSubtle)
-                        }
-                    }
+        ContentUnavailableView {
+            Label("Monte seu crate de músicas", systemImage: "music.note.list")
+        } description: {
+            VStack(spacing: 8) {
+                if let project = store.project {
+                    BadgePill("Projeto: \(project.name)", color: .studioAccent, icon: "folder")
                 }
-                .padding(32)
-                .frame(maxWidth: 640)
-                .studioPanel(cornerRadius: 16)
-                Spacer(minLength: 40)
+
+                Text("Arraste arquivos ou pastas para cá, ou importe do Finder. Tudo fica salvo automaticamente neste projeto para você continuar de onde parou.")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 460)
+
+                Text("Formatos suportados: WAV, FLAC, MP3, M4A, OGG e AIFF")
+                    .font(.caption)
+                    .foregroundStyle(Color.studioSubtle)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, minHeight: 520)
-            .padding(24)
+        } actions: {
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await store.pickAndImportAudioFiles() }
+                    } label: {
+                        Label("Adicionar músicas", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(store.isBusy)
+
+                    Button {
+                        Task { await store.pickAndImportAudioFolder() }
+                    } label: {
+                        Label("Importar pasta", systemImage: "folder.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.isBusy)
+
+                    Button {
+                        Task { await store.loadDemoPack() }
+                    } label: {
+                        Label("Carregar Pack Demo", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .disabled(store.isBusy)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                if store.otherProjectsCount > 0 {
+                    Button {
+                        store.projectsStartCreating = false
+                        store.projectsOpen = true
+                    } label: {
+                        Text(
+                            "Ou abrir um dos seus \(store.otherProjectsCount) \(store.otherProjectsCount == 1 ? "outro projeto" : "outros projetos")…"
+                        )
+                    }
+                    .buttonStyle(.link)
+                    .font(.callout)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
     }
 
     // MARK: - Populated Crate + Inspector
 
     private var populatedLibraryView: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 0) {
             headerBar
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
 
-            if store.tracks.count > 3 {
-                searchBar
-            }
+            Divider()
 
-            // Tabela nativa de músicas
-            Table(filteredTracks, selection: tableSelection, sortOrder: $sortOrder) {
-                TableColumn("Título", sortUsing: KeyPathComparator(\TrackSummary.name)) { track in
-                    trackTitleCell(track)
-                }
-                .width(min: 220, ideal: 340)
-
-                TableColumn("BPM", sortUsing: KeyPathComparator(\TrackSummary.bpm)) { track in
-                    Text(String(format: "%.1f", track.bpm))
-                        .studioMono(size: 12.5, weight: .medium)
-                        .foregroundStyle(Color.studioFG)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 56, ideal: 68, max: 80)
-
-                TableColumn("Tom", sortUsing: KeyPathComparator(\TrackSummary.camelotSortOrder)) { track in
-                    CamelotBadgeView(
-                        musicalKey: track.key,
-                        subtitle: "\(track.key) · \(track.keyName)"
-                    )
-                    .frame(maxWidth: .infinity, alignment: .center)
-                }
-                .width(min: 56, ideal: 66, max: 78)
-
-                TableColumn("Energia", sortUsing: KeyPathComparator(\TrackSummary.meanEnergy)) { track in
-                    EnergyMeterView(energy: track.meanEnergy)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
-                .width(min: 60, ideal: 72, max: 84)
-
-                TableColumn("LUFS", sortUsing: KeyPathComparator(\TrackSummary.lufs)) { track in
-                    Text(String(format: "%.1f", track.lufs))
-                        .studioMono(size: 11.5)
-                        .foregroundStyle(Color.studioMuted)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 56, ideal: 66, max: 78)
-
-                TableColumn("Duração", sortUsing: KeyPathComparator(\TrackSummary.duration)) { track in
-                    Text(MusicMetadata.formatTime(track.duration))
-                        .studioMono(size: 12)
-                        .foregroundStyle(Color.studioMuted)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                }
-                .width(min: 54, ideal: 64, max: 78)
-
-                TableColumn("Ações") { track in
-                    trackActionsCell(track)
-                }
-                .width(min: 132, ideal: 146, max: 162)
-            }
-            .tableStyle(.inset(alternatesRowBackgrounds: false))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.studioLine, lineWidth: 1)
-            )
-            .frame(minHeight: 210)
-
-            // Cartão inspetor da faixa selecionada
-            if let track = store.selectedTrack {
-                selectedTrackInspector(track)
+            if filteredTracks.isEmpty {
+                ContentUnavailableView.search(text: searchQuery)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                tracksTable
             }
         }
-        .padding(18)
+        .searchable(text: $searchQuery, prompt: "Buscar por título, tom ou BPM…")
+        .inspector(isPresented: $showInspector) {
+            inspectorView
+                .inspectorColumnWidth(min: 280, ideal: 320, max: 380)
+        }
+    }
+
+    private var tracksTable: some View {
+        Table(filteredTracks, selection: tableSelection, sortOrder: $sortOrder) {
+            TableColumn("Título", sortUsing: KeyPathComparator(\TrackSummary.name)) { track in
+                trackTitleCell(track)
+            }
+            .width(min: 220, ideal: 320)
+
+            TableColumn("BPM", sortUsing: KeyPathComparator(\TrackSummary.bpm)) { track in
+                Text(String(format: "%.1f", track.bpm))
+                    .studioNumericFont(.callout, weight: .medium)
+                    .foregroundStyle(Color.studioFG)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(min: 58, ideal: 70, max: 82)
+
+            TableColumn("Tom", sortUsing: KeyPathComparator(\TrackSummary.camelotSortOrder)) { track in
+                CamelotBadgeView(
+                    musicalKey: track.key,
+                    subtitle: "\(track.key) · \(track.keyName)"
+                )
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .width(min: 56, ideal: 68, max: 80)
+
+            TableColumn("Energia", sortUsing: KeyPathComparator(\TrackSummary.meanEnergy)) { track in
+                EnergyMeterView(energy: track.meanEnergy)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .width(min: 62, ideal: 74, max: 86)
+
+            TableColumn("LUFS", sortUsing: KeyPathComparator(\TrackSummary.lufs)) { track in
+                Text(String(format: "%.1f", track.lufs))
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioMuted)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(min: 56, ideal: 66, max: 78)
+
+            TableColumn("Duração", sortUsing: KeyPathComparator(\TrackSummary.duration)) { track in
+                Text(MusicMetadata.formatTime(track.duration))
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioMuted)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .width(min: 56, ideal: 66, max: 78)
+
+            TableColumn("") { track in
+                trackQuickPlayCell(track)
+            }
+            .width(min: 40, ideal: 46, max: 54)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: true))
+        .studioScrollEdgeEffect()
+        .contextMenu(forSelectionType: TrackSummary.ID.self) { ids in
+            if let id = ids.first,
+               let track = store.tracks.first(where: { $0.trackId == id }) {
+                trackContextMenu(track)
+            }
+        } primaryAction: { ids in
+            if let id = ids.first,
+               let track = store.tracks.first(where: { $0.trackId == id }) {
+                store.playTrack(track)
+            }
+        }
     }
 
     private var headerBar: some View {
         HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    Text("Crate de Músicas")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(Color.studioFG)
+            HStack(spacing: 10) {
+                BadgePill(
+                    "\(store.tracks.count) \(store.tracks.count == 1 ? "música" : "músicas")",
+                    color: .studioAccent,
+                    icon: "music.note"
+                )
 
-                    BadgePill("\(store.tracks.count)", color: .studioAccent)
-                }
+                Text("·")
+                    .foregroundStyle(Color.studioSubtle)
 
-                HStack(spacing: 10) {
-                    Text("\(MusicMetadata.formatTime(stats.totalSec)) total")
-                        .studioMono(size: 11.5)
-                        .foregroundStyle(Color.studioMuted)
-
-                    Text("·").foregroundStyle(Color.studioSubtle)
-
-                    Text(
-                        abs(stats.minBpm - stats.maxBpm) < 0.5
-                            ? String(format: "%.0f BPM", stats.minBpm)
-                            : String(format: "%.0f–%.0f BPM", stats.minBpm, stats.maxBpm)
-                    )
-                    .studioMono(size: 11.5)
+                Text("\(MusicMetadata.formatTime(stats.totalSec)) total")
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioMuted)
 
-                    Text("·").foregroundStyle(Color.studioSubtle)
+                Text("·")
+                    .foregroundStyle(Color.studioSubtle)
 
-                    HStack(spacing: 5) {
-                        Text("energia média")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color.studioMuted)
-                        EnergyMeterView(energy: stats.avgEnergy)
-                    }
+                Text(
+                    abs(stats.minBpm - stats.maxBpm) < 0.5
+                        ? String(format: "%.0f BPM", stats.minBpm)
+                        : String(format: "%.0f–%.0f BPM", stats.minBpm, stats.maxBpm)
+                )
+                .studioNumericFont(.caption)
+                .foregroundStyle(Color.studioMuted)
+
+                Text("·")
+                    .foregroundStyle(Color.studioSubtle)
+
+                HStack(spacing: 5) {
+                    Text("Energia média")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                    EnergyMeterView(energy: stats.avgEnergy)
                 }
             }
+            .lineLimit(1)
 
-            Spacer()
+            Spacer(minLength: 8)
 
             HStack(spacing: 8) {
                 Button {
@@ -327,7 +312,7 @@ public struct LibraryView: View {
                 } label: {
                     Label("Adicionar", systemImage: "plus")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                .buttonStyle(.bordered)
                 .disabled(store.isBusy)
 
                 Button {
@@ -335,63 +320,62 @@ public struct LibraryView: View {
                 } label: {
                     Label("Pasta", systemImage: "folder.badge.plus")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                .buttonStyle(.bordered)
                 .disabled(store.isBusy)
 
                 Button {
-                    Task { await store.loadDemoPack() }
+                    let paths = reanalyzablePaths
+                    guard !paths.isEmpty else { return }
+                    Task { await store.importPaths(paths, reanalyze: true) }
                 } label: {
-                    Label("+ Demo", systemImage: "sparkles")
+                    Label("Reanalisar", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .md))
-                .disabled(store.isBusy)
-                .help("Adicionar 4 faixas de demonstração")
+                .buttonStyle(.bordered)
+                .disabled(store.isBusy || reanalyzablePaths.isEmpty)
+                .help("Reanalisar BPM, tom, energia e seções das músicas do projeto")
 
-                if store.plan != nil {
+                Menu {
                     Button {
-                        store.setTab(.mix)
+                        Task { await store.loadDemoPack() }
                     } label: {
-                        Label("Abrir Mix", systemImage: "slider.horizontal.3")
+                        Label("Carregar Pack Demo", systemImage: "sparkles")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
-                }
+                    .disabled(store.isBusy)
 
-                Button {
-                    onOpenCreateMix()
+                    if store.tracks.count >= 2 {
+                        Button {
+                            onOpenCreateMix()
+                        } label: {
+                            Label(store.plan == nil ? "Criar Mix…" : "Refazer Mix…", systemImage: "wand.and.stars")
+                        }
+                        .disabled(store.isBusy)
+                    }
+
+                    if store.plan != nil {
+                        Button {
+                            store.setTab(.mix)
+                        } label: {
+                            Label("Abrir Mix", systemImage: "slider.horizontal.3")
+                        }
+                    }
                 } label: {
-                    Label(store.plan == nil ? "Criar Mix" : "Refazer Mix", systemImage: "wand.and.stars")
+                    Label("Mais ações", systemImage: "ellipsis")
+                        .labelStyle(.iconOnly)
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
-                .disabled(store.tracks.count < 2 || store.isBusy)
+                .menuStyle(.button)
+                .buttonStyle(.bordered)
+                .menuIndicator(.hidden)
+                .help("Mais ações da biblioteca")
+
+                Toggle(isOn: $showInspector.animation(.snappy(duration: 0.2))) {
+                    Label("Inspetor", systemImage: "sidebar.trailing")
+                        .labelStyle(.iconOnly)
+                }
+                .toggleStyle(.button)
+                .buttonStyle(.bordered)
+                .help(showInspector ? "Ocultar inspetor da faixa" : "Mostrar inspetor da faixa")
             }
         }
-    }
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13))
-                .foregroundStyle(Color.studioSubtle)
-
-            TextField("Filtrar por nome, BPM ou tom Camelot (ex.: 8A, 126)…", text: $searchQuery)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundStyle(Color.studioFG)
-
-            if !searchQuery.isEmpty {
-                Button {
-                    searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.studioSubtle)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .studioWell(cornerRadius: 8)
     }
 
     private func trackTitleCell(_ track: TrackSummary) -> some View {
@@ -408,8 +392,8 @@ public struct LibraryView: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(track.name)
-                        .font(.system(size: 13, weight: isLoaded ? .semibold : .medium))
-                        .foregroundStyle(isLoaded ? Color.studioAccent : Color.studioFG)
+                        .font(.callout.weight(isLoaded ? .semibold : .medium))
+                        .foregroundStyle(Color.studioFG)
                         .lineLimit(1)
 
                     if outOfPlan {
@@ -417,16 +401,18 @@ public struct LibraryView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
-                    if let drop = track.drop {
-                        Label("drop B\(drop)", systemImage: "flame.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Color.studioCue)
-                    }
-                    if track.vocalDensity >= 0.42 {
-                        Label("vocal \(Int((track.vocalDensity * 100).rounded()))%", systemImage: "mic.fill")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(Color.studioFX)
+                if track.drop != nil || track.vocalDensity >= 0.42 {
+                    HStack(spacing: 8) {
+                        if let drop = track.drop {
+                            Label("drop B\(drop)", systemImage: "flame.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Color.studioCue)
+                        }
+                        if track.vocalDensity >= 0.42 {
+                            Label("vocal \(Int((track.vocalDensity * 100).rounded()))%", systemImage: "mic.fill")
+                                .font(.caption2)
+                                .foregroundStyle(Color.studioFX)
+                        }
                     }
                 }
             }
@@ -434,77 +420,77 @@ public struct LibraryView: View {
         .padding(.vertical, 2)
     }
 
-    private func trackActionsCell(_ track: TrackSummary) -> some View {
+    private func trackQuickPlayCell(_ track: TrackSummary) -> some View {
         let trackURL = store.api.trackAudioURL(trackId: track.trackId).absoluteString
         let isPlayingThis = store.playingUrl == trackURL && store.audioEngine.playing
 
-        return HStack(spacing: 6) {
-            Button {
-                store.playTrack(track)
-            } label: {
-                Image(systemName: isPlayingThis ? "pause.fill" : "play.fill")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(isPlayingThis ? Color.studioAccentFG : Color.studioFG)
-                    .frame(width: 24, height: 24)
-                    .background(
-                        Circle().fill(isPlayingThis ? Color.studioAccent : Color.studioRaised)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help(isPlayingThis ? "Pausar" : "Tocar no Player")
+        return Button {
+            store.playTrack(track)
+        } label: {
+            Image(systemName: isPlayingThis ? "pause.circle.fill" : "play.circle")
+                .font(.title3)
+                .foregroundStyle(isPlayingThis ? Color.studioAccent : Color.studioMuted)
+        }
+        .buttonStyle(.borderless)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .help(isPlayingThis ? "Pausar" : "Ouvir no Deck")
+        .accessibilityLabel(isPlayingThis ? "Pausar \(track.name)" : "Ouvir \(track.name)")
+    }
 
-            Button {
-                loadIntoConsoleDeck(.A, track: track)
-            } label: {
-                Text("A")
-                    .studioMono(size: 10, weight: .bold)
-                    .foregroundStyle(Color.studioAccent)
-                    .frame(width: 22, height: 22)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.studioAccent.opacity(0.14))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(Color.studioAccent.opacity(0.4), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help("Carregar no Deck A do DJ Console")
+    @ViewBuilder
+    private func trackContextMenu(_ track: TrackSummary) -> some View {
+        let trackURL = store.api.trackAudioURL(trackId: track.trackId).absoluteString
+        let isPlayingThis = store.playingUrl == trackURL && store.audioEngine.playing
 
-            Button {
-                loadIntoConsoleDeck(.B, track: track)
-            } label: {
-                Text("B")
-                    .studioMono(size: 10, weight: .bold)
-                    .foregroundStyle(Color.studioDeckB)
-                    .frame(width: 22, height: 22)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.studioDeckB.opacity(0.14))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(Color.studioDeckB.opacity(0.4), lineWidth: 1)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help("Carregar no Deck B do DJ Console")
+        Button {
+            store.playTrack(track)
+        } label: {
+            Label(isPlayingThis ? "Pausar" : "Ouvir no Deck", systemImage: isPlayingThis ? "pause.fill" : "play.fill")
+        }
 
-            Button {
-                pendingDeleteTrack = track
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Color.studioSubtle)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .help("Remover música do projeto")
+        Divider()
+
+        Button {
+            loadIntoConsoleDeck(.A, track: track)
+        } label: {
+            Label("Carregar no Deck A", systemImage: "a.square")
+        }
+
+        Button {
+            loadIntoConsoleDeck(.B, track: track)
+        } label: {
+            Label("Carregar no Deck B", systemImage: "b.square")
+        }
+
+        Button {
+            store.openFxForTrack(track.trackId)
+        } label: {
+            Label("Abrir no FX Lab", systemImage: "wand.and.stars")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            pendingDeleteTrack = track
+        } label: {
+            Label("Remover…", systemImage: "trash")
         }
     }
 
-    // MARK: - Inspetor & Waveform da Música Selecionada
+    // MARK: - Inspetor Lateral Nativo
+
+    @ViewBuilder
+    private var inspectorView: some View {
+        if let track = store.selectedTrack {
+            selectedTrackInspector(track)
+        } else {
+            ContentUnavailableView(
+                "Nenhuma música selecionada",
+                systemImage: "music.note",
+                description: Text("Selecione uma faixa na tabela para ver a forma de onda e as especificações de áudio.")
+            )
+        }
+    }
 
     private func selectedTrackInspector(_ track: TrackSummary) -> some View {
         let wf = store.waveformCache[track.trackId]
@@ -515,157 +501,261 @@ public struct LibraryView: View {
         let downbeatsSec: [Double] = (wf?.downbeats ?? []).compactMap { idx in
             beats.indices.contains(idx) ? beats[idx] : nil
         }
+        let sections = wf?.sections ?? track.sections
+        let loops = wf?.loopCandidates ?? track.loopCandidates ?? []
+        let highlights = wf?.highlights ?? track.highlights ?? []
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
+        return Form {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(track.name)
-                            .font(.system(size: 14.5, weight: .semibold))
+                            .font(.headline)
                             .foregroundStyle(Color.studioFG)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                        CamelotBadgeView(musicalKey: track.key, subtitle: "\(track.key) · \(track.keyName)")
+                        if !track.filename.isEmpty && track.filename != track.name {
+                            Text(track.filename)
+                                .font(.caption)
+                                .foregroundStyle(Color.studioMuted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            store.playTrack(track)
+                        } label: {
+                            Label(
+                                isPlayingThis ? "Pausar" : "Ouvir",
+                                systemImage: isPlayingThis ? "pause.fill" : "play.fill"
+                            )
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button {
+                            store.openFxForTrack(track.trackId)
+                        } label: {
+                            Label("FX Lab", systemImage: "wand.and.stars")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            loadIntoConsoleDeck(.A, track: track)
+                            store.setTab(.console)
+                        } label: {
+                            Text("Deck A")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            loadIntoConsoleDeck(.B, track: track)
+                            store.setTab(.console)
+                        } label: {
+                            Text("Deck B")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            Section("Forma de onda") {
+                WaveformCanvasView(
+                    waveform: wf?.waveform,
+                    duration: wf?.duration ?? track.duration,
+                    currentTime: isLoaded ? store.audioEngine.currentTime : 0,
+                    beats: beats,
+                    downbeats: downbeatsSec,
+                    sections: sections,
+                    dropBeat: wf?.drop ?? track.drop,
+                    height: 86,
+                    onSeek: { sec in
+                        store.playTrack(track, at: sec)
+                    }
+                )
+            }
+
+            Section("Especificações de áudio") {
+                LabeledContent("BPM") {
+                    Text(String(format: "%.1f", track.bpm))
+                        .studioNumericFont(.callout, weight: .semibold)
+                }
+
+                LabeledContent("Tom") {
+                    HStack(spacing: 6) {
                         if !track.keyName.isEmpty {
                             Text(track.keyName)
-                                .font(.system(size: 11.5))
+                                .font(.callout)
                                 .foregroundStyle(Color.studioMuted)
                         }
+                        CamelotBadgeView(
+                            musicalKey: track.key,
+                            subtitle: "\(track.key) · \(track.keyName)"
+                        )
                     }
-
-                    HStack(spacing: 10) {
-                        Text(String(format: "%.1f BPM", track.bpm))
-                        Text("·")
-                        Text(String(format: "%.1f LUFS", track.lufs))
-                        Text("·")
-                        Text(String(format: "pico %.1f dBTP", track.truePeakDb))
-                        Text("·")
-                        Text("\(track.beatsCount) batidas")
-                        if let drop = track.drop {
-                            Text("·")
-                            Text("drop B\(drop)")
-                                .foregroundStyle(Color.studioCue)
-                        }
-                    }
-                    .studioMono(size: 11)
-                    .foregroundStyle(Color.studioSubtle)
                 }
 
-                Spacer()
-
-                HStack(spacing: 6) {
-                    Button {
-                        store.playTrack(track)
-                    } label: {
-                        Label(isPlayingThis ? "Pausar" : "Ouvir", systemImage: isPlayingThis ? "pause.fill" : "play.fill")
+                LabeledContent("Energia") {
+                    HStack(spacing: 6) {
+                        Text("\(Int((track.meanEnergy * 100).rounded()))%")
+                            .studioNumericFont(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                        EnergyMeterView(energy: track.meanEnergy)
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
+                }
 
-                    Button {
-                        loadIntoConsoleDeck(.A, track: track)
-                        store.setTab(.console)
-                    } label: {
-                        Text("Deck A")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                LabeledContent("LUFS") {
+                    Text(String(format: "%.1f LUFS", track.lufs))
+                        .studioNumericFont(.callout)
+                }
 
-                    Button {
-                        loadIntoConsoleDeck(.B, track: track)
-                        store.setTab(.console)
-                    } label: {
-                        Text("Deck B")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                LabeledContent("Pico máximo") {
+                    Text(String(format: "%.1f dBTP", track.truePeakDb))
+                        .studioNumericFont(.callout)
+                        .foregroundStyle(Color.studioMuted)
+                }
 
-                    Button {
-                        store.openFxForTrack(track.trackId)
-                    } label: {
-                        Label("FX Lab", systemImage: "wand.and.stars")
+                LabeledContent("Duração") {
+                    Text(MusicMetadata.formatTime(track.duration))
+                        .studioNumericFont(.callout)
+                }
+
+                LabeledContent("Batidas") {
+                    Text("\(track.beatsCount)")
+                        .studioNumericFont(.callout)
+                        .foregroundStyle(Color.studioMuted)
+                }
+
+                if let drop = track.drop {
+                    LabeledContent("Drop") {
+                        BadgePill("Batida \(drop)", color: .studioCue, icon: "flame.fill")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                }
+
+                if track.vocalDensity >= 0.42 {
+                    LabeledContent("Vocais") {
+                        BadgePill("\(Int((track.vocalDensity * 100).rounded()))%", color: .studioFX, icon: "mic.fill")
+                    }
                 }
             }
 
-            WaveformCanvasView(
-                waveform: wf?.waveform,
-                duration: wf?.duration ?? track.duration,
-                currentTime: isLoaded ? store.audioEngine.currentTime : 0,
-                beats: beats,
-                downbeats: downbeatsSec,
-                sections: wf?.sections ?? track.sections,
-                dropBeat: wf?.drop ?? track.drop,
-                height: 82,
-                onSeek: { sec in
-                    store.playTrack(track, at: sec)
-                }
-            )
-
-            // Seções, Candidatos a Loop & Destaques
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    let sections = wf?.sections ?? track.sections
-                    ForEach(Array(sections.enumerated()), id: \.offset) { _, sec in
-                        let meta = MusicMetadata.sectionMeta[sec.label] ?? MusicMetadata.sectionMeta[.verse]!
-                        let color = Color(hex: meta.color)
-                        Button {
-                            let targetSec = beatToSec(Double(sec.startBeat), beats: beats, bpm: track.bpm)
-                            store.playTrack(track, at: targetSec)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Circle().fill(color).frame(width: 6, height: 6)
-                                Text("\(meta.label) B\(sec.startBeat)")
-                                    .studioMono(size: 10, weight: .semibold)
-                                    .foregroundStyle(color)
+            if !sections.isEmpty || !loops.isEmpty || !highlights.isEmpty {
+                Section("Seções e marcadores") {
+                    if !sections.isEmpty {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 98), spacing: 6)], alignment: .leading, spacing: 6) {
+                            ForEach(Array(sections.enumerated()), id: \.offset) { _, sec in
+                                let meta = MusicMetadata.sectionMeta[sec.label] ?? MusicMetadata.sectionMeta[.verse]!
+                                let color = meta.swiftUIColor
+                                Button {
+                                    let targetSec = beatToSec(Double(sec.startBeat), beats: beats, bpm: track.bpm)
+                                    store.playTrack(track, at: targetSec)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(color)
+                                            .frame(width: 6, height: 6)
+                                        Text("\(meta.label) B\(sec.startBeat)")
+                                            .studioNumericFont(.caption2, weight: .semibold)
+                                            .foregroundStyle(color)
+                                            .lineLimit(1)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(color.opacity(0.12))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(color.opacity(0.32), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .help("Ouvir seção \(meta.label) a partir da batida \(sec.startBeat)")
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(color.opacity(0.12)))
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(color.opacity(0.32), lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
-                        .help("Ouvir seção \(meta.label) a partir da batida \(sec.startBeat)")
                     }
 
-                    let loops = wf?.loopCandidates ?? track.loopCandidates ?? []
-                    ForEach(Array(loops.prefix(3).enumerated()), id: \.offset) { _, cand in
-                        Button {
-                            let startSec = beatToSec(Double(cand.startBeat), beats: beats, bpm: track.bpm)
-                            let endSec = beatToSec(Double(cand.startBeat + cand.lengthBeats), beats: beats, bpm: track.bpm)
-                            store.playTrack(track, at: startSec)
-                            store.audioEngine.setLoopRegion(
-                                LoopRegion(start: startSec, end: max(startSec + 0.5, endSec), label: "Loop \(cand.lengthBeats)b")
-                            )
-                        } label: {
-                            BadgePill(
-                                "Loop \(cand.lengthBeats)b @ B\(cand.startBeat)",
-                                color: .studioAccent,
-                                icon: "repeat"
-                            )
+                    if !loops.isEmpty {
+                        ForEach(Array(loops.prefix(3).enumerated()), id: \.offset) { _, cand in
+                            Button {
+                                let startSec = beatToSec(Double(cand.startBeat), beats: beats, bpm: track.bpm)
+                                let endSec = beatToSec(Double(cand.startBeat + cand.lengthBeats), beats: beats, bpm: track.bpm)
+                                store.playTrack(track, at: startSec)
+                                store.audioEngine.setLoopRegion(
+                                    LoopRegion(start: startSec, end: max(startSec + 0.5, endSec), label: "Loop \(cand.lengthBeats)b")
+                                )
+                            } label: {
+                                HStack {
+                                    Label("Loop \(cand.lengthBeats)b @ B\(cand.startBeat)", systemImage: "repeat")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Text("Ouvir")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.studioMuted)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .help("Ouvir loop candidato (\(cand.kind.rawValue))")
                         }
-                        .buttonStyle(.plain)
-                        .help("Ouvir loop candidato (\(cand.kind.rawValue))")
                     }
 
-                    let highlights = wf?.highlights ?? track.highlights ?? []
-                    ForEach(Array(highlights.prefix(3).enumerated()), id: \.offset) { _, hl in
-                        Button {
-                            let startSec = beatToSec(Double(hl.startBeat), beats: beats, bpm: track.bpm)
-                            store.playTrack(track, at: startSec)
-                        } label: {
-                            BadgePill(
-                                "\(hl.label) B\(hl.startBeat)–\(hl.endBeat)",
-                                color: .studioFX,
-                                icon: "star.fill"
-                            )
+                    if !highlights.isEmpty {
+                        ForEach(Array(highlights.prefix(3).enumerated()), id: \.offset) { _, hl in
+                            Button {
+                                let startSec = beatToSec(Double(hl.startBeat), beats: beats, bpm: track.bpm)
+                                store.playTrack(track, at: startSec)
+                            } label: {
+                                HStack {
+                                    Label("\(hl.label) B\(hl.startBeat)–\(hl.endBeat)", systemImage: "star.fill")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Text("Ouvir")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.studioMuted)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .help("Ouvir destaque \(hl.label)")
                         }
-                        .buttonStyle(.plain)
-                        .help("Ouvir destaque \(hl.label)")
                     }
                 }
+            }
+
+            Section("Arquivo") {
+                if !track.path.isEmpty {
+                    Text(track.path)
+                        .studioNumericFont(.caption2)
+                        .foregroundStyle(Color.studioMuted)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+
+                    Button {
+                        NativeDialogs.revealInFinder(track.path)
+                    } label: {
+                        Label("Mostrar no Finder", systemImage: "folder")
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                Button(role: .destructive) {
+                    pendingDeleteTrack = track
+                } label: {
+                    Label("Remover do projeto…", systemImage: "trash")
+                }
+                .buttonStyle(.bordered)
             }
         }
-        .padding(14)
-        .studioPanel(cornerRadius: 12)
+        .formStyle(.grouped)
+        .studioScrollEdgeEffect()
     }
 
     // MARK: - Drag & Drop
@@ -673,19 +763,19 @@ public struct LibraryView: View {
     private var dropOverlay: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color.studioBase.opacity(0.88))
+                .fill(Color.studioBase.opacity(0.90))
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [8, 5]))
                 .foregroundStyle(Color.studioAccent)
             VStack(spacing: 10) {
                 Image(systemName: "arrow.down.doc.fill")
-                    .font(.system(size: 32))
+                    .font(.largeTitle)
                     .foregroundStyle(Color.studioAccent)
                 Text("Solte suas faixas ou pastas aqui")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Text("Análise automática de BPM, tom Camelot, drops, seções e energia")
-                    .font(.system(size: 12.5))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
             }
         }

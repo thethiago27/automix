@@ -2,7 +2,7 @@ import CoreGraphics
 import SwiftUI
 
 /// Visualização de espectrograma Mel com paleta térmica de alto contraste,
-/// janela de destaque opcional e linha de playhead.
+/// janela de destaque opcional e linha de playhead nítida.
 public struct MelSpectrogramView: View {
     private let matrix: [[Double]]
     private let highlightStartRatio: Double?
@@ -25,6 +25,56 @@ public struct MelSpectrogramView: View {
     }
 
     public var body: some View {
+        ZStack {
+            SpectrogramHeatmapLayer(matrix: matrix)
+                .equatable()
+
+            Canvas { context, size in
+                let w = size.width
+                let h = size.height
+                guard w > 0, h > 0 else { return }
+
+                if let hs = highlightStartRatio, let he = highlightEndRatio {
+                    let x0 = CGFloat(max(0, min(1, min(hs, he)))) * w
+                    let x1 = CGFloat(max(0, min(1, max(hs, he)))) * w
+                    let bw = max(2, x1 - x0)
+                    let highlightRect = CGRect(x: x0, y: 0, width: bw, height: h)
+                    context.fill(Path(highlightRect), with: .color(Color.studioWellAccent.opacity(0.11)))
+                    context.stroke(
+                        Path(highlightRect.insetBy(dx: 0.75, dy: 0.75)),
+                        with: .color(Color.studioWellAccent.opacity(0.90)),
+                        lineWidth: 1.5
+                    )
+                }
+
+                if let playheadRatio, playheadRatio >= 0, playheadRatio <= 1 {
+                    let px = CGFloat(playheadRatio) * w
+                    var line = Path()
+                    line.move(to: CGPoint(x: px, y: 0))
+                    line.addLine(to: CGPoint(x: px, y: h))
+                    context.stroke(line, with: .color(Color.black.opacity(0.40)), lineWidth: 3.0)
+                    context.stroke(line, with: .color(.studioWellFG), lineWidth: 1.5)
+                }
+            }
+        }
+        .frame(height: height)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.studioLine, lineWidth: 1)
+        )
+        .accessibilityLabel("Espectrograma Mel")
+    }
+}
+
+private struct SpectrogramHeatmapLayer: View, Equatable {
+    let matrix: [[Double]]
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.matrix == rhs.matrix
+    }
+
+    var body: some View {
         let cgImage = Self.buildSpectrogramImage(matrix: matrix)
 
         Canvas { context, size in
@@ -38,35 +88,7 @@ public struct MelSpectrogramView: View {
                 let resolved = context.resolve(Image(decorative: cgImage, scale: 1.0))
                 context.draw(resolved, in: CGRect(origin: .zero, size: size))
             }
-
-            if let hs = highlightStartRatio, let he = highlightEndRatio {
-                let x0 = CGFloat(max(0, min(1, min(hs, he)))) * w
-                let x1 = CGFloat(max(0, min(1, max(hs, he)))) * w
-                let bw = max(2, x1 - x0)
-                let highlightRect = CGRect(x: x0, y: 0, width: bw, height: h)
-                context.fill(Path(highlightRect), with: .color(Color.studioAccent.opacity(0.10)))
-                context.stroke(
-                    Path(highlightRect.insetBy(dx: 0.75, dy: 0.75)),
-                    with: .color(Color.studioAccent.opacity(0.85)),
-                    lineWidth: 1.5
-                )
-            }
-
-            if let playheadRatio, playheadRatio >= 0, playheadRatio <= 1 {
-                let px = CGFloat(playheadRatio) * w
-                var line = Path()
-                line.move(to: CGPoint(x: px, y: 0))
-                line.addLine(to: CGPoint(x: px, y: h))
-                context.stroke(line, with: .color(.white), lineWidth: 1.5)
-            }
         }
-        .frame(height: height)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.studioLine, lineWidth: 1)
-        )
-        .accessibilityLabel("Espectrograma Mel")
     }
 
     private static func buildSpectrogramImage(matrix: [[Double]]) -> CGImage? {

@@ -8,6 +8,7 @@ from automix.domain import BeatGrid, EffectSpec, LoopSpec, TempoRamp
 from automix.dsp import (
     apply_3band_isolator,
     apply_effect_clip,
+    apply_isolator_allpass,
     design_lr4_3band,
     dj_color_filter,
     effect_backspin,
@@ -26,6 +27,8 @@ from automix.dsp import (
     effect_trans_gate,
     effect_vinyl_brake,
     measure_lufs,
+    measure_momentary_lufs_curve,
+    measure_short_term_lufs_curve,
     measure_true_peak_db,
     normalize_loudness,
     refine_kick_phase,
@@ -312,3 +315,171 @@ def test_warp_keeps_kicks_on_the_ramp_grid_without_silent_edges() -> None:
     assert padded.shape[1] == warped.shape[1] + 2 * pad
     on_core = _kick_onsets(padded[:, pad : pad + warped.shape[1]], sr) - det
     assert np.allclose(np.sort(on_core)[1:6], np.sort(onsets)[1:6], atol=0.0015)
+
+
+def test_beat_fx_low_band_isolation_and_wet_only_sub_rejection() -> None:
+    """P0.2: Beat FX isolam sub-graves (< 200 Hz) secos/mono-coerentes e caudas wet rejeitam < 180 Hz."""
+    from scipy import signal as sps
+
+    sr = 44100
+    bpm = 128.0
+    n = sr * 4
+    t = np.arange(n, dtype=np.float32) / sr
+    sub = 0.38 * np.sin(2.0 * np.pi * 70.0 * t)
+    hi_l = 0.24 * np.sin(2.0 * np.pi * 1100.0 * t)
+    hi_r = 0.24 * np.sin(2.0 * np.pi * 1450.0 * t)
+    sig = np.stack([sub + hi_l, sub + hi_r], axis=0).astype(np.float32)
+
+    flt_ref = design_lr4_3band(sr, low_hz=220.0, high_hz=2500.0)
+    ref_ap = apply_isolator_allpass(sig, flt_ref)
+    sos_lo = sps.butter(4, 150.0 / (0.5 * sr), btype="lowpass", output="sos")
+    low_ref = sps.sosfiltfilt(sos_lo, ref_ap, axis=1)[:, 4000:-4000]
+    low_ref_rms = float(np.sqrt(np.mean(low_ref**2)))
+
+    for name, out in (
+        ("flanger", effect_flanger(sig, sr, bpm=bpm, mix=1.0)),
+        ("phaser", effect_phaser(sig, sr, bpm=bpm, mix=1.0)),
+        ("trans_gate", effect_trans_gate(sig, sr, bpm=bpm, depth=1.0)),
+        ("bitcrush", effect_bitcrush(sig, sr, bits=4.0, downsample=8, mix=1.0)),
+    ):
+        low_out = sps.sosfiltfilt(sos_lo, out, axis=1)[:, 4000:-4000]
+        rms_diff_db = 20.0 * np.log10(float(np.sqrt(np.mean(low_out**2))) / (low_ref_rms + 1e-12))
+        corr_ref = float(np.corrcoef(low_ref.ravel(), low_out.ravel())[0, 1])
+        lr_coh = float(np.corrcoef(low_out[0], low_out[1])[0, 1])
+        assert abs(rms_diff_db) < 0.35, f"{name}: variação inesperada no grave ({rms_diff_db:+.2f} dB)"
+        assert corr_ref > 0.995, f"{name}: sub-grave não ficou seco ({corr_ref:.4f})"
+        assert lr_coh > 0.995, f"{name}: perdeu coerência mono no sub-grave ({lr_coh:.4f})"
+
+    # Bypass plano quando mix=0 / depth=0
+    dry_flt = effect_flanger(sig, sr, bpm=bpm, mix=0.0)
+    assert float(np.max(np.abs(dry_flt[:, 4000:-4000] - ref_ap[:, 4000:-4000]))) < 1e-4
+
+    # wet_only=True em echo_out, reverb_wash e spiral_echo rejeita LOW < 180 Hz (<= -60 dBFS)
+    sos_180 = sps.butter(4, 180.0 / (0.5 * sr), btype="lowpass", output="sos")
+    sos_200 = sps.butter(4, 200.0 / (0.5 * sr), btype="highpass", output="sos")
+    for name, wet in (
+        ("echo_out", effect_echo_out(sig, sr, bpm=bpm, tail_beats=2.0, wet_only=True)),
+        ("reverb_wash", effect_reverb_wash(sig, sr, tail_seconds=1.0, wet_only=True)),
+        ("spiral_echo", effect_spiral_echo(sig, sr, bpm=bpm, tail_beats=2.0, wet_only=True)),
+    ):
+        low_tail = sps.sosfiltfilt(sos_180, wet, axis=1)[:, n : n + sr // 2]
+        mh_tail = sps.sosfiltfilt(sos_200, wet, axis=1)[:, n : n + sr // 2]
+        low_db = 20.0 * np.log10(float(np.sqrt(np.mean(low_tail**2))) + 1e-12)
+        mh_db = 20.0 * np.log10(float(np.sqrt(np.mean(mh_tail**2))) + 1e-12)
+        assert mh_db > -40.0, f"{name}: cauda wet em MID+HI muito baixa ({mh_db:.1f} dBFS)"
+        assert low_db <= -60.0, f"{name}: vazamento sub-grave < 180 Hz na cauda ({low_db:.1f} dBFS)"
+
+
+def test_tile_power_complementary_seam_invariance() -> None:
+    """P0.3: _tile preserva potência invariante (< ±0.5 dB) para seno em fase (r -> 1) e ruído (r ~ 0)."""
+    sr = 44100
+    bpm = 120.0
+    beat_n = int(round(sr * 60.0 / bpm))  # 22050 amostras
+    t = np.arange(beat_n, dtype=np.float32) / sr
+    spec = LoopSpec(at_beat=0.0, length_beats=1.0, repeats=4, mode="repeat", role="solo_hook")
+
+    # 1) Seno 250 Hz em fase (período de 4 ms cabe exato na costura de 8 ms => r -> +1.0)
+    sine = np.stack([np.sin(2.0 * np.pi * 250.0 * t)] * 2, axis=0).astype(np.float32)
+    tiled_sine = render_loop_clip(sine, sr=sr, bpm=bpm, spec=spec)
+    assert tiled_sine.shape == (2, beat_n * 4)
+    ref_sine_db = 20.0 * np.log10(float(np.sqrt(np.mean(sine**2))))
+    f_win = int(round(0.008 * sr))
+    for k in range(1, 4):
+        seam = tiled_sine[:, k * beat_n : k * beat_n + f_win]
+        seam_db = 20.0 * np.log10(float(np.sqrt(np.mean(seam**2))) + 1e-12)
+        assert abs(seam_db - ref_sine_db) < 0.5, f"desvio na costura {k} (seno): {seam_db - ref_sine_db:+.3f} dB"
+
+    # 2) Ruído branco descorrelacionado (r ~ 0): espera-se crossfade igual potência sem buraco de -3 dB / -inf dB
+    rng = np.random.default_rng(7)
+    noise = rng.standard_normal((2, beat_n)).astype(np.float32)
+    noise_spec = LoopSpec(at_beat=0.0, length_beats=1.0, repeats=8, mode="repeat")
+    tiled_noise = render_loop_clip(noise, sr=sr, bpm=bpm, spec=noise_spec)
+    ref_noise_rms2 = float(np.mean(noise**2))
+    seam_powers = [float(np.mean(tiled_noise[:, k * beat_n : k * beat_n + f_win] ** 2)) for k in range(1, 8)]
+    mean_seam_db = 10.0 * np.log10(float(np.mean(seam_powers)) / ref_noise_rms2)
+    assert abs(mean_seam_db) < 0.5, f"desvio de potência nas costuras de ruído: {mean_seam_db:+.3f} dB"
+
+
+def test_roll_halving_strict_powers_of_two_and_hpf() -> None:
+    """P0.3: roll_halving usa estágios binários exatos (2^k batidas) e sweep HPF contra rumble."""
+    sr = 44100
+    bpm = 120.0
+    beat_n = int(round(sr * 60.0 / bpm))
+    # Cria grão de 2 batidas com assinatura senoidal distinta em cada 1/8 de batida e grave contínuo
+    grain_len = beat_n * 2
+    t = np.arange(grain_len, dtype=np.float32) / sr
+    sig = np.stack([0.25 * np.sin(2.0 * np.pi * 80.0 * t)] * 2, axis=0).astype(np.float32)
+    # Pulso curto em 0, 1/4, 1/2, 1 batida para rastrear a taxa de repetição por estágio
+    for b_pos in (0.0, 0.25, 0.5, 1.0):
+        idx = int(round(b_pos * beat_n))
+        kt = np.arange(min(int(0.015 * sr), grain_len - idx), dtype=np.float32) / sr
+        pulse = (0.7 * np.sin(2.0 * np.pi * 2400.0 * kt) * np.exp(-kt * 160.0)).astype(np.float32)
+        sig[:, idx : idx + len(pulse)] += pulse[None, :]
+
+    spec = LoopSpec(at_beat=0.0, length_beats=2.0, repeats=4, mode="roll_halving", role="buildup_roll")
+    out = render_loop_clip(sig, sr=sr, bpm=bpm, spec=spec)
+    assert out.shape == (2, beat_n * 8)
+
+    # Verifica periodicidade exata por estágio em 8 batidas: [0..4B]=2B, [4..6B]=1B, [6..7B]=0.5B, [7..8B]=0.25B
+    # Medindo energia do pulso em 2 kHz+: a autocorrelação no lag esperado (2B, 1B, 0.5B, 0.25B) deve dominar
+    from scipy import signal as sps
+
+    hi = sps.sosfiltfilt(sps.butter(4, 1600.0 / (0.5 * sr), btype="highpass", output="sos"), out[0])
+    stages = [
+        (0 * beat_n, 4 * beat_n, 2 * beat_n),
+        (4 * beat_n, 6 * beat_n, 1 * beat_n),
+        (6 * beat_n, 7 * beat_n, beat_n // 2),
+        (7 * beat_n, 8 * beat_n, beat_n // 4),
+    ]
+    for s0, s1, lag in stages:
+        seg = hi[s0:s1]
+        a, b = seg[:-lag], seg[lag:]
+        corr = float(np.dot(a, b) / (np.sqrt(np.dot(a, a) * np.dot(b, b)) + 1e-12))
+        assert corr > 0.75, (
+            f"estágio [{s0/beat_n:.1f}..{s1/beat_n:.1f}B] não repetiu em lag={lag/beat_n:.2f}B ({corr:.3f})"
+        )
+
+    # Sweep HPF progressivo atenua o grave (80 Hz) no último estágio vs primeiro estágio
+    lo = sps.sosfiltfilt(sps.butter(4, 150.0 / (0.5 * sr), btype="lowpass", output="sos"), out[0])
+    e_first = float(np.sqrt(np.mean(lo[: 2 * beat_n] ** 2)))
+    e_last = float(np.sqrt(np.mean(lo[7 * beat_n :] ** 2)))
+    assert e_last < 0.2 * e_first
+
+
+def test_slip_roll_advances_virtual_playhead_and_snaps_in_phase() -> None:
+    """P1.4: effect_slip_roll avança o playhead virtual oculto e retoma na fase exata após soltar."""
+    sr = 44100
+    bpm = 120.0
+    beat_n = int(round(sr * 60.0 / bpm))
+    n = beat_n * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    # Primeiras 4 batidas = 300 Hz; últimas 2 batidas = 900 Hz (para provar retomada em fase)
+    tone = np.where(np.arange(n) < 4 * beat_n, np.sin(2.0 * np.pi * 300.0 * t), np.sin(2.0 * np.pi * 900.0 * t))
+    sig = np.stack([tone, tone], axis=0).astype(np.float32) * 0.3
+
+    rolled = effect_slip_roll(sig, sr=sr, bpm=bpm, loop_beats=0.5, roll_beats=4.0)
+    assert rolled.shape == sig.shape
+    post_roll = rolled[:, 4 * beat_n + 1000 :]
+    orig_post = sig[:, 4 * beat_n + 1000 :]
+    corr = float(np.corrcoef(post_roll.ravel(), orig_post.ravel())[0, 1])
+    assert corr > 0.999, f"playhead virtual perdeu fase na soltura do slip roll ({corr:.4f})"
+
+
+def test_ebu_momentary_and_short_term_lufs_curves() -> None:
+    """P3: Momentary (400 ms) captura pausa pré-drop de 0.5 s enquanto Short-Term (3.0 s) permanece estável."""
+    sr = 44100
+    n = sr * 6
+    t = np.arange(n, dtype=np.float32) / sr
+    sig = np.stack([0.2 * np.sin(2.0 * np.pi * 1000.0 * t)] * 2, axis=0).astype(np.float32)
+    ref_lufs = measure_lufs(sig, sr)
+
+    # Insere respiro pré-drop de 0.5 s em [2.0s, 2.5s]
+    sig[:, int(2.0 * sr) : int(2.5 * sr)] = 0.0
+    momentary = measure_momentary_lufs_curve(sig, sr, hop_s=0.1)
+    short_term = measure_short_term_lufs_curve(sig, sr, hop_s=0.1)
+
+    assert len(momentary) >= 50 and len(short_term) >= 25
+    assert np.all(np.isfinite(momentary)) and np.all(np.isfinite(short_term))
+    assert float(np.min(momentary)) <= -50.0, f"Momentary falhou em capturar dip de 0.5 s ({np.min(momentary):.1f})"
+    assert float(np.min(short_term)) > ref_lufs - 1.5, f"Short-term caiu demais ({np.min(short_term):.1f})"
+    assert abs(float(np.max(momentary)) - ref_lufs) < 0.25

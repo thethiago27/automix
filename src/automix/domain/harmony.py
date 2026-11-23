@@ -209,3 +209,88 @@ def tonnetz_distance(chroma_a: np.ndarray, chroma_b: np.ndarray) -> np.ndarray:
     # Raio máximo de um ponto Tonnetz é sqrt(1^2 + 1^2 + 0.5^2) = 1.5 => diâmetro = 3.0
     dist = np.linalg.norm(ta - tb, axis=0) / 3.0
     return np.clip(dist, 0.0, 1.0)
+
+
+# Pesos perceptuais empíricos dos Vetores de Intervalos Tonais (Bernardes et al. 2016; Pérez-Fernández 2020)
+TIV_WEIGHTS: tuple[float, ...] = (3.0, 8.0, 11.5, 15.0, 14.5, 7.5)
+_TIV_W_ARR: np.ndarray = np.asarray(TIV_WEIGHTS, dtype=np.float64)
+
+
+def chroma_to_tiv(chroma: np.ndarray) -> np.ndarray:
+    """Calcula o Vetor de Intervalos Tonais complexo (6, ...) via DFT-12 sobre croma L1-normalizado."""
+    c = np.maximum(np.asarray(chroma, dtype=np.float64), 0.0)
+    if c.shape[0] != 12:
+        raise ValueError(f"esperado eixo 0 com 12 classes de altura, recebido {c.shape}")
+    l1 = np.sum(c, axis=0, keepdims=True)
+    c_norm = np.where(l1 > 1e-12, c / np.maximum(l1, 1e-12), 0.0)
+    dft = np.fft.fft(c_norm, n=12, axis=0)[1:7]
+    w = _TIV_W_ARR.reshape((6,) + (1,) * (c.ndim - 1))
+    return w * dft
+
+
+def tiv_beatwise_similarity(chroma_a: np.ndarray, chroma_b: np.ndarray) -> np.ndarray:
+    """Similaridade harmônica beat-a-beat em [0.0, 1.0] via espaço complexo TIV (Bernardes 2016)."""
+    ta = chroma_to_tiv(chroma_a)
+    tb = chroma_to_tiv(chroma_b)
+    if ta.shape != tb.shape:
+        raise ValueError(f"formas de cromagrama incompatíveis: {chroma_a.shape} vs {chroma_b.shape}")
+
+    num = np.sum(np.real(ta * np.conj(tb)), axis=0)
+    na = np.sum(np.abs(ta) ** 2, axis=0)
+    nb = np.sum(np.abs(tb) ** 2, axis=0)
+    denom = np.sqrt(na * nb)
+    both_zero = (na <= 1e-12) & (nb <= 1e-12)
+    cos_sim = np.where(denom > 1e-12, num / np.maximum(denom, 1e-12), np.where(both_zero, 1.0, 0.0))
+    return np.clip(0.5 * (cos_sim + 1.0), 0.0, 1.0)
+
+
+def _erb_hz(freq_hz: float) -> float:
+    """Largura de banda retangular equivalente (Glasberg & Moore 1990 / ANSI S3.4-2007)."""
+    return 24.673 * (0.004368 * freq_hz + 1.0)
+
+
+def _gebhardt_g(y: float) -> float:
+    """Função de rugosidade sensorial g(y) de Gebhardt et al. (DAFx-15, Eq. 1)."""
+    if y <= 0.0 or y >= 1.2:
+        return 0.0
+    val = math.e * (y / 0.25) * math.exp(-y / 0.25)
+    return val * val
+
+
+def _build_erb_roughness_matrix() -> np.ndarray:
+    """Matriz simétrica 12x12 de rugosidade inter-classes de altura ponderada por ERB (C3/C4/C5)."""
+    registers = ((130.8128, 0.25), (261.6256, 0.50), (523.2511, 0.25))
+    mat = np.zeros((12, 12), dtype=np.float64)
+    for i in range(12):
+        for j in range(12):
+            d = min((i - j) % 12, (j - i) % 12)
+            if d == 0:
+                continue
+            acc = 0.0
+            for f_ref, weight in registers:
+                f2 = f_ref * (2.0 ** (d / 12.0))
+                f_mean = 0.5 * (f_ref + f2)
+                y = abs(f2 - f_ref) / _erb_hz(f_mean)
+                acc += weight * _gebhardt_g(y)
+            mat[i, j] = acc
+    return mat
+
+
+_ERB_ROUGHNESS_MATRIX: np.ndarray = _build_erb_roughness_matrix()
+
+
+def erb_roughness_proxy(chroma_a: np.ndarray, chroma_b: np.ndarray) -> np.ndarray:
+    """Rugosidade psicoacústica inter-pista em [0.0, 1.0] (Gebhardt et al., DAFx-15)."""
+    ca = np.maximum(np.asarray(chroma_a, dtype=np.float64), 0.0)
+    cb = np.maximum(np.asarray(chroma_b, dtype=np.float64), 0.0)
+    if ca.shape[0] != 12 or cb.shape[0] != 12:
+        raise ValueError(f"esperado eixo 0 com 12 classes de altura, recebido {ca.shape} e {cb.shape}")
+    if ca.shape != cb.shape:
+        raise ValueError(f"formas de cromagrama incompatíveis: {ca.shape} vs {cb.shape}")
+
+    sa = np.sum(ca, axis=0, keepdims=True)
+    sb = np.sum(cb, axis=0, keepdims=True)
+    pa = np.where(sa > 1e-12, ca / np.maximum(sa, 1e-12), 0.0)
+    pb = np.where(sb > 1e-12, cb / np.maximum(sb, 1e-12), 0.0)
+    rough = np.einsum("i...,ij,j...->...", pa, _ERB_ROUGHNESS_MATRIX, pb)
+    return np.clip(rough, 0.0, 1.0)

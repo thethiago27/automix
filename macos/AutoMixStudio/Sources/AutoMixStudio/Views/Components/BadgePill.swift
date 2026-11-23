@@ -7,6 +7,8 @@ public struct BadgePill: View {
     private let color: Color
     private let icon: String?
 
+    @Environment(\.colorScheme) private var colorScheme
+
     public init(_ text: String, color: Color = .studioAccent, icon: String? = nil) {
         self.text = text
         self.color = color
@@ -14,25 +16,30 @@ public struct BadgePill: View {
     }
 
     public var body: some View {
+        let fillAlpha = colorScheme == .dark ? 0.15 : 0.11
+        let strokeAlpha = colorScheme == .dark ? 0.36 : 0.30
+
         HStack(spacing: 4) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.caption2.weight(.semibold))
+                    .imageScale(.small)
             }
             Text(text)
-                .studioMono(size: 10.5, weight: .semibold)
+                .font(.caption2.weight(.semibold))
+                .monospacedDigit()
                 .lineLimit(1)
         }
         .foregroundStyle(color)
-        .padding(.horizontal, 7)
+        .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(color.opacity(0.15))
+            Capsule()
+                .fill(color.opacity(fillAlpha))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(color.opacity(0.38), lineWidth: 1)
+            Capsule()
+                .strokeBorder(color.opacity(strokeAlpha), lineWidth: 1)
         )
         .fixedSize()
     }
@@ -52,19 +59,22 @@ public struct CamelotBadgeView: View {
 
     public var body: some View {
         let style = MusicMetadata.camelotStyle(musicalKey)
+        let radius: CGFloat = compact ? 5 : 6
+
         Text(musicalKey)
-            .studioMono(size: compact ? 10 : 11, weight: .semibold)
+            .studioNumericFont(compact ? .caption2 : .caption, weight: .semibold)
             .foregroundStyle(style.foregroundColor)
-            .padding(.horizontal, compact ? 5 : 6)
+            .padding(.horizontal, compact ? 6 : 7)
             .padding(.vertical, compact ? 2 : 3)
             .background(
-                RoundedRectangle(cornerRadius: compact ? 4 : 5, style: .continuous)
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .fill(style.fillColor)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: compact ? 4 : 5, style: .continuous)
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .strokeBorder(style.borderColor, lineWidth: 1)
             )
+            .fixedSize()
             .help(subtitle ?? "\(musicalKey) · \(MusicMetadata.camelotKeysMap[musicalKey.uppercased()] ?? "")")
     }
 }
@@ -85,11 +95,11 @@ public struct EnergyMeterView: View {
             ForEach(1...5, id: \.self) { level in
                 let isActive = level <= lit
                 let barColor: Color = !isActive
-                    ? Color.white.opacity(0.10)
+                    ? Color.studioLineStrong
                     : level <= 2
-                        ? Color.studioAccent.opacity(0.85)
+                        ? Color.studioAccent.opacity(0.92)
                         : level <= 4
-                            ? Color.studioWarn.opacity(0.92)
+                            ? Color.studioWarn.opacity(0.95)
                             : Color.studioDeckB
 
                 RoundedRectangle(cornerRadius: 1, style: .continuous)

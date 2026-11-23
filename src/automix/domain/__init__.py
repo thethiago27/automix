@@ -2,11 +2,15 @@
 
 from .beatgrid import BeatGrid, RampCurve, TempoRamp
 from .harmony import (
+    TIV_WEIGHTS,
     HarmonicMatch,
     MusicalKey,
     camelot_wheel_steps,
+    chroma_to_tiv,
     chroma_to_tonnetz,
+    erb_roughness_proxy,
     harmonic_compatibility,
+    tiv_beatwise_similarity,
     tonnetz_distance,
 )
 from .mixplan import (
@@ -70,6 +74,7 @@ __all__ = [
     "RampCurve",
     "Section",
     "SectionLabel",
+    "TIV_WEIGHTS",
     "TRANSITION_STYLES",
     "TempoRamp",
     "TrackAnalysis",
@@ -77,7 +82,10 @@ __all__ = [
     "TransitionSpec",
     "TransitionStyle",
     "camelot_wheel_steps",
+    "chroma_to_tiv",
     "chroma_to_tonnetz",
+    "erb_roughness_proxy",
     "harmonic_compatibility",
+    "tiv_beatwise_similarity",
     "tonnetz_distance",
 ]

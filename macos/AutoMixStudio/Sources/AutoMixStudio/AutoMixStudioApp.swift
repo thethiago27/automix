@@ -33,14 +33,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct AutoMixStudioApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = StudioStore()
+    @AppStorage("automix.appearance") private var appearance: StudioAppearance = .system
+    @AppStorage("automix.djDockCompact") private var djDockCompact = false
 
     var body: some Scene {
         WindowGroup(store.windowTitle) {
             MainWindowView(store: store)
                 .frame(minWidth: 1120, minHeight: 720)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(appearance.colorScheme)
                 .onAppear {
                     appDelegate.store = store
+                    applyAppAppearance(appearance)
+                }
+                .onChange(of: appearance) { _, next in
+                    applyAppAppearance(next)
                 }
         }
         .defaultSize(width: 1460, height: 920)
@@ -56,6 +62,17 @@ struct AutoMixStudioApp: App {
                     store.projectsOpen = true
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(store.isBusy)
+
+                Button("Abrir Pasta como Projeto…") {
+                    Task { await store.pickAndOpenProjectFolder() }
+                }
+                .disabled(store.isBusy)
+
+                Button("Gerenciar Projetos…") {
+                    store.projectsStartCreating = false
+                    store.projectsOpen = true
+                }
             }
 
             CommandGroup(after: .newItem) {
@@ -88,6 +105,26 @@ struct AutoMixStudioApp: App {
                     store.setTab(.export)
                 }
                 .keyboardShortcut("e", modifiers: [.command])
+
+                Button("Revisar Mix com IA…") {
+                    store.reviewOpen = true
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(store.plan == nil)
+            }
+
+            SidebarCommands()
+
+            CommandGroup(after: .sidebar) {
+                Divider()
+
+                Toggle("Console DJ Compacto", isOn: $djDockCompact)
+
+                Picker("Aparência", selection: $appearance) {
+                    ForEach(StudioAppearance.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
             }
 
             CommandGroup(after: .undoRedo) {
@@ -135,6 +172,22 @@ struct AutoMixStudioApp: App {
                 }
                 .disabled(store.audioEngine.meta == nil)
             }
+        }
+
+        Settings {
+            SettingsView(store: store)
+                .preferredColorScheme(appearance.colorScheme)
+        }
+    }
+
+    private func applyAppAppearance(_ mode: StudioAppearance) {
+        switch mode {
+        case .system:
+            NSApplication.shared.appearance = nil
+        case .dark:
+            NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        case .light:
+            NSApplication.shared.appearance = NSAppearance(named: .aqua)
         }
     }
 }

@@ -42,6 +42,77 @@ def crossfade_gains(n_samples: int, law: CrossfadeLaw = "equal_power") -> tuple[
     return ga.astype(np.float32), gb.astype(np.float32)
 
 
+def _k_weighting_sos(sr: int) -> np.ndarray:
+    """Retorna filtro K-weighting ITU-R BS.1770-5 em 2 estágios biquad SOS.
+
+    Em 48 kHz utiliza os coeficientes exatos das Tabelas 1 e 2 da norma ITU-R BS.1770-5;
+    para outras taxas de amostragem utiliza a transformação bilinear calibrada (DeMan).
+    """
+    fs = int(sr)
+    if fs == 48000:
+        b1 = [1.53512485958697, -2.69169618940638, 1.19839281085285]
+        a1 = [1.0, -1.69065929318241, 0.73248077421585]
+        b2 = [1.0, -2.0, 1.0]
+        a2 = [1.0, -1.99004745483398, 0.99007225036621]
+    else:
+        fc1, q1, g1 = 1681.9744509555319, 0.7071752369554193, 3.99984385397
+        k1 = math.tan(math.pi * min(fc1, 0.45 * fs) / float(fs))
+        vh = 10.0 ** (g1 / 20.0)
+        vb = vh ** 0.499666774155
+        a0_1 = 1.0 + k1 / q1 + k1 * k1
+        b1 = [
+            (vh + vb * k1 / q1 + k1 * k1) / a0_1,
+            2.0 * (k1 * k1 - vh) / a0_1,
+            (vh - vb * k1 / q1 + k1 * k1) / a0_1,
+        ]
+        a1 = [1.0, 2.0 * (k1 * k1 - 1.0) / a0_1, (1.0 - k1 / q1 + k1 * k1) / a0_1]
+
+        fc2, q2 = 38.13547087613982, 0.5003270373253953
+        k2 = math.tan(math.pi * min(fc2, 0.45 * fs) / float(fs))
+        a0_2 = 1.0 + k2 / q2 + k2 * k2
+        b2 = [1.0, -2.0, 1.0]
+        a2 = [1.0, 2.0 * (k2 * k2 - 1.0) / a0_2, (1.0 - k2 / q2 + k2 * k2) / a0_2]
+
+    return np.array([b1 + a1, b2 + a2], dtype=np.float64)
+
+
+def _sliding_lufs_curve(audio: np.ndarray, sr: int, window_s: float, hop_s: float = 0.1) -> np.ndarray:
+    """Mede curva LUFS K-weighted em janela retangular deslizante não-gateada (EBU Tech 3341)."""
+    x = ensure_stereo(audio).astype(np.float64)
+    n = x.shape[1]
+    if n == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    y = signal.sosfilt(_k_weighting_sos(sr), x, axis=1)
+    power = y[0] * y[0] + y[1] * y[1]
+    win = max(1, int(round(float(window_s) * float(sr))))
+    hop = max(1, int(round(max(1e-3, float(hop_s)) * float(sr))))
+
+    if n < win:
+        mean_p = float(np.mean(power))
+        val = -70.0 if mean_p <= 1e-12 else max(-70.0, -0.691 + 10.0 * math.log10(mean_p))
+        return np.array([val], dtype=np.float32)
+
+    csum = np.concatenate(([0.0], np.cumsum(power, dtype=np.float64)))
+    starts = np.arange(0, n - win + 1, hop, dtype=np.int64)
+    mean_p = (csum[starts + win] - csum[starts]) / float(win)
+    out = np.full(len(starts), -70.0, dtype=np.float64)
+    pos = mean_p > 1e-12
+    if np.any(pos):
+        out[pos] = np.maximum(-70.0, -0.691 + 10.0 * np.log10(mean_p[pos]))
+    return out.astype(np.float32)
+
+
+def measure_momentary_lufs_curve(audio: np.ndarray, sr: int, hop_s: float = 0.1) -> np.ndarray:
+    """Curva de Momentary Loudness (LUFS, janela retangular de 400 ms não-gateada, EBU Tech 3341)."""
+    return _sliding_lufs_curve(audio, sr, window_s=0.4, hop_s=hop_s)
+
+
+def measure_short_term_lufs_curve(audio: np.ndarray, sr: int, hop_s: float = 0.1) -> np.ndarray:
+    """Curva de Short-Term Loudness (LUFS, janela retangular de 3.0 s não-gateada, EBU Tech 3341)."""
+    return _sliding_lufs_curve(audio, sr, window_s=3.0, hop_s=hop_s)
+
+
 def measure_lufs(audio: np.ndarray, sr: int) -> float:
     """Mede loudness integrado em LUFS segundo ITU-R BS.1770-4 / EBU R128."""
     x = ensure_stereo(audio).T.astype(np.float64)  # pyloudnorm espera (samples, channels)

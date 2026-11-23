@@ -34,19 +34,18 @@ public struct ProjectsSheetView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            // Cabeçalho
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
+            // Cabeçalho nativo
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Image(systemName: "folder.badge.gearshape")
-                            .foregroundStyle(Color.studioAccent)
                         Text("Projetos")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.title2.weight(.semibold))
                             .foregroundStyle(Color.studioFG)
                         BadgePill("\(store.projects.count)", color: .studioMuted)
                     }
+
                     Text("Cada projeto salva automaticamente suas músicas, mix, revisões da IA e arquivos exportados.")
-                        .font(.system(size: 12.5))
+                        .font(.subheadline)
                         .foregroundStyle(Color.studioMuted)
                 }
 
@@ -61,105 +60,146 @@ public struct ProjectsSheetView: View {
                     } label: {
                         Label("Abrir pasta…", systemImage: "folder")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
                     .disabled(store.isBusy || submitting)
 
-                    Button {
-                        creating.toggle()
-                    } label: {
-                        Label("Novo projeto", systemImage: "plus")
+                    if creating {
+                        Button {
+                            creating = false
+                        } label: {
+                            Label("Novo projeto", systemImage: "plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(store.isBusy || submitting)
+                    } else {
+                        Button {
+                            creating = true
+                        } label: {
+                            Label("Novo projeto", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(store.isBusy || submitting)
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
-                    .disabled(store.isBusy || submitting)
-
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(Color.studioMuted)
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
                 }
             }
-            .padding(18)
-            .background(Color.studioPanel)
-            .overlay(alignment: .bottom) {
-                Rectangle().fill(Color.studioLine).frame(height: 1)
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 14)
+
+            Divider()
+
+            if store.projects.count >= 4 {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(Color.studioMuted)
+
+                    TextField(
+                        "Buscar projeto",
+                        text: $searchQuery,
+                        prompt: Text("Buscar projeto por nome, nota ou pasta…")
+                    )
+                    .textFieldStyle(.roundedBorder)
+
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.studioMuted)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Limpar busca")
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+
+                Divider()
             }
 
-            // Conteúdo rolável
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+            // Conteúdo principal
+            if filteredProjects.isEmpty && !creating {
+                if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView.search(text: searchQuery)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView(
+                        "Nenhum projeto disponível",
+                        systemImage: "folder",
+                        description: Text("Crie um novo projeto ou abra uma pasta existente para começar.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            } else {
+                Form {
                     if store.isBusy {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(Color.studioWarn)
-                            Text("Aguarde a tarefa atual terminar para trocar, criar ou remover projetos.")
-                                .font(.system(size: 12))
-                                .foregroundStyle(Color.studioWarn)
+                        Section {
+                            Label(
+                                "Aguarde a tarefa atual terminar para trocar, criar ou remover projetos.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.callout)
+                            .foregroundStyle(Color.studioWarn)
                         }
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.studioWarn.opacity(0.10)))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.studioWarn.opacity(0.30), lineWidth: 1))
                     }
 
                     if creating {
-                        createProjectCard
-                    }
-
-                    if store.projects.count >= 4 {
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(Color.studioSubtle)
-                            TextField("Buscar projeto por nome, nota ou pasta…", text: $searchQuery)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Color.studioFG)
-                        }
-                        .studioFieldChrome()
+                        createProjectSection
                     }
 
                     if filteredProjects.isEmpty {
-                        Text("Nenhum projeto encontrado para “\(searchQuery)”.")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.studioMuted)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 32)
+                        Section("Projetos") {
+                            ContentUnavailableView.search(text: searchQuery)
+                                .frame(maxWidth: .infinity, minHeight: 160)
+                        }
                     } else {
-                        VStack(spacing: 10) {
+                        Section("Projetos (\(filteredProjects.count))") {
                             ForEach(filteredProjects) { project in
                                 projectRow(project)
                             }
                         }
                     }
                 }
-                .padding(18)
+                .formStyle(.grouped)
+                .studioScrollEdgeEffect()
             }
-            .background(Color.studioBase)
 
-            // Rodapé
-            HStack {
-                Text("Workspace: \(store.studioRoot ?? "~/.automix")")
-                    .studioMono(size: 11)
-                    .foregroundStyle(Color.studioSubtle)
-                    .lineLimit(1)
-                    .textSelection(.enabled)
+            Divider()
+
+            // Rodapé padrão macOS
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Workspace: \(store.studioRoot ?? "~/.automix")")
+                        .studioNumericFont(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Text("Modelos de IA e revisões são compartilhados entre projetos.")
+                        .font(.caption2)
+                        .foregroundStyle(Color.studioSubtle)
+                }
+
                 Spacer()
-                Text("Modelos de IA e revisões são compartilhados entre projetos")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.studioSubtle)
+
+                if creating {
+                    Button("Concluído") {
+                        dismiss()
+                    }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Concluído") {
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+                }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 10)
-            .background(Color.studioPanel)
-            .overlay(alignment: .top) {
-                Rectangle().fill(Color.studioLine).frame(height: 1)
-            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
         .frame(width: 740, height: 640)
-        .preferredColorScheme(.dark)
         .onAppear {
             creating = store.projectsStartCreating
             newName = ""
@@ -171,60 +211,37 @@ public struct ProjectsSheetView: View {
         }
     }
 
-    // MARK: - Novo Projeto Inline
+    // MARK: - Novo Projeto
 
-    private var createProjectCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("NOVO PROJETO")
-                    .studioMono(size: 10.5, weight: .bold)
-                    .foregroundStyle(Color.studioAccent)
-                Spacer()
-                Button {
-                    creating = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Color.studioMuted)
-                }
-                .buttonStyle(.plain)
-            }
+    private var createProjectSection: some View {
+        Section("Novo projeto") {
+            TextField(
+                "Nome do projeto",
+                text: $newName,
+                prompt: Text("Ex.: Sunset Rooftop Set")
+            )
+            .textFieldStyle(.roundedBorder)
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Nome do projeto")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.studioMuted)
-                    TextField("Ex.: Sunset Rooftop Set", text: $newName)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .studioFieldChrome()
-                }
+            TextField(
+                "Notas (opcional)",
+                text: $newDesc,
+                prompt: Text("Ex.: House 124 BPM, abertura de festa")
+            )
+            .textFieldStyle(.roundedBorder)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Notas (opcional)")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.studioMuted)
-                    TextField("Ex.: House 124 BPM, abertura de festa", text: $newDesc)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .studioFieldChrome()
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Pasta do projeto (opcional)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
-
+            LabeledContent("Pasta (opcional)") {
                 HStack(spacing: 8) {
                     TextField(
-                        store.studioRoot.map { "Padrão: \($0)/projects/…" } ?? "Padrão: pasta de projetos do AutoMix",
-                        text: $newDir
+                        "Pasta do projeto",
+                        text: $newDir,
+                        prompt: Text(
+                            store.studioRoot.map { "Padrão: \($0)/projects/…" }
+                                ?? "Padrão: pasta de projetos do AutoMix"
+                        )
                     )
-                    .textFieldStyle(.plain)
-                    .studioMono(size: 11.5)
-                    .studioFieldChrome()
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .studioNumericFont(.caption)
 
                     Button {
                         Task {
@@ -235,65 +252,76 @@ public struct ProjectsSheetView: View {
                     } label: {
                         Label("Escolher…", systemImage: "folder.badge.plus")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
                 }
-
-                Text("Deixe em branco para criar automaticamente no workspace do AutoMix.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.studioSubtle)
             }
+
+            Text("Deixe em branco para criar automaticamente no workspace do AutoMix.")
+                .font(.caption)
+                .foregroundStyle(Color.studioSubtle)
 
             HStack {
                 Spacer()
+
                 Button("Cancelar") {
                     creating = false
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                .buttonStyle(.bordered)
 
                 Button {
                     Task { await submitCreate() }
                 } label: {
                     Label("Criar e abrir", systemImage: "plus")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
+                .buttonStyle(.borderedProminent)
                 .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isBusy || submitting)
             }
         }
-        .padding(14)
-        .studioCard(cornerRadius: 12, borderColor: Color.studioAccent.opacity(0.45))
     }
 
     // MARK: - Linha do Projeto
 
+    @ViewBuilder
     private func projectRow(_ project: ProjectSummary) -> some View {
         let isEditing = editingId == project.id
         let isConfirmingDelete = confirmDeleteId == project.id
 
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             if isEditing {
-                HStack(spacing: 10) {
-                    TextField("Nome do projeto", text: $editName)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .studioFieldChrome()
-                    TextField("Notas opcionais…", text: $editDesc)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .studioFieldChrome()
+                LabeledContent("Nome") {
+                    TextField(
+                        "Nome do projeto",
+                        text: $editName,
+                        prompt: Text("Nome do projeto")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
                 }
+
+                LabeledContent("Notas") {
+                    TextField(
+                        "Notas",
+                        text: $editDesc,
+                        prompt: Text("Notas opcionais…")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                }
+
                 HStack {
                     Spacer()
+
                     Button("Cancelar") {
                         editingId = nil
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                    .buttonStyle(.bordered)
 
                     Button {
                         Task { await commitEdit(project) }
                     } label: {
                         Label("Salvar", systemImage: "checkmark")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
+                    .buttonStyle(.borderedProminent)
                     .disabled(editName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || submitting)
                 }
             } else {
@@ -301,14 +329,14 @@ public struct ProjectsSheetView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 8) {
                             Image(systemName: "opticaldisc")
-                                .foregroundStyle(project.isActive ? Color.studioAccent : Color.studioSubtle)
+                                .foregroundStyle(project.isActive ? Color.studioAccent : Color.studioMuted)
 
                             Text(project.name)
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.headline)
                                 .foregroundStyle(Color.studioFG)
 
                             if project.isActive {
-                                BadgePill("ATIVO", color: .studioAccent)
+                                BadgePill("Ativo", color: .studioAccent)
                             }
                             if !project.isManaged {
                                 BadgePill("Pasta externa", color: .studioSubtle)
@@ -320,7 +348,7 @@ public struct ProjectsSheetView: View {
 
                         if !project.description.isEmpty {
                             Text(project.description)
-                                .font(.system(size: 12))
+                                .font(.subheadline)
                                 .foregroundStyle(Color.studioMuted)
                                 .lineLimit(1)
                         }
@@ -331,7 +359,7 @@ public struct ProjectsSheetView: View {
                                     ? "Vazio"
                                     : (project.trackCount == 1 ? "1 música" : "\(project.trackCount) músicas")
                             )
-                            .foregroundStyle(project.trackCount > 0 ? Color.studioFG.opacity(0.88) : Color.studioSubtle)
+                            .foregroundStyle(project.trackCount > 0 ? Color.studioFG : Color.studioSubtle)
 
                             if project.hasPlan {
                                 Text("·")
@@ -357,12 +385,12 @@ public struct ProjectsSheetView: View {
                             Text("·")
                             Text(Self.formatRelativeTime(project.updatedAt))
                         }
-                        .studioMono(size: 11)
+                        .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioSubtle)
 
                         Text(project.path)
-                            .studioMono(size: 10.5)
-                            .foregroundStyle(Color.studioSubtle.opacity(0.85))
+                            .studioNumericFont(.caption2)
+                            .foregroundStyle(Color.studioSubtle)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
@@ -378,7 +406,7 @@ public struct ProjectsSheetView: View {
                                     dismiss()
                                 }
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                            .buttonStyle(.bordered)
                             .disabled(store.isBusy || submitting)
                         }
 
@@ -390,9 +418,8 @@ public struct ProjectsSheetView: View {
                                 editDesc = project.description
                             } label: {
                                 Image(systemName: "pencil")
-                                    .font(.system(size: 11.5))
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                            .buttonStyle(.borderless)
                             .disabled(submitting)
                             .help("Renomear \(project.name)")
 
@@ -403,9 +430,8 @@ public struct ProjectsSheetView: View {
                                 }
                             } label: {
                                 Image(systemName: "doc.on.doc")
-                                    .font(.system(size: 11.5))
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                            .buttonStyle(.borderless)
                             .disabled(store.isBusy || submitting)
                             .help("Duplicar \(project.name)")
 
@@ -413,34 +439,32 @@ public struct ProjectsSheetView: View {
                                 NativeDialogs.revealInFinder(project.path)
                             } label: {
                                 Image(systemName: "folder")
-                                    .font(.system(size: 11.5))
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                            .buttonStyle(.borderless)
                             .help("Mostrar pasta no Finder")
                         }
 
-                        Button {
+                        Button(role: .destructive) {
                             confirmDeleteId = isConfirmingDelete ? nil : project.id
                         } label: {
                             Image(systemName: "trash")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Color.studioBad)
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                        .buttonStyle(.borderless)
                         .disabled(store.isBusy || submitting)
                         .help("Remover \(project.name)")
                     }
                 }
 
                 if isConfirmingDelete {
-                    Divider().overlay(Color.studioLine)
-                    HStack {
+                    Divider()
+
+                    HStack(spacing: 8) {
                         Text(
                             project.isManaged && project.exists
                                 ? "Remover só da lista ou apagar também a pasta deste projeto?"
                                 : "Remover este projeto da lista? Os arquivos na pasta não serão apagados."
                         )
-                        .font(.system(size: 11.5))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
 
                         Spacer()
@@ -448,38 +472,33 @@ public struct ProjectsSheetView: View {
                         Button("Cancelar") {
                             confirmDeleteId = nil
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
                         Button("Remover da lista") {
                             confirmDeleteId = nil
                             Task { await store.deleteProject(project.id, deleteFiles: false) }
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .disabled(store.isBusy || submitting)
 
                         if project.isManaged && project.exists {
-                            Button {
+                            Button(role: .destructive) {
                                 confirmDeleteId = nil
                                 Task { await store.deleteProject(project.id, deleteFiles: true) }
                             } label: {
                                 Label("Apagar pasta", systemImage: "trash")
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                             .disabled(store.isBusy || submitting)
                         }
                     }
                 }
             }
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(project.isActive ? Color.studioRaised : Color.studioWell.opacity(0.65))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(project.isActive ? Color.studioAccent.opacity(0.45) : Color.studioLine, lineWidth: 1)
-        )
+        .padding(.vertical, 4)
     }
 
     // MARK: - Actions & Helpers

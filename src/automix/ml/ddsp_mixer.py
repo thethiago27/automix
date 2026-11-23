@@ -13,8 +13,9 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from ..domain import AutomationCurves, BeatSpectralProfile, tonnetz_distance
+from ..domain import AutomationCurves, BeatSpectralProfile, LoopSpec, tonnetz_distance
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,126 @@ def _resample_2d(mat: np.ndarray, n_points: int) -> np.ndarray:
     return out
 
 
+def _tile_profile(seg: BeatSpectralProfile, target_beats: int) -> BeatSpectralProfile:
+    """Repete ciclicamente um segmento `seg` até atingir `target_beats` batidas."""
+    m = max(1, len(seg))
+    idx = np.arange(max(1, target_beats)) % m
+    return BeatSpectralProfile(
+        rms=seg.rms[idx],
+        low_db=seg.low_db[idx],
+        mid_db=seg.mid_db[idx],
+        high_db=seg.high_db[idx],
+        peak=seg.peak[idx],
+        centroid=seg.centroid[idx],
+        flatness=seg.flatness[idx],
+        percussive_ratio=seg.percussive_ratio[idx],
+        vocal_activity=seg.vocal_activity[idx],
+        chroma=seg.chroma[:, idx],
+        mfcc=seg.mfcc[:, idx],
+    )
+
+
+def _concat_profiles(a: BeatSpectralProfile, b: BeatSpectralProfile) -> BeatSpectralProfile:
+    """Concatena dois `BeatSpectralProfile` no eixo das batidas."""
+    return BeatSpectralProfile(
+        rms=np.concatenate([a.rms, b.rms]),
+        low_db=np.concatenate([a.low_db, b.low_db]),
+        mid_db=np.concatenate([a.mid_db, b.mid_db]),
+        high_db=np.concatenate([a.high_db, b.high_db]),
+        peak=np.concatenate([a.peak, b.peak]),
+        centroid=np.concatenate([a.centroid, b.centroid]),
+        flatness=np.concatenate([a.flatness, b.flatness]),
+        percussive_ratio=np.concatenate([a.percussive_ratio, b.percussive_ratio]),
+        vocal_activity=np.concatenate([a.vocal_activity, b.vocal_activity]),
+        chroma=np.concatenate([a.chroma, b.chroma], axis=1),
+        mfcc=np.concatenate([a.mfcc, b.mfcc], axis=1),
+    )
+
+
+def _apply_stem_mode_to_profiles(
+    pa: BeatSpectralProfile,
+    pb: BeatSpectralProfile,
+    stem_mode: str,
+) -> tuple[BeatSpectralProfile, BeatSpectralProfile]:
+    """Modela os envelopes por batida de acordo com `stem_mode` antes da otimização DDSP."""
+    if stem_mode == "none":
+        return pa, pb
+
+    ua = np.linspace(0.0, 1.0, max(1, len(pa)), dtype=np.float32)
+    ub = np.linspace(0.0, 1.0, max(1, len(pb)), dtype=np.float32)
+
+    if stem_mode == "vocal_duck_a":
+        voc_g = np.clip(1.0 - ua / 0.40, 0.0, 1.0) ** 1.5
+        mid_scale = 1.0 - 0.45 * np.clip(pa.vocal_activity, 0.0, 1.0) * (1.0 - voc_g)
+        pa_out = BeatSpectralProfile(
+            rms=pa.rms,
+            low_db=pa.low_db,
+            mid_db=(pa.mid_db + 20.0 * np.log10(np.clip(mid_scale, 0.25, 1.0))).astype(np.float32),
+            high_db=pa.high_db,
+            peak=pa.peak,
+            centroid=pa.centroid,
+            flatness=pa.flatness,
+            percussive_ratio=pa.percussive_ratio,
+            vocal_activity=(pa.vocal_activity * voc_g).astype(np.float32),
+            chroma=pa.chroma,
+            mfcc=pa.mfcc,
+        )
+        return pa_out, pb
+
+    if stem_mode == "vocal_bridge_a":
+        inst_g = np.clip(1.0 - ua / 0.45, 0.0, 1.0)
+        voc_g = np.clip(1.0 - np.maximum(0.0, ua - 0.35) / 0.50, 0.0, 1.0)
+        inst_db = 20.0 * np.log10(np.clip(inst_g, 0.06, 1.0))
+        mid_mix = np.maximum(inst_g, np.clip(pa.vocal_activity, 0.0, 1.0) * voc_g)
+        pa_out = BeatSpectralProfile(
+            rms=(pa.rms * np.clip(mid_mix, 0.10, 1.0)).astype(np.float32),
+            low_db=(pa.low_db + inst_db).astype(np.float32),
+            mid_db=(pa.mid_db + 20.0 * np.log10(np.clip(mid_mix, 0.08, 1.0))).astype(np.float32),
+            high_db=(pa.high_db + 0.7 * inst_db).astype(np.float32),
+            peak=pa.peak,
+            centroid=pa.centroid,
+            flatness=pa.flatness,
+            percussive_ratio=(pa.percussive_ratio * inst_g).astype(np.float32),
+            vocal_activity=(pa.vocal_activity * voc_g).astype(np.float32),
+            chroma=pa.chroma,
+            mfcc=pa.mfcc,
+        )
+        return pa_out, pb
+
+    if stem_mode == "drum_swap":
+        swap_a = (1.0 / (1.0 + np.exp(-20.0 * (ua - 0.5)))).astype(np.float32)
+        swap_b = (1.0 / (1.0 + np.exp(-20.0 * (ub - 0.5)))).astype(np.float32)
+        pa_out = BeatSpectralProfile(
+            rms=pa.rms,
+            low_db=(pa.low_db + 20.0 * np.log10(np.clip(1.0 - 0.65 * swap_a, 0.25, 1.0))).astype(np.float32),
+            mid_db=pa.mid_db,
+            high_db=pa.high_db,
+            peak=pa.peak,
+            centroid=pa.centroid,
+            flatness=pa.flatness,
+            percussive_ratio=(pa.percussive_ratio * (1.0 - 0.60 * swap_a)).astype(np.float32),
+            vocal_activity=pa.vocal_activity,
+            chroma=pa.chroma,
+            mfcc=pa.mfcc,
+        )
+        pb_out = BeatSpectralProfile(
+            rms=pb.rms,
+            low_db=(pb.low_db + 20.0 * np.log10(np.clip(0.30 + 0.70 * swap_b, 0.25, 1.0))).astype(np.float32),
+            mid_db=pb.mid_db,
+            high_db=pb.high_db,
+            peak=pb.peak,
+            centroid=pb.centroid,
+            flatness=pb.flatness,
+            percussive_ratio=(pb.percussive_ratio * (0.25 + 0.75 * swap_b)).astype(np.float32),
+            vocal_activity=pb.vocal_activity,
+            chroma=pb.chroma,
+            mfcc=pb.mfcc,
+        )
+        return pa_out, pb_out
+
+    return pa, pb
+
+
 def build_transition_context(
     profile_a: BeatSpectralProfile,
     profile_b: BeatSpectralProfile,
@@ -61,22 +182,49 @@ def build_transition_context(
     camelot_score: float = 0.9,
     n_points: int = 33,
     device: str | torch.device = "cpu",
+    loop_a: LoopSpec | None = None,
+    loop_b: LoopSpec | None = None,
+    stem_mode: str = "none",
+    b_scale: float = 1.0,
 ) -> TransitionContext:
-    """Extrai tensores sincronizados da janela [cue_out_a - n_beats, cue_out_a] x [cue_in_b, cue_in_b + n_beats]."""
-    pa = profile_a.slice_beats(cue_out_a - n_beats, cue_out_a)
-    pb = profile_b.slice_beats(cue_in_b, cue_in_b + n_beats)
+    """Extrai tensores sincronizados na janela de transição com suporte a loops, stems e escala de faixa inteira."""
+    n_a_beats = max(1, int(n_beats))
+    eff_b_scale = max(0.25, float(b_scale))
+    n_b_beats = max(1, int(round(n_a_beats / eff_b_scale)))
+
+    if loop_a is not None:
+        la0 = int(round(loop_a.at_beat))
+        la_len = max(1, int(round(loop_a.length_beats)))
+        pa = _tile_profile(profile_a.slice_beats(la0, la0 + la_len), n_a_beats)
+    else:
+        pa = profile_a.slice_beats(cue_out_a - n_a_beats, cue_out_a)
+
+    if loop_b is not None:
+        lb0 = int(round(loop_b.at_beat))
+        lb_len = max(1, int(round(loop_b.length_beats)))
+        max_teaser = max(lb_len, n_b_beats - min(4, max(1, n_b_beats // 4)))
+        teaser_beats = min(int(round(loop_b.total_beats)), max_teaser, n_b_beats)
+        pb_head = _tile_profile(profile_b.slice_beats(lb0, lb0 + lb_len), teaser_beats)
+        if teaser_beats < n_b_beats:
+            pb_tail = profile_b.slice_beats(cue_in_b + teaser_beats, cue_in_b + n_b_beats)
+            pb = _concat_profiles(pb_head, pb_tail)
+        else:
+            pb = pb_head
+    else:
+        pb = profile_b.slice_beats(cue_in_b, cue_in_b + n_b_beats)
+
+    pa, pb = _apply_stem_mode_to_profiles(pa, pb, stem_mode)
 
     def _band_power(db: np.ndarray) -> np.ndarray:
-        # Converte dBFS para potência linear (amp^2), normalizada por faixa para estabilidade numérica
         amp = 10.0 ** (np.clip(db, -65.0, 0.0) / 20.0)
         return _resample_1d(amp * amp, n_points)
 
     la, ma, ha = _band_power(pa.low_db), _band_power(pa.mid_db), _band_power(pa.high_db)
     lb, mb, hb = _band_power(pb.low_db), _band_power(pb.mid_db), _band_power(pb.high_db)
 
-    # Normaliza pela potência média da janela de cada faixa (simula loudness-matching antes do mixer!)
-    scale_a = float(np.mean(la + ma + ha)) + 1e-7
-    scale_b = float(np.mean(lb + mb + hb)) + 1e-7
+    # Normaliza pela potência integrada de cada faixa inteira (preserva contraste entre outro calmo e drop!)
+    scale_a = max(1e-7, float(profile_a.integrated_power_ref()))
+    scale_b = max(1e-7, float(profile_b.integrated_power_ref()))
     la, ma, ha = la / scale_a, ma / scale_a, ha / scale_a
     lb, mb, hb = lb / scale_b, mb / scale_b, hb / scale_b
 
@@ -91,7 +239,7 @@ def build_transition_context(
     fa = _resample_2d(pa.to_feature_matrix().T, n_points).T  # (T, 21)
     fb = _resample_2d(pb.to_feature_matrix().T, n_points).T  # (T, 21)
 
-    bpm_ratio = float(np.clip(bpm_b / max(1.0, bpm_a) - 1.0, -0.5, 0.5))
+    bpm_ratio = float(np.clip((bpm_b * eff_b_scale) / max(1.0, bpm_a) - 1.0, -0.5, 0.5))
     cross = np.stack([
         td,
         np.sqrt(np.clip(la * lb, 0.0, 10.0)),
@@ -248,8 +396,21 @@ def decode_mixer_params(raw: torch.Tensor, allow_filter: bool = True) -> Decoded
     )
 
 
+def _causal_tail_smooth(sig: torch.Tensor, tau: float = 1.6, taps: int = 5) -> torch.Tensor:
+    """Suaviza energia wet causalmente para a frente no tempo simulando persistência de cauda echo/reverb."""
+    t_len = sig.shape[1]
+    k_len = min(t_len, taps)
+    if k_len <= 1:
+        return sig
+    idx = torch.arange(k_len - 1, -1, -1, device=sig.device, dtype=sig.dtype)
+    kern = torch.exp(-idx / tau)
+    kern = (kern / kern.sum()).view(1, 1, k_len)
+    padded = F.pad(sig.unsqueeze(1), (k_len - 1, 0))
+    return F.conv1d(padded, kern).squeeze(1)
+
+
 class DifferentiableDJMixer(nn.Module):
-    """Simulador diferenciável de mixer DJ de 3 bandas + filtro Color FX."""
+    """Simulador diferenciável de mixer DJ de 3 bandas + filtro Color FX + envio wet pós-fader MID+HI."""
 
     def forward(self, ctx: TransitionContext, curves: DecodedCurves) -> dict[str, torch.Tensor]:
         fl_a, fm_a, fh_a = _filter_band_response(curves.filter_a_knob)
@@ -267,23 +428,32 @@ class DifferentiableDJMixer(nn.Module):
         p_mid_b = ctx.mid_b * gb2 * (curves.eq_b_mid * fm_b) ** 2
         p_high_b = ctx.high_b * gb2 * (curves.eq_b_high * fh_b) ** 2
 
+        # Envio wet pós-fader em MID+HI apenas (zero sub-grave < 200 Hz, com persistência causal de cauda)
+        wet_scale = 0.45
+        wet_mid_a = _causal_tail_smooth(wet_scale * ctx.mid_a * (curves.eq_a_mid * fm_a * curves.fx_a_wet) ** 2)
+        wet_high_a = _causal_tail_smooth(wet_scale * ctx.high_a * (curves.eq_a_high * fh_a * curves.fx_a_wet) ** 2)
+        wet_mid_b = _causal_tail_smooth(wet_scale * ctx.mid_b * (curves.eq_b_mid * fm_b * curves.fx_b_wet) ** 2)
+        wet_high_b = _causal_tail_smooth(wet_scale * ctx.high_b * (curves.eq_b_high * fh_b * curves.fx_b_wet) ** 2)
+
         # Presença vocal efetiva (vocais vivem na banda média + influência do filtro/fader)
         p_voc_a = (ctx.vocal_a ** 2) * ga2 * (curves.eq_a_mid * fm_a) ** 2
         p_voc_b = (ctx.vocal_b ** 2) * gb2 * (curves.eq_b_mid * fm_b) ** 2
 
         # Potência total por banda no mix (sinais independentes somam em potência)
         mix_low = p_low_a + p_low_b
-        mix_mid = p_mid_a + p_mid_b
-        mix_high = p_high_a + p_high_b
+        mix_mid = p_mid_a + p_mid_b + wet_mid_a + wet_mid_b
+        mix_high = p_high_a + p_high_b + wet_high_a + wet_high_b
 
-        # Proxy perceptual K-weighted (pesos psicoacústicos: graves=0.75, médios=1.15, agudos=1.10)
-        mix_loud = 0.75 * mix_low + 1.15 * mix_mid + 1.10 * mix_high
-        ref_a_loud = 0.75 * ctx.low_a + 1.15 * ctx.mid_a + 1.10 * ctx.high_a
-        ref_b_loud = 0.75 * ctx.low_b + 1.15 * ctx.mid_b + 1.10 * ctx.high_b
+        # Coeficientes K-weighted ITU-R BS.1770-5 (Ward 2017: banda única K-weighted para macro faders)
+        mix_loud = 0.72 * mix_low + 1.00 * mix_mid + 1.38 * mix_high
+        ref_a_loud = 0.72 * ctx.low_a + 1.00 * ctx.mid_a + 1.38 * ctx.high_a
+        ref_b_loud = 0.72 * ctx.low_b + 1.00 * ctx.mid_b + 1.38 * ctx.high_b
 
         return {
             "p_low_a": p_low_a, "p_mid_a": p_mid_a, "p_high_a": p_high_a,
             "p_low_b": p_low_b, "p_mid_b": p_mid_b, "p_high_b": p_high_b,
+            "wet_mid_a": wet_mid_a, "wet_high_a": wet_high_a,
+            "wet_mid_b": wet_mid_b, "wet_high_b": wet_high_b,
             "p_voc_a": p_voc_a, "p_voc_b": p_voc_b,
             "mix_low": mix_low, "mix_mid": mix_mid, "mix_high": mix_high,
             "mix_loud": mix_loud,

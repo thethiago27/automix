@@ -9,11 +9,14 @@ Garante:
 from __future__ import annotations
 
 import copy
+import importlib.util
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from ..analysis import strong_weak_beat_alignment_score
 from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
 from ..domain import (
     EFFECT_KINDS,
@@ -30,16 +33,31 @@ from ..domain import (
     TransitionSpec,
     TransitionStyle,
     harmonic_compatibility,
+    tiv_beatwise_similarity,
     tonnetz_distance,
 )
 from ..ml import infer_acoustic_style_target, optimize_transition_ddsp
-from ..planner.cue_selector import find_best_loop_out, select_cue_pair
+from ..planner.cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair
 from ..planner.sequencer import effective_bpm_ratio
-from .audit import _lookup_analysis, audit_mix_plan, audit_rendered_transition
+from ..render import resolve_tempo_scale
+from .audit import (
+    _lookup_analysis,
+    audit_mix_plan,
+    audit_rendered_transition,
+    check_post_render_failures,
+    repair_transition_post_render,
+)
 from .models import MixAudit, ReviewChange
 
 VALID_RAMPS: tuple[str, ...] = ("constant", "linear", "s_curve")
 VALID_STEM_MODES: tuple[str, ...] = ("none", "vocal_duck_a", "vocal_bridge_a", "drum_swap")
+
+
+def _demucs_available() -> bool:
+    return (
+        importlib.util.find_spec("demucs_mlx") is not None
+        or importlib.util.find_spec("demucs") is not None
+    )
 
 
 def _clone_plan(plan: MixPlan) -> MixPlan:
@@ -47,13 +65,28 @@ def _clone_plan(plan: MixPlan) -> MixPlan:
 
 
 def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: float = 1.0) -> EffectSpec | None:
+    tail_beats = 4.0 if beats >= 16 else 2.0
     if style == "echo_out":
         dur = float(min(8, max(2, beats // 2)))
         return EffectSpec(
             kind="echo_out",
             at_beat=float(max(0.0, beats - dur)),
             duration_beats=dur,
-            params={"subdivision": 0.75, "feedback": 0.52, "wet_mix": 0.75, "dry_fade_start": 0.25},
+            params={
+                "subdivision": 0.75,
+                "feedback": 0.52,
+                "wet_mix": 0.75,
+                "dry_fade_start": 0.25,
+                "tail_beats": tail_beats,
+            },
+        )
+    if style == "filter_sweep":
+        dur = float(min(8, max(2, beats // 2)))
+        return EffectSpec(
+            kind="filter_sweep",
+            at_beat=float(max(0.0, beats - dur)),
+            duration_beats=dur,
+            params={"mode": "hp", "start_hz": 75.0, "end_hz": 2400.0, "q": 1.45},
         )
     if style == "vinyl_brake_cut":
         brake_len = float(min(2.0, max(1.0, beats * 0.25)))
@@ -72,7 +105,7 @@ def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: floa
             params={"speed_end": 5.5, "curve_power": 2.2},
         )
     if style == "riser_drop_swap":
-        riser_len = float(min(8, max(4, beats // 2)))
+        riser_len = float(min(8, max(2, beats // 2)))
         return EffectSpec(
             kind="noise_riser",
             at_beat=float(max(0.0, beats * 0.5 - riser_len)),
@@ -156,6 +189,9 @@ class ReviewSession:
         hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
 
         if ana_a is not None and ana_b is not None:
+            b_scale = resolve_tempo_scale(ea.bpm, eb.bpm)
+            if b_scale == 0.5 and (len(ana_b.profile) < 4 or eb.cue_in + 2 * tr.beats > len(ana_b.profile)):
+                b_scale = 1.0
             curves, ddsp_m = optimize_transition_ddsp(
                 ana_a.profile,
                 ana_b.profile,
@@ -168,6 +204,10 @@ class ReviewSession:
                 camelot_score=hm.score,
                 steps=steps or self.ddsp_steps,
                 should_cancel=self.should_cancel,
+                loop_a=tr.loop_a,
+                loop_b=tr.loop_b,
+                stem_mode=tr.stem_mode,
+                b_scale=b_scale,
             )
             pa = ana_a.profile.slice_beats(ea.cue_out - tr.beats, ea.cue_out)
             pb = ana_b.profile.slice_beats(eb.cue_in, eb.cue_in + tr.beats)
@@ -422,10 +462,24 @@ class ReviewSession:
         if not new_use_stems:
             new_stem_mode = "none"
 
-        # Auto-coerência quando muda para stem_vocal_bridge sem explicitar stem_mode
+        # Auto-coerência quando muda para stem_vocal_bridge ou habilita use_stems com drum_swap
         if new_style == "stem_vocal_bridge" and not new_use_stems and use_stems is None:
             new_use_stems = True
             new_stem_mode = "vocal_bridge_a" if old_audit.vocal_b_mean < 0.20 else "vocal_duck_a"
+        elif new_use_stems and new_stem_mode == "none" and stem_mode is None:
+            ana_a_s = self._analysis_for(ea)
+            ana_b_s = self._analysis_for(eb)
+            if old_audit.vocal_overlap > 0.20:
+                new_stem_mode = "vocal_duck_a" if old_audit.vocal_b_mean >= 0.20 else "vocal_bridge_a"
+            elif ana_a_s is not None and ana_b_s is not None:
+                pa_s = ana_a_s.profile.slice_beats(ea.cue_out - new_beats, ea.cue_out)
+                pb_s = ana_b_s.profile.slice_beats(eb.cue_in, eb.cue_in + new_beats)
+                tiv_s = float(np.mean(tiv_beatwise_similarity(pa_s.chroma, pb_s.chroma)))
+                rhy_s = strong_weak_beat_alignment_score(
+                    ana_a_s.profile, ana_b_s.profile, ea.cue_out, eb.cue_in, new_beats,
+                )
+                if tiv_s < 0.68 or old_audit.camelot_score < 0.72 or rhy_s < 0.62:
+                    new_stem_mode = "drum_swap"
 
         # Gestão de fx_out / fx_in com auto-coerência quando o estilo muda
         new_fx_out = old.fx_out
@@ -463,7 +517,7 @@ class ReviewSession:
             dur = min(new_fx_in.duration_beats, float(max(2, new_beats // 2)))
             new_fx_in = EffectSpec(kind=new_fx_in.kind, at_beat=0.0, duration_beats=dur, params=dict(new_fx_in.params))
 
-        # Gestão de loop_a / loop_b (Loop-Out Deck A / Loop-In Deck B)
+        # Gestão de loop_a / loop_b (Loop-Out Deck A / Loop-In Tease Deck B / Dual-Loop)
         new_loop_a = old.loop_a
         if clear_loop_a:
             new_loop_a = None
@@ -475,7 +529,7 @@ class ReviewSession:
         elif style == "loop_out_blend" and new_loop_a is None:
             ana_a = self._analysis_for(ea)
             if ana_a is not None:
-                new_loop_a = find_best_loop_out(ana_a, ea.cue_out, new_beats)
+                new_loop_a = find_best_loop_out(ana_a, ea.cue_out, new_beats, creativity=candidate.master.creativity)
             if new_loop_a is None:
                 new_loop_a = LoopSpec(
                     at_beat=float(max(ea.cue_in, ea.cue_out - new_beats)),
@@ -493,6 +547,30 @@ class ReviewSession:
                 new_loop_b = LoopSpec.from_dict({**loop_b, "role": loop_b.get("role", "loop_in")})
             except (ValueError, KeyError) as exc:
                 return {"ok": False, "error": f"loop_b inválido: {exc}"}
+        elif (
+            style is not None
+            and new_loop_b is None
+            and candidate.master.creativity != "subtle"
+            and new_beats >= 12
+            and (
+                new_style == "loop_out_blend"
+                or (
+                    new_style in ("bass_swap", "eq_blend", "filter_sweep", "stem_vocal_bridge")
+                    and (new_beats >= 32 or (candidate.master.creativity == "festival" and new_beats >= 16))
+                )
+            )
+        ):
+            ana_b = self._analysis_for(eb)
+            if ana_b is not None:
+                new_loop_b = find_best_loop_in(
+                    ana_b, eb.cue_in, new_beats, creativity=candidate.master.creativity,
+                )
+                if new_loop_b is not None and new_loop_a is None and new_beats >= 32:
+                    ana_a = self._analysis_for(ea)
+                    if ana_a is not None:
+                        new_loop_a = find_best_loop_out(
+                            ana_a, ea.cue_out, new_beats, creativity=candidate.master.creativity,
+                        )
 
         # Se `beats` cresceu, remove eventuais cortes internos nas faixas adjacentes que ficaram fora da zona solo
         for t_idx in (transition_index, transition_index + 1):
@@ -848,30 +926,82 @@ class ReviewSession:
                     )
                     b = reordered[i + 1]
 
+                stems_ready = candidate.master.creativity != "subtle" and _demucs_available()
+                new_loop_a: LoopSpec | None = None
+                new_loop_b: LoopSpec | None = None
                 if ana_a is not None and ana_b is not None:
-                    cue_dec = select_cue_pair(ana_a, ana_b, camelot_score=hm.score, min_cue_in_a=a.cue_in)
+                    cue_dec = select_cue_pair(
+                        ana_a, ana_b,
+                        camelot_score=hm.score,
+                        min_cue_in_a=a.cue_in,
+                        mix_mode=candidate.master.mix_mode,
+                        creativity=candidate.master.creativity,
+                    )
                     n_beats = min(cue_dec.transition_beats, a.cue_out - a.cue_in, b.cue_out - b.cue_in)
                     n_beats = max(4, n_beats)
-                    perc_avg = 0.5 * (
-                        float(np.mean(ana_a.profile.slice_beats(a.cue_out - n_beats, a.cue_out).percussive_ratio))
-                        + float(np.mean(ana_b.profile.slice_beats(b.cue_in, b.cue_in + n_beats).percussive_ratio))
+                    pa_r = ana_a.profile.slice_beats(a.cue_out - n_beats, a.cue_out)
+                    pb_r = ana_b.profile.slice_beats(b.cue_in, b.cue_in + n_beats)
+                    perc_avg = 0.5 * (float(np.mean(pa_r.percussive_ratio)) + float(np.mean(pb_r.percussive_ratio)))
+                    tiv_sim = float(np.mean(tiv_beatwise_similarity(pa_r.chroma, pb_r.chroma)))
+                    rhythm_align = strong_weak_beat_alignment_score(
+                        ana_a.profile, ana_b.profile, a.cue_out, b.cue_in, n_beats,
+                    )
+                    loop_out_c = find_best_loop_out(
+                        ana_a, a.cue_out, n_beats, creativity=candidate.master.creativity,
+                    )
+                    loop_in_c = find_best_loop_in(
+                        ana_b, b.cue_in, n_beats, creativity=candidate.master.creativity,
                     )
                     style = infer_acoustic_style_target(
-                        a.bpm, b.bpm, cue_dec.vocal_overlap, perc_avg, cue_dec.energy_jump,
+                        a.bpm,
+                        b.bpm,
+                        cue_dec.vocal_overlap,
+                        perc_avg,
+                        cue_dec.energy_jump,
+                        has_loop_out=loop_out_c is not None,
+                        creativity=candidate.master.creativity,
+                        archetype=cue_dec.archetype,
+                        has_loop_in=loop_in_c is not None,
+                        has_stems=stems_ready,
+                        tiv_similarity=tiv_sim,
                     )
+                    if style == "loop_out_blend":
+                        new_loop_a = loop_out_c
+                        if candidate.master.creativity != "subtle" and n_beats >= 12:
+                            new_loop_b = loop_in_c
+                    elif (
+                        style in ("bass_swap", "eq_blend", "filter_sweep", "stem_vocal_bridge")
+                        and candidate.master.creativity != "subtle"
+                        and n_beats >= 12
+                        and (n_beats >= 32 or (candidate.master.creativity == "festival" and n_beats >= 16))
+                    ):
+                        new_loop_b = loop_in_c
+                        if new_loop_b is not None:
+                            new_loop_a = loop_out_c
                 else:
                     n_beats = max(4, min(16, a.cue_out - a.cue_in, b.cue_out - b.cue_in))
                     style = "bass_swap"
+                    tiv_sim = 0.7
+                    rhythm_align = 0.7
 
                 bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
                 ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
                 fx_out = default_fx_for_style(style, n_beats, hm.score)
                 use_stems = style == "stem_vocal_bridge"
                 stem_mode = "vocal_duck_a" if use_stems else "none"
+                if (
+                    not use_stems
+                    and stems_ready
+                    and style in ("bass_swap", "eq_blend", "filter_sweep", "loop_out_blend", "drop_swap")
+                    and (tiv_sim < 0.68 or hm.score < 0.72 or rhythm_align < 0.62)
+                ):
+                    use_stems = True
+                    stem_mode = "drum_swap"
                 new_transitions.append(TransitionSpec(
                     from_id=a.id, to_id=b.id, style=style, beats=n_beats,
                     tempo_ramp=ramp_curve, use_stems=use_stems, stem_mode=stem_mode,  # type: ignore[arg-type]
-                    fx_out=fx_out, curves=AutomationCurves.bass_swap_template(33),
+                    fx_out=fx_out, loop_a=new_loop_a, loop_b=new_loop_b,
+                    curves=AutomationCurves.bass_swap_template(33),
                 ))
 
         candidate.tracks = reordered
@@ -921,8 +1051,19 @@ class ReviewSession:
                 base_dir=self.base_dir,
                 stem_cache_dir=self.stem_cache_dir,
             )
+            failures = check_post_render_failures(
+                self.plan,
+                transition_index,
+                analyses=self.analyses,
+                base_dir=self.base_dir,
+                low_band_surge_db=aud.low_band_surge_db,
+            )
             raise_if_cancelled(self.should_cancel)
-            return {"ok": True, **aud.model_dump()}
+            return {
+                "ok": True,
+                **aud.model_dump(),
+                "post_render_failures": [asdict(f) for f in failures],
+            }
         except OperationCancelled:
             raise
         except Exception as exc:
@@ -930,6 +1071,93 @@ class ReviewSession:
                 "ok": False,
                 "error": f"Falha ao renderizar auditoria física da transição #{transition_index}: {exc}",
             }
+
+    def verify_and_repair_transition(
+        self,
+        transition_index: int,
+        *,
+        render_audio: bool = True,
+        auto_repair: bool = True,
+        reason: str = "Reparo acústico determinístico pós-render",
+    ) -> dict[str, Any]:
+        """Executa verificador pós-render (`DJustify` 2026) e aplica reparo determinístico se houver falhas."""
+        raise_if_cancelled(self.should_cancel)
+        if not (0 <= transition_index < len(self.plan.transitions)):
+            return {"ok": False, "error": f"índice de transição inválido: {transition_index}"}
+
+        low_surge = 0.0
+        aud = None
+        if render_audio and self.allow_audio_audit:
+            aud = audit_rendered_transition(
+                self.plan,
+                transition_index,
+                analyses=self.analyses,
+                base_dir=self.base_dir,
+                stem_cache_dir=self.stem_cache_dir,
+            )
+            low_surge = aud.low_band_surge_db
+
+        failures = check_post_render_failures(
+            self.plan,
+            transition_index,
+            analyses=self.analyses,
+            base_dir=self.base_dir,
+            low_band_surge_db=low_surge,
+        )
+        if not failures or not auto_repair:
+            return {
+                "ok": True,
+                "repaired": False,
+                "failures": [asdict(f) for f in failures],
+                "actions": [],
+                "overall_score": self.current_audit.overall_score,
+            }
+
+        old_tr = self.plan.transitions[transition_index]
+        old_aud = self.current_audit.transitions[transition_index]
+        repaired_plan, actions = repair_transition_post_render(
+            self.plan,
+            transition_index,
+            analyses=self.analyses,
+            base_dir=self.base_dir,
+            failures=failures,
+            ddsp_steps=self.ddsp_steps,
+        )
+        if not actions:
+            return {
+                "ok": True,
+                "repaired": False,
+                "failures": [asdict(f) for f in failures],
+                "actions": [],
+                "overall_score": self.current_audit.overall_score,
+            }
+
+        new_audit_tmp = audit_mix_plan(repaired_plan, self.analyses, base_dir=self.base_dir)
+        new_tr_aud = new_audit_tmp.transitions[transition_index]
+        res = self._commit(
+            repaired_plan,
+            tool="verify_and_repair_transition",
+            target=f"transition:{transition_index}",
+            summary=f"Reparo pós-render #{transition_index}: {'; '.join(actions)}",
+            reason=reason,
+            pair=(old_tr.from_id, old_tr.to_id),
+            style_before=old_tr.style,
+            style_after=repaired_plan.transitions[transition_index].style,
+            metrics_before={
+                "transition_score": old_aud.score,
+                "ddsp_bass_clash": old_aud.ddsp_bass_clash,
+                "ddsp_vocal_clash": old_aud.ddsp_vocal_clash,
+            },
+            metrics_after={
+                "transition_score": new_tr_aud.score,
+                "ddsp_bass_clash": new_tr_aud.ddsp_bass_clash,
+                "ddsp_vocal_clash": new_tr_aud.ddsp_vocal_clash,
+            },
+        )
+        res["repaired"] = True
+        res["failures"] = [asdict(f) for f in failures]
+        res["actions"] = actions
+        return res
 
     def revert_last_change(self) -> dict[str, Any]:
         if not self._history:

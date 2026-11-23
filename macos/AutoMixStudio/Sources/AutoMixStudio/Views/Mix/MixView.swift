@@ -8,6 +8,9 @@ public struct MixView: View {
     @State private var auditioningIndex: Int?
     @State private var draggedTrackId: String?
     @State private var dropTargetTrackId: String?
+    @State private var isReauditing = false
+    @State private var isSavingPlan = false
+    @State private var isResolvingPendingReview = false
 
     public init(store: StudioStore) {
         self.store = store
@@ -23,13 +26,13 @@ public struct MixView: View {
             let byId = trackById
 
             VStack(spacing: 0) {
-                topHeaderAndTimeline(plan: plan, selection: safeSelection, byId: byId)
+                topHeaderAndTimeline(plan: plan, selection: safeSelection)
 
-                Divider().background(Color.studioLine)
+                Divider()
 
                 HSplitView {
                     setlistColumn(plan: plan, selection: safeSelection, byId: byId)
-                        .frame(minWidth: 320, idealWidth: 370, maxWidth: 430)
+                        .frame(minWidth: 320, idealWidth: 370, maxWidth: 440)
 
                     detailPane(plan: plan, selection: safeSelection)
                         .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
@@ -44,59 +47,36 @@ public struct MixView: View {
     // MARK: - Estado Vazio
 
     private var emptyStateView: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.studioPanel)
-                    .frame(width: 64, height: 64)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(Color.studioLineStrong, lineWidth: 1)
-                    )
-                    .shadow(color: Color.studioAccent.opacity(0.22), radius: 16, y: 6)
-
-                Image(systemName: "opticaldisc")
-                    .font(.system(size: 28, weight: .semibold))
-                    .foregroundStyle(Color.studioAccent)
-            }
-
-            Text("Ainda não há mix montado")
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(Color.studioFG)
-
+        ContentUnavailableView {
+            Label("Ainda não há mix montado", systemImage: "slider.horizontal.3")
+        } description: {
             Text(
                 store.tracks.count >= 2
                     ? "Você tem \(store.tracks.count) músicas prontas no crate. Crie o mix automático ou abra um arquivo mix.yaml existente."
                     : "Adicione pelo menos 2 músicas na biblioteca para o AutoMix montar o set ou abra um arquivo mix.yaml."
             )
-            .font(.system(size: 13.5))
-            .foregroundStyle(Color.studioMuted)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 440)
-
-            HStack(spacing: 10) {
-                Button {
-                    if store.tracks.count >= 2 {
-                        NotificationCenter.default.post(name: .studioOpenCreateMix, object: nil)
-                    } else {
-                        store.setTab(.library)
-                    }
-                } label: {
-                    Label("Criar Mix Automático", systemImage: "wand.and.stars")
+        } actions: {
+            Button {
+                if store.tracks.count >= 2 {
+                    NotificationCenter.default.post(name: .studioOpenCreateMix, object: nil)
+                } else {
+                    store.setTab(.library)
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
-
-                Button {
-                    Task { await store.pickAndLoadPlan() }
-                } label: {
-                    Label("Abrir YAML", systemImage: "doc.text")
-                }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .lg))
+            } label: {
+                Label("Criar Mix Automático", systemImage: "wand.and.stars")
             }
-            .padding(.top, 4)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+
+            Button {
+                Task { await store.pickAndLoadPlan() }
+            } label: {
+                Label("Abrir YAML", systemImage: "doc.text")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
         .background(Color.studioBase)
     }
 
@@ -105,8 +85,7 @@ public struct MixView: View {
     @ViewBuilder
     private func topHeaderAndTimeline(
         plan: MixPlanData,
-        selection: MixSelection,
-        byId: [String: TrackSummary]
+        selection: MixSelection
     ) -> some View {
         let transitionIssues = plan.transitions.indices.map {
             AuditTranslator.issuesFor(store.audit, target: "transition:\($0)")
@@ -114,36 +93,28 @@ public struct MixView: View {
         let needAttention = transitionIssues.filter { AuditTranslator.worstLevel($0) != nil }.count
         let setlistIssues = AuditTranslator.issuesFor(store.audit, target: "setlist")
 
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             if let pending = store.pendingReview {
                 pendingReviewBanner(pending: pending)
             }
 
-            HStack(alignment: .center, spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text("Estúdio do Mix")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(Color.studioFG)
-
-                        if let mode = plan.master.mixMode {
-                            let modeShort = MusicMetadata.mixModes.first { $0.value == mode }?.short ?? mode.rawValue
-                            BadgePill(modeShort, color: .studioAccent)
-                        }
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 8) {
+                    if let mode = plan.master.mixMode {
+                        let modeShort = MusicMetadata.mixModes.first { $0.value == mode }?.short ?? mode.rawValue
+                        BadgePill(modeShort, color: .studioAccent)
                     }
 
-                    HStack(spacing: 6) {
-                        Text("\(plan.tracks.count) faixas · \(MusicMetadata.formatTime(plan.estimatedDurationSec)) · \(MusicMetadata.energyArcTitle(plan.master.energyArc))")
-                            .studioMono(size: 11.5)
-                            .foregroundStyle(Color.studioMuted)
-                    }
+                    Text("\(plan.tracks.count) faixas · \(MusicMetadata.formatTime(plan.estimatedDurationSec)) · \(MusicMetadata.energyArcTitle(plan.master.energyArc))")
+                        .studioNumericFont(.subheadline)
+                        .foregroundStyle(Color.studioMuted)
+                        .lineLimit(1)
                 }
 
                 if let audit = store.audit {
                     auditSummaryStrip(
                         audit: audit,
-                        needAttention: needAttention,
-                        setlistIssues: setlistIssues
+                        needAttention: needAttention
                     )
                 }
 
@@ -152,7 +123,7 @@ public struct MixView: View {
                         store.reviewOpen = true
                     } label: {
                         BadgePill(
-                            "IA \(Int(lastReview.scoreBefore.rounded()))→\(Int(lastReview.scoreAfter.rounded())) · relatório",
+                            "IA \(Int(lastReview.scoreBefore.rounded()))→\(Int(lastReview.scoreAfter.rounded()))",
                             color: .studioFX,
                             icon: "sparkles"
                         )
@@ -161,51 +132,16 @@ public struct MixView: View {
                     .help("Ver relatório da última revisão por IA")
                 }
 
-                Spacer()
+                Spacer(minLength: 8)
 
-                HStack(spacing: 8) {
-                    HStack(spacing: 2) {
-                        Button {
-                            Task { await store.undoPlan() }
-                        } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 26, height: 24)
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
-                        .disabled(plan.canUndo != true || store.isBusy)
-                        .help(plan.undoLabel.map { "Desfazer: \($0) (⌘Z)" } ?? "Desfazer (⌘Z)")
+                headerActionButtons(plan: plan)
+            }
 
-                        Button {
-                            Task { await store.redoPlan() }
-                        } label: {
-                            Image(systemName: "arrow.uturn.forward")
-                                .font(.system(size: 12, weight: .semibold))
-                                .frame(width: 26, height: 24)
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
-                        .disabled(plan.canRedo != true || store.isBusy)
-                        .help(plan.redoLabel.map { "Refazer: \($0) (⇧⌘Z)" } ?? "Refazer (⇧⌘Z)")
-                    }
-                    .padding(2)
-                    .studioWell(cornerRadius: 8)
-
-                    Button {
-                        store.reviewOpen = true
-                    } label: {
-                        Label("Revisar com IA", systemImage: "checkmark.shield")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
-                    .disabled(store.isBusy)
-                    .help("Abrir revisão automática com modelo de linguagem")
-
-                    Button {
-                        store.setTab(.export)
-                    } label: {
-                        Label("Exportar", systemImage: "arrow.right.circle.fill")
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
-                }
+            if let first = setlistIssues.first {
+                Label(first.title, systemImage: first.level == .info ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(first.level.studioColor)
+                    .lineLimit(1)
             }
 
             // Ribbon panorâmico clicável do setlist
@@ -213,6 +149,7 @@ public struct MixView: View {
                 HStack(spacing: 6) {
                     ForEach(Array(plan.tracks.enumerated()), id: \.element.id) { i, entry in
                         let cs = MusicMetadata.camelotStyle(entry.key)
+                        let keyAccent = Color.studioAdaptiveHex(cs.hex)
                         let isSelected = selection == .track(index: i)
                         let url = entry.trackId.map { store.api.trackAudioURL(trackId: $0).absoluteString }
                         let isPlayingThis = store.audioEngine.playing && url != nil && store.playingUrl == url
@@ -222,24 +159,24 @@ public struct MixView: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 Rectangle()
-                                    .fill(Color(hex: cs.hex).opacity(isSelected ? 1.0 : 0.6))
+                                    .fill(keyAccent.opacity(isSelected ? 1.0 : 0.65))
                                     .frame(height: 2.5)
 
                                 HStack(spacing: 4) {
                                     Text("\(i + 1)")
-                                        .studioMono(size: 10, weight: .bold)
+                                        .studioNumericFont(.caption2, weight: .bold)
                                         .foregroundStyle(Color.studioSubtle)
                                     if isPlayingThis {
                                         PlayingBarsView()
                                     }
                                     Text(entry.name)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(isSelected || isPlayingThis ? Color.studioFG : Color.studioFG.opacity(0.85))
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(isSelected || isPlayingThis ? Color.studioFG : Color.studioFG.opacity(0.88))
                                         .lineLimit(1)
                                     Spacer(minLength: 4)
                                     Text(entry.key)
-                                        .studioMono(size: 10, weight: .semibold)
-                                        .foregroundStyle(Color(hex: cs.text))
+                                        .studioNumericFont(.caption2, weight: .semibold)
+                                        .foregroundStyle(cs.foregroundColor)
                                 }
                                 .padding(.horizontal, 8)
 
@@ -248,19 +185,19 @@ public struct MixView: View {
                                     Spacer()
                                     Text(MusicMetadata.formatTime(entry.playableSec))
                                 }
-                                .studioMono(size: 9.5)
+                                .studioNumericFont(.caption2)
                                 .foregroundStyle(Color.studioSubtle)
                                 .padding(.horizontal, 8)
                                 .padding(.bottom, 5)
                             }
-                            .frame(width: max(116, min(200, CGFloat(entry.playableSec) * 0.9)))
+                            .frame(width: max(120, min(204, CGFloat(entry.playableSec) * 0.9)))
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(isSelected ? Color.studioRaised : Color.studioPanel)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.studioPanel)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(isSelected ? Color(hex: cs.hex) : Color.studioLine, lineWidth: 1)
+                                    .strokeBorder(isSelected ? Color.accentColor : Color.studioLine, lineWidth: isSelected ? 1.5 : 1)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
@@ -271,7 +208,7 @@ public struct MixView: View {
                             let trSelected = selection == .transition(index: i)
                             let trLevel = AuditTranslator.worstLevel(transitionIssues[i])
                             let trMeta = MusicMetadata.transitionStyleMeta[tr.style]
-                            let trColor = Color(hex: trMeta?.color ?? "#22D3EE")
+                            let trColor = trMeta?.swiftUIColor ?? .studioAccent
                             let dotColor: Color = trLevel == .critical
                                 ? .studioBad
                                 : (trLevel == .warning ? .studioWarn : trColor)
@@ -284,17 +221,17 @@ public struct MixView: View {
                                         .fill(dotColor)
                                         .frame(width: 7, height: 7)
                                     Text("\(tr.beats)b")
-                                        .studioMono(size: 9.5, weight: .bold)
-                                        .foregroundStyle(Color.studioMuted)
+                                        .studioNumericFont(.caption2, weight: .bold)
+                                        .foregroundStyle(trSelected ? Color.accentColor : Color.studioMuted)
                                 }
                                 .frame(width: 36, height: 42)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(trSelected ? Color.studioAccentSoft : Color.studioWell)
+                                        .fill(trSelected ? Color.accentColor.opacity(0.14) : Color.studioPanel)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(trSelected ? Color.studioAccent : Color.studioLine, lineWidth: 1)
+                                        .strokeBorder(trSelected ? Color.accentColor : Color.studioLine, lineWidth: trSelected ? 1.5 : 1)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -304,51 +241,167 @@ public struct MixView: View {
                 }
                 .padding(6)
             }
-            .studioWell(cornerRadius: 10)
+            .studioCard(cornerRadius: 10)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
-        .background(Color.studioPanel.opacity(0.65))
+        .background(Color.studioPanel)
+    }
+
+    @ViewBuilder
+    private func headerActionButtons(plan: MixPlanData) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Button {
+                    Task { await store.undoPlan() }
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(plan.canUndo != true || store.isBusy)
+                .help(plan.undoLabel.map { "Desfazer: \($0) (⌘Z)" } ?? "Desfazer (⌘Z)")
+                .accessibilityLabel("Desfazer")
+
+                Button {
+                    Task { await store.redoPlan() }
+                } label: {
+                    Image(systemName: "arrow.uturn.forward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(plan.canRedo != true || store.isBusy)
+                .help(plan.redoLabel.map { "Refazer: \($0) (⇧⌘Z)" } ?? "Refazer (⇧⌘Z)")
+                .accessibilityLabel("Refazer")
+            }
+
+            Divider()
+                .frame(height: 18)
+
+            Button {
+                Task {
+                    isReauditing = true
+                    defer { isReauditing = false }
+                    await store.refreshAudit()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if isReauditing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    Text("Reauditar")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(store.isBusy || isReauditing)
+            .help("Executar nova auditoria automática do mix")
+
+            Button {
+                Task {
+                    isSavingPlan = true
+                    defer { isSavingPlan = false }
+                    await store.savePlan()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if isSavingPlan {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    Text("Salvar")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(store.isBusy || isSavingPlan)
+            .help("Salvar alterações no mix.yaml do projeto")
+        }
     }
 
     @ViewBuilder
     private func pendingReviewBanner(pending: PendingReviewData) -> some View {
         let diffCount = pending.review.changes.count
         let userDiffCount = pending.userChanges.count
+        let hasConflict = !pending.userChanges.isEmpty
 
         HStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(Color.studioWarn)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Revisão por IA pendente · conflito com edições recentes")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
+                Text(
+                    hasConflict
+                        ? "Revisão por IA pendente · conflito com edições recentes"
+                        : "Revisão por IA pronta para aplicar"
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.studioFG)
 
                 Text(
                     "\(diffCount) \(diffCount == 1 ? "sugestão" : "sugestões") da IA"
                         + (userDiffCount > 0 ? " vs \(userDiffCount) \(userDiffCount == 1 ? "alteração sua" : "alterações suas")" : "")
                         + " · nota \(Int(pending.review.scoreBefore.rounded())) → \(Int(pending.review.scoreAfter.rounded()))"
                 )
-                .font(.system(size: 11.5))
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioMuted)
             }
 
             Spacer()
 
-            Button("Ver e Resolver") {
-                store.reviewOpen = true
+            HStack(spacing: 6) {
+                Button("Descartar", role: .destructive) {
+                    Task {
+                        isResolvingPendingReview = true
+                        defer { isResolvingPendingReview = false }
+                        await store.discardPendingReview()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isBusy || isResolvingPendingReview)
+
+                if hasConflict {
+                    Button("Ver e Resolver…") {
+                        store.reviewOpen = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isResolvingPendingReview)
+                } else {
+                    Button("Detalhes…") {
+                        store.reviewOpen = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isResolvingPendingReview)
+
+                    Button("Aplicar Revisão") {
+                        Task {
+                            isResolvingPendingReview = true
+                            defer { isResolvingPendingReview = false }
+                            await store.applyPendingReview(overwrite: false)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(store.isBusy || isResolvingPendingReview)
+                }
             }
-            .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.studioWarn.opacity(0.12))
+                .fill(Color.studioWarn.opacity(0.11))
                 .overlay(
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(Color.studioWarn.opacity(0.45), lineWidth: 1)
+                        .strokeBorder(Color.studioWarn.opacity(0.42), lineWidth: 1)
                 )
         )
     }
@@ -356,70 +409,62 @@ public struct MixView: View {
     @ViewBuilder
     private func auditSummaryStrip(
         audit: MixAuditData,
-        needAttention: Int,
-        setlistIssues: [PlainIssue]
+        needAttention: Int
     ) -> some View {
         let score = Int(audit.overallScore.rounded())
         let scoreColor: Color = score >= 85 ? .studioOK : (score >= 70 ? .studioWarn : .studioBad)
+        let isClean = audit.criticalCount == 0 && audit.warningCount == 0 && needAttention == 0
 
-        HStack(spacing: 10) {
-            Divider()
-                .frame(height: 26)
-                .background(Color.studioLine)
-
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
+        HStack(spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 1) {
                 Text("\(score)")
-                    .studioMono(size: 15, weight: .bold)
+                    .studioNumericFont(.caption, weight: .bold)
                     .foregroundStyle(scoreColor)
                 Text("/100")
-                    .studioMono(size: 10)
+                    .studioNumericFont(.caption2)
                     .foregroundStyle(Color.studioSubtle)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .studioWell(cornerRadius: 8)
-            .help("Nota geral da auditoria automática do mix")
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    if audit.criticalCount == 0 && audit.warningCount == 0 && needAttention == 0 {
-                        Label("Todas as transições limpas", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.studioOK)
-                    } else {
-                        if audit.criticalCount > 0 {
-                            Label("\(audit.criticalCount) crítico\(audit.criticalCount == 1 ? "" : "s")", systemImage: "xmark.octagon.fill")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Color.studioBad)
-                        }
-                        if audit.warningCount > 0 {
-                            Label("\(audit.warningCount) atenção", systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(Color.studioWarn)
-                        }
+            Divider()
+                .frame(height: 12)
+
+            if isClean {
+                Label("Limpo", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.studioOK)
+            } else {
+                HStack(spacing: 6) {
+                    if audit.criticalCount > 0 {
+                        Label("\(audit.criticalCount)", systemImage: "xmark.octagon.fill")
+                            .studioNumericFont(.caption, weight: .medium)
+                            .foregroundStyle(Color.studioBad)
                     }
-
-                    Text("· Harmonia \(Int((audit.averageHarmonicCompat * 100).rounded()))%")
-                        .studioMono(size: 10.5)
-                        .foregroundStyle(Color.studioMuted)
-
-                    Text("· BPM \(Int((audit.averageBpmCompat * 100).rounded()))%")
-                        .studioMono(size: 10.5)
-                        .foregroundStyle(Color.studioMuted)
-
-                    Text("· \(MusicMetadata.formatTime(audit.estimatedDurationSeconds))")
-                        .studioMono(size: 10.5)
-                        .foregroundStyle(Color.studioSubtle)
-                }
-
-                if let first = setlistIssues.first {
-                    Text(first.title)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.studioSubtle)
-                        .lineLimit(1)
+                    if audit.warningCount > 0 {
+                        Label("\(audit.warningCount)", systemImage: "exclamationmark.triangle.fill")
+                            .studioNumericFont(.caption, weight: .medium)
+                            .foregroundStyle(Color.studioWarn)
+                    }
                 }
             }
+
+            Text("· H \(Int((audit.averageHarmonicCompat * 100).rounded()))% · BPM \(Int((audit.averageBpmCompat * 100).rounded()))%")
+                .studioNumericFont(.caption)
+                .foregroundStyle(Color.studioMuted)
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(
+            Capsule()
+                .fill(scoreColor.opacity(0.10))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(scoreColor.opacity(0.30), lineWidth: 1)
+        )
+        .fixedSize()
+        .help(
+            "Nota geral \(score)/100 · Harmonia \(Int((audit.averageHarmonicCompat * 100).rounded()))% · BPM \(Int((audit.averageBpmCompat * 100).rounded()))% · \(audit.criticalCount) crítico(s), \(audit.warningCount) atenção"
+        )
     }
 
     // MARK: - Coluna Esquerda (Setlist / Timeline)
@@ -452,7 +497,8 @@ public struct MixView: View {
             }
             .padding(12)
         }
-        .background(Color.studioPanel.opacity(0.35))
+        .studioScrollEdgeEffect()
+        .background(Color.studioPanel.opacity(0.65))
     }
 
     @ViewBuilder
@@ -473,17 +519,23 @@ public struct MixView: View {
             Button {
                 store.selectInMix(.track(index: index))
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.caption2)
+                        .foregroundStyle(Color.studioSubtle)
+                        .help("Arraste para reordenar a faixa no setlist")
+
                     ZStack {
                         Circle()
-                            .fill(selected ? Color.studioAccent : Color.studioWell)
+                            .fill(selected ? Color.accentColor : Color.studioRaised)
                             .frame(width: 24, height: 24)
                             .overlay(
-                                Circle().strokeBorder(selected ? Color.studioAccent : Color.studioLine, lineWidth: 1)
+                                Circle()
+                                    .strokeBorder(selected ? Color.accentColor : Color.studioLine, lineWidth: 1)
                             )
                         Text("\(index + 1)")
-                            .studioMono(size: 11, weight: .bold)
-                            .foregroundStyle(selected ? Color.studioAccentFG : Color.studioMuted)
+                            .studioNumericFont(.caption2, weight: .bold)
+                            .foregroundStyle(selected ? Color.white : Color.studioMuted)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -492,13 +544,13 @@ public struct MixView: View {
                                 PlayingBarsView()
                             }
                             Text(entry.name)
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.body.weight(.medium))
                                 .foregroundStyle(playingThis ? Color.studioAccent : Color.studioFG)
                                 .lineLimit(1)
 
                             if let trackSeverity {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 10.5))
+                                    .font(.caption)
                                     .foregroundStyle(trackSeverity.studioColor)
                             }
                         }
@@ -508,27 +560,27 @@ public struct MixView: View {
 
                             if entry.pitchShiftSemitones != 0 {
                                 Text("\(entry.pitchShiftSemitones > 0 ? "+" : "")\(entry.pitchShiftSemitones)st")
-                                    .studioMono(size: 10, weight: .semibold)
+                                    .studioNumericFont(.caption2, weight: .semibold)
                                     .foregroundStyle(Color.studioCue)
                             }
 
                             Text("\(Int(entry.bpm.rounded())) BPM · \(MusicMetadata.formatTime(entry.playableSec))")
-                                .studioMono(size: 10.5)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioSubtle)
 
                             if !entry.fx.isEmpty {
                                 Label("\(entry.fx.count)", systemImage: "wand.and.stars")
-                                    .studioMono(size: 10)
+                                    .studioNumericFont(.caption2)
                                     .foregroundStyle(Color.studioFX)
                             }
                             if !entry.loops.isEmpty {
                                 Label("\(entry.loops.count)", systemImage: "repeat")
-                                    .studioMono(size: 10)
+                                    .studioNumericFont(.caption2)
                                     .foregroundStyle(Color.studioAccent)
                             }
                             if !entry.cuts.isEmpty {
                                 Label("\(entry.cuts.count)", systemImage: "scissors")
-                                    .studioMono(size: 10)
+                                    .studioNumericFont(.caption2)
                                     .foregroundStyle(Color.studioDeckB)
                             }
                         }
@@ -546,10 +598,10 @@ public struct MixView: View {
                     moveTrack(from: index, delta: -1, in: plan, selection: store.mixSelection)
                 } label: {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 20, height: 20)
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                .buttonStyle(.borderless)
+                .controlSize(.small)
                 .disabled(index == 0 || store.isBusy)
                 .help("Subir \(entry.name)")
 
@@ -557,10 +609,10 @@ public struct MixView: View {
                     moveTrack(from: index, delta: 1, in: plan, selection: store.mixSelection)
                 } label: {
                     Image(systemName: "arrow.down")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 20, height: 20)
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                .buttonStyle(.borderless)
+                .controlSize(.small)
                 .disabled(index == plan.tracks.count - 1 || store.isBusy)
                 .help("Descer \(entry.name)")
 
@@ -571,31 +623,37 @@ public struct MixView: View {
                         store.playTrack(summary, at: entry.cueInSec)
                     }
                 } label: {
-                    Image(systemName: playingThis ? "pause.fill" : "play.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(playingThis ? Color.studioAccent : Color.studioFG)
-                        .frame(width: 28, height: 28)
-                        .background(
-                            Circle().fill(playingThis ? Color.studioAccentSoft : Color.studioWell)
-                        )
+                    Image(systemName: playingThis ? "pause.circle.fill" : "play.circle")
+                        .font(.body)
+                        .foregroundStyle(playingThis ? Color.studioAccent : Color.studioMuted)
+                        .frame(width: 24, height: 24)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .disabled(summary == nil)
                 .help(playingThis ? "Pausar \(entry.name)" : "Ouvir \(entry.name)")
             }
             .padding(.trailing, 8)
         }
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(selected ? Color.studioRaised : Color.clear)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(selected ? Color.accentColor.opacity(0.14) : Color.clear)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    isDropTarget ? Color.studioAccent : (selected ? Color.studioAccent.opacity(0.48) : Color.clear),
+                    isDropTarget ? Color.accentColor : (selected ? Color.accentColor.opacity(0.45) : Color.clear),
                     lineWidth: isDropTarget ? 1.5 : 1
                 )
         )
+        .overlay(alignment: .top) {
+            if isDropTarget {
+                Capsule()
+                    .fill(Color.accentColor)
+                    .frame(height: 2)
+                    .padding(.horizontal, 6)
+                    .offset(y: -1)
+            }
+        }
         .onDrag {
             draggedTrackId = entry.id
             return NSItemProvider(object: entry.id as NSString)
@@ -630,14 +688,14 @@ public struct MixView: View {
         let issues = AuditTranslator.issuesFor(store.audit, target: "transition:\(index)")
         let severity = AuditTranslator.worstLevel(issues)
         let meta = MusicMetadata.transitionStyleMeta[tr.style]
-        let styleColor = Color(hex: meta?.color ?? "#22D3EE")
+        let styleColor = meta?.swiftUIColor ?? .studioAccent
         let audUrl = tr.audition.map { store.api.resolveURL($0.audioUrl)?.absoluteString ?? $0.audioUrl }
         let isPlayingTr = store.audioEngine.playing && audUrl != nil && store.playingUrl == audUrl
 
         HStack(spacing: 0) {
             ZStack {
                 RoundedRectangle(cornerRadius: 1)
-                    .fill(selected ? styleColor : Color.white.opacity(0.12))
+                    .fill(selected ? Color.accentColor : Color.studioLineStrong)
                     .frame(width: 2)
                     .padding(.vertical, 2)
             }
@@ -650,11 +708,11 @@ public struct MixView: View {
                     HStack(spacing: 8) {
                         if let severity {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11.5))
+                                .font(.caption)
                                 .foregroundStyle(severity.studioColor)
                         } else if store.audit != nil {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 11.5))
+                                .font(.caption)
                                 .foregroundStyle(Color.studioOK)
                         } else {
                             Circle()
@@ -663,18 +721,18 @@ public struct MixView: View {
                         }
 
                         Text(meta?.title ?? tr.style.rawValue)
-                            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
                             .foregroundStyle(selected ? Color.studioFG : Color.studioMuted)
                             .lineLimit(1)
 
                         Text("· \(tr.beats)b")
-                            .studioMono(size: 11)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioSubtle)
 
                         Spacer()
 
                         Text("\(Int((tr.camelotScore * 100).rounded()))%")
-                            .studioMono(size: 10.5)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioSubtle)
                     }
                     .padding(.horizontal, 9)
@@ -699,26 +757,25 @@ public struct MixView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Image(systemName: isPlayingTr ? "pause.fill" : "play.fill")
-                                .font(.system(size: 10))
+                            Image(systemName: isPlayingTr ? "pause.circle.fill" : "play.circle")
+                                .font(.subheadline)
                                 .foregroundStyle(isPlayingTr ? Color.studioFX : Color.studioMuted)
                         }
                     }
                     .frame(width: 24, height: 24)
-                    .background(Circle().fill(isPlayingTr ? Color.studioFX.opacity(0.2) : Color.studioPanel))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .disabled(auditioningIndex != nil && auditioningIndex != index)
                 .padding(.trailing, 6)
                 .help(isPlayingTr ? "Pausar transição" : "Ouvir transição \(index + 1)")
             }
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(selected ? Color.studioRaised : Color.studioWell.opacity(0.55))
+                    .fill(selected ? Color.accentColor.opacity(0.14) : Color.studioRaised)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(selected ? Color.studioAccent.opacity(0.45) : Color.studioLine, lineWidth: 1)
+                    .strokeBorder(selected ? Color.accentColor.opacity(0.55) : Color.studioLine, lineWidth: 1)
             )
             .padding(.vertical, 3)
         }
@@ -753,6 +810,7 @@ public struct MixView: View {
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .center)
         }
+        .studioScrollEdgeEffect()
         .background(Color.studioBase)
     }
 

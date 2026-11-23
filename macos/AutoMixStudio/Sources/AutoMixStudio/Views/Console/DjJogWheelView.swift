@@ -29,10 +29,10 @@ private final class JogDragTracker {
 }
 
 /// Jog Wheel CDJ-3000 de alta taxa de quadros (60 fps via `TimelineView`):
-/// - Anel externo metálico serrilhado com sulcos de vinil rotativos sincronizados a 33⅓ RPM.
-/// - Anel de fase de compasso (4 tempos), indicador de ponto CUE, anel LED na cor do deck
-///   reativo ao medidor VU e pulso luminoso para `backspin` / `vinyl brake`.
-/// - Visor LCD central com BPM efetivo, tempo decorrido/restante, pitch % e status de loop/tom.
+/// - Aro externo usinado com sulcos de vinil rotativos sincronizados a 33⅓ RPM.
+/// - Anel de fase de compasso (4 tempos), indicador de ponto CUE e anel perimetral
+///   reativo ao medidor VU e aos efeitos `backspin` / `vinyl brake`.
+/// - Visor LCD central (`studioWell`) com BPM efetivo, tempo decorrido/restante, pitch % e status.
 /// - `DragGesture` interativo para scratch/nudge circular (ou horizontal próximo ao eixo).
 public struct DjJogWheelView: View {
     private let deckId: DeckId
@@ -48,7 +48,7 @@ public struct DjJogWheelView: View {
     private let loop: DeckLoopState?
     private let trickActive: DeckTrick?
     private let vuLevel: Float
-    private let accent: Color
+    private let wellAccent: Color
     private let size: CGFloat
     private let livePositionProvider: () -> Double
     private let onSeek: (Double) -> Void
@@ -79,7 +79,7 @@ public struct DjJogWheelView: View {
         self.loop = deck.loop
         self.trickActive = deck.trickActive
         self.vuLevel = vuLevel
-        self.accent = accent ?? (deck.id == .A ? .studioAccent : .studioDeckB)
+        self.wellAccent = accent.map(Self.resolveWellAccent) ?? (deck.id == .A ? .studioWellAccent : .studioWellDeckB)
         self.size = size
         self.livePositionProvider = livePositionProvider
         self.onSeek = onSeek
@@ -117,10 +117,20 @@ public struct DjJogWheelView: View {
         self.loop = loop
         self.trickActive = trickActive
         self.vuLevel = vuLevel
-        self.accent = accent
+        self.wellAccent = Self.resolveWellAccent(accent)
         self.size = size
         self.livePositionProvider = livePositionProvider ?? { currentTime }
         self.onSeek = onSeek
+    }
+
+    private static func resolveWellAccent(_ color: Color) -> Color {
+        if color == .studioAccent { return .studioWellAccent }
+        if color == .studioDeckB { return .studioWellDeckB }
+        if color == .studioFX { return .studioWellFX }
+        if color == .studioOK { return .studioWellOK }
+        if color == .studioWarn || color == .studioCue { return .studioWellWarn }
+        if color == .studioBad { return .studioWellBad }
+        return color
     }
 
     private var shouldAnimate: Bool {
@@ -209,63 +219,41 @@ public struct DjJogWheelView: View {
         let angle = resolveSpinAngle(livePos: livePos, now: now)
         let scale = max(0.65, size / 152.0)
 
-        // 1. Recesso metálico externo
+        // 1. Recesso externo usinado + filete de contorno adaptativo
         let outerRect = CGRect(x: cx - outerR, y: cy - outerR, width: outerR * 2, height: outerR * 2)
-        context.fill(Path(ellipseIn: outerRect), with: .color(Color(hex: "#05070C")))
+        context.fill(Path(ellipseIn: outerRect), with: .color(.studioWell))
+        context.stroke(Path(ellipseIn: outerRect), with: .color(.studioLineStrong), lineWidth: 1.0)
 
-        // Aro escovado metálico
+        // Aro interno e marcação serrilhada estilo CDJ
         let rimR = outerR - 5.0 * scale
-        let brushedRingRect = CGRect(x: cx - outerR + 1, y: cy - outerR + 1, width: (outerR - 1) * 2, height: (outerR - 1) * 2)
-        context.stroke(
-            Path(ellipseIn: brushedRingRect),
-            with: .conicGradient(
-                Gradient(colors: [
-                    Color.white.opacity(0.14),
-                    Color.white.opacity(0.03),
-                    Color.white.opacity(0.18),
-                    Color.white.opacity(0.04),
-                    Color.white.opacity(0.14),
-                ]),
-                center: center,
-                angle: .radians(angle * 0.2)
-            ),
-            lineWidth: 2.2 * scale
-        )
+        let rimRect = CGRect(x: cx - rimR, y: cy - rimR, width: rimR * 2, height: rimR * 2)
+        context.stroke(Path(ellipseIn: rimRect), with: .color(.studioWellLine), lineWidth: 1.0)
 
-        // Grip serrilhado estilo CDJ
         let notches = 48
         for i in 0..<notches {
             let a = (Double(i) / Double(notches)) * .pi * 2.0 + angle * 0.35
-            let p0 = CGPoint(x: cx + cos(a) * (outerR - 1.0), y: cy + sin(a) * (outerR - 1.0))
+            let p0 = CGPoint(x: cx + cos(a) * (outerR - 1.2), y: cy + sin(a) * (outerR - 1.2))
             let p1 = CGPoint(x: cx + cos(a) * (rimR + 0.5), y: cy + sin(a) * (rimR + 0.5))
             var tick = Path()
             tick.move(to: p0)
             tick.addLine(to: p1)
             context.stroke(
                 tick,
-                with: .color(i % 4 == 0 ? Color.white.opacity(0.24) : Color.white.opacity(0.07)),
-                lineWidth: 1.15 * scale
+                with: .color(i % 4 == 0 ? Color.studioWellFG.opacity(0.32) : Color.studioWellLine.opacity(0.85)),
+                lineWidth: (i % 4 == 0 ? 1.25 : 0.9) * scale
             )
         }
 
-        // 2. Superfície do prato vinil com gradiente e sulcos
+        // 2. Superfície plana usinada do prato vinil + sulcos concêntricos
         let platterR = rimR - 1.0
         let platterRect = CGRect(x: cx - platterR, y: cy - platterR, width: platterR * 2, height: platterR * 2)
-        context.fill(
-            Path(ellipseIn: platterRect),
-            with: .radialGradient(
-                Gradient(colors: [Color(hex: "#242D40"), Color(hex: "#121824"), Color(hex: "#080B12")]),
-                center: CGPoint(x: cx - platterR * 0.25, y: cy - platterR * 0.25),
-                startRadius: 3,
-                endRadius: platterR * 1.1
-            )
-        )
+        context.fill(Path(ellipseIn: platterRect), with: .color(Color.studioWellTrack.opacity(0.45)))
+        context.stroke(Path(ellipseIn: platterRect), with: .color(.studioWellLine), lineWidth: 1.0)
 
-        // Sulcos concêntricos e raios de rotação sutis
         for frac in [0.89, 0.81, 0.73, 0.65] {
             let r = platterR * frac
             let grooveRect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
-            context.stroke(Path(ellipseIn: grooveRect), with: .color(Color.white.opacity(0.05)), lineWidth: 0.8)
+            context.stroke(Path(ellipseIn: grooveRect), with: .color(Color.studioWellLine.opacity(0.65)), lineWidth: 0.75)
         }
 
         let hubR = platterR * 0.46
@@ -274,7 +262,7 @@ public struct DjJogWheelView: View {
             var spoke = Path()
             spoke.move(to: CGPoint(x: cx + cos(spokeA) * (hubR + 6), y: cy + sin(spokeA) * (hubR + 6)))
             spoke.addLine(to: CGPoint(x: cx + cos(spokeA) * (platterR - 6), y: cy + sin(spokeA) * (platterR - 6)))
-            context.stroke(spoke, with: .color(Color.white.opacity(0.045)), lineWidth: 1.0)
+            context.stroke(spoke, with: .color(Color.studioWellLine.opacity(0.55)), lineWidth: 1.0)
         }
 
         // 3. Anel de fase de batida (4 tempos no compasso)
@@ -295,49 +283,50 @@ public struct DjJogWheelView: View {
                 let isCurrent = q == barStep
                 let segColor: Color
                 if !isCurrent {
-                    segColor = Color.white.opacity(0.09)
+                    segColor = .studioWellLine
                 } else if q == 0 {
-                    segColor = Color.studioCue.opacity(0.70 + 0.30 * kickPulse)
+                    segColor = Color.studioWellWarn.opacity(0.75 + 0.25 * kickPulse)
                 } else {
-                    segColor = accent.opacity(0.65 + 0.35 * kickPulse)
+                    segColor = wellAccent.opacity(0.72 + 0.28 * kickPulse)
                 }
-                context.stroke(seg, with: .color(segColor), style: StrokeStyle(lineWidth: isCurrent ? 2.4 * scale : 1.5 * scale, lineCap: .round))
+                context.stroke(
+                    seg,
+                    with: .color(segColor),
+                    style: StrokeStyle(lineWidth: isCurrent ? 2.4 * scale : 1.5 * scale, lineCap: .round)
+                )
             }
         }
 
-        // 4. Anel LED perimetral (deck accent + VU + loop + pulso de trick)
+        // 4. Anel perimetral de estado (VU reativo, loop ou trick — sem halo difuso)
         let ledR = platterR - 3.0 * scale
         let ledRect = CGRect(x: cx - ledR, y: cy - ledR, width: ledR * 2, height: ledR * 2)
         let ledColor: Color
         let ledWidth: CGFloat
 
         if !trackLoaded {
-            ledColor = Color.studioMuted.opacity(0.16)
-            ledWidth = 1.8 * scale
+            ledColor = .studioWellTrack
+            ledWidth = 1.6 * scale
         } else if let trick = trickActive {
             let pulse = 0.5 + 0.5 * sin(now * 20.0)
-            let trickColor = trick == .backspin ? Color(hex: "#F97316") : Color.studioDeckB
-            ledColor = trickColor.opacity(0.55 + 0.45 * pulse)
-            ledWidth = (2.8 + 1.8 * pulse) * scale
-
-            let haloRect = ledRect.insetBy(dx: -1.5, dy: -1.5)
-            context.stroke(Path(ellipseIn: haloRect), with: .color(trickColor.opacity(0.28 * pulse)), lineWidth: 4.5 * scale)
+            let trickColor: Color = trick == .backspin ? .studioWellWarn : .studioWellDeckB
+            ledColor = trickColor.opacity(0.60 + 0.40 * pulse)
+            ledWidth = (2.4 + 1.1 * pulse) * scale
         } else if isScratching {
-            ledColor = accent
-            ledWidth = 3.2 * scale
+            ledColor = wellAccent
+            ledWidth = 3.0 * scale
         } else if let loop {
-            ledColor = loop.isSlipRoll ? .studioWarn : .studioAccent
-            ledWidth = 2.8 * scale
+            ledColor = loop.isSlipRoll ? .studioWellWarn : .studioWellAccent
+            ledWidth = 2.6 * scale
         } else if playing {
             let vu = Double(max(0, min(1, vuLevel)))
-            ledColor = accent.opacity(0.58 + 0.42 * vu)
-            ledWidth = (2.1 + vu * 2.0) * scale
+            ledColor = wellAccent.opacity(0.62 + 0.38 * vu)
+            ledWidth = (2.0 + vu * 1.8) * scale
         } else if isHovering {
-            ledColor = Color.studioCue.opacity(0.75)
-            ledWidth = 2.2 * scale
+            ledColor = Color.studioWellWarn.opacity(0.85)
+            ledWidth = 2.1 * scale
         } else {
-            ledColor = Color.studioCue.opacity(0.55)
-            ledWidth = 2.0 * scale
+            ledColor = Color.studioWellWarn.opacity(0.58)
+            ledWidth = 1.9 * scale
         }
         context.stroke(Path(ellipseIn: ledRect), with: .color(ledColor), lineWidth: ledWidth)
 
@@ -345,6 +334,9 @@ public struct DjJogWheelView: View {
         if trackLoaded, duration > 0 {
             let progress = max(0, min(1, livePos / duration))
             let progR = hubR + 4.0 * scale
+            let progTrackRect = CGRect(x: cx - progR, y: cy - progR, width: progR * 2, height: progR * 2)
+            context.stroke(Path(ellipseIn: progTrackRect), with: .color(Color.studioWellLine.opacity(0.5)), lineWidth: 1.4 * scale)
+
             if progress > 0.001 {
                 var progArc = Path()
                 progArc.addArc(
@@ -356,7 +348,7 @@ public struct DjJogWheelView: View {
                 )
                 context.stroke(
                     progArc,
-                    with: .color(accent.opacity(0.85)),
+                    with: .color(wellAccent.opacity(0.88)),
                     style: StrokeStyle(lineWidth: 2.2 * scale, lineCap: .round)
                 )
             }
@@ -369,7 +361,7 @@ public struct DjJogWheelView: View {
             var cueTick = Path()
             cueTick.move(to: cueInner)
             cueTick.addLine(to: cueOuter)
-            context.stroke(cueTick, with: .color(.studioCue), style: StrokeStyle(lineWidth: 2.0 * scale, lineCap: .round))
+            context.stroke(cueTick, with: .color(.studioWellWarn), style: StrokeStyle(lineWidth: 2.0 * scale, lineCap: .round))
 
             // Agulha giratória de vinil
             let nx0 = cx + cos(angle) * (hubR + 2.5 * scale)
@@ -381,38 +373,30 @@ public struct DjJogWheelView: View {
             needle.addLine(to: CGPoint(x: nx1, y: ny1))
             context.stroke(
                 needle,
-                with: .color(playing ? .white : Color.white.opacity(0.7)),
-                style: StrokeStyle(lineWidth: 2.3 * scale, lineCap: .round)
+                with: .color(playing ? Color.studioWellFG : Color.studioWellFG.opacity(0.72)),
+                style: StrokeStyle(lineWidth: 2.2 * scale, lineCap: .round)
             )
 
             let tipR = 2.1 * scale
             let tipRect = CGRect(x: nx1 - tipR, y: ny1 - tipR, width: tipR * 2, height: tipR * 2)
-            let tipColor: Color = trickActive != nil ? .studioWarn : (playing ? accent : .studioCue)
+            let tipColor: Color = trickActive != nil ? .studioWellWarn : (playing ? wellAccent : .studioWellWarn)
             context.fill(Path(ellipseIn: tipRect), with: .color(tipColor))
         }
 
-        // 6. Visor LCD central do CDJ
+        // 6. Visor LCD central do CDJ (sólido studioWell + filete 1pt)
         let hubRect = CGRect(x: cx - hubR, y: cy - hubR, width: hubR * 2, height: hubR * 2)
-        context.fill(
-            Path(ellipseIn: hubRect),
-            with: .radialGradient(
-                Gradient(colors: [Color(hex: "#0A0F18"), Color(hex: "#05070C")]),
-                center: center,
-                startRadius: 2,
-                endRadius: hubR
-            )
-        )
-        context.stroke(Path(ellipseIn: hubRect), with: .color(Color.white.opacity(0.14)), lineWidth: 1)
+        context.fill(Path(ellipseIn: hubRect), with: .color(.studioWell))
+        context.stroke(Path(ellipseIn: hubRect), with: .color(.studioWellLine), lineWidth: 1.0)
 
         if !trackLoaded {
             let emptyLabel = Text("DECK \(deckId.rawValue)")
                 .font(.system(size: 10 * scale, weight: .bold, design: .monospaced))
-                .foregroundStyle(Color.studioSubtle)
+                .foregroundStyle(Color.studioWellMuted)
             context.draw(context.resolve(emptyLabel), at: CGPoint(x: cx, y: cy - 4 * scale), anchor: .center)
 
             let subLabel = Text("VAZIO")
                 .font(.system(size: 7.5 * scale, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color.studioSubtle.opacity(0.75))
+                .foregroundStyle(Color.studioWellMuted.opacity(0.75))
             context.draw(context.resolve(subLabel), at: CGPoint(x: cx, y: cy + 8 * scale), anchor: .center)
             return
         }
@@ -422,13 +406,13 @@ public struct DjJogWheelView: View {
         let topBadgeColor: Color
         if let trick = trickActive {
             topBadge = trick == .backspin ? "BACKSPIN" : "BRAKE"
-            topBadgeColor = .studioWarn
+            topBadgeColor = .studioWellWarn
         } else if let loop {
             topBadge = "\(loop.isSlipRoll ? "ROLL" : "LOOP") \(formatBeatFraction(loop.beats))b"
-            topBadgeColor = loop.isSlipRoll ? .studioWarn : .studioAccent
+            topBadgeColor = loop.isSlipRoll ? .studioWellWarn : .studioWellAccent
         } else {
             topBadge = musicalKey.isEmpty ? "DECK \(deckId.rawValue)" : musicalKey
-            topBadgeColor = accent
+            topBadgeColor = wellAccent
         }
 
         let badgeText = Text(topBadge)
@@ -441,7 +425,7 @@ public struct DjJogWheelView: View {
         let bpmText = Text(bpmStr)
             .font(.system(size: 13.5 * scale, weight: .bold, design: .monospaced))
             .monospacedDigit()
-            .foregroundStyle(Color.studioFG)
+            .foregroundStyle(Color.studioWellFG)
         context.draw(context.resolve(bpmText), at: CGPoint(x: cx, y: cy - 2 * scale), anchor: .center)
 
         // Tempo decorrido/restante + Pitch %
@@ -450,11 +434,11 @@ public struct DjJogWheelView: View {
         let timeText = Text(timeStr)
             .font(.system(size: 6.5 * scale, weight: .medium, design: .monospaced))
             .monospacedDigit()
-            .foregroundStyle(Color.studioMuted)
+            .foregroundStyle(Color.studioWellMuted)
         context.draw(context.resolve(timeText), at: CGPoint(x: cx, y: cy + hubR * 0.30), anchor: .center)
 
         let pitchStr = String(format: "%@%.1f%%", pitchPct >= 0 ? "+" : "", pitchPct)
-        let pitchColor = abs(pitchPct) > 0.05 ? accent : Color.studioSubtle
+        let pitchColor = abs(pitchPct) > 0.05 ? wellAccent : Color.studioWellMuted
         let pitchText = Text(pitchStr)
             .font(.system(size: 7.0 * scale, weight: .semibold, design: .monospaced))
             .monospacedDigit()

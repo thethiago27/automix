@@ -31,6 +31,8 @@ from .filters import dj_color_filter, svf_filter
 from .mastering import (
     crossfade_gains,
     measure_lufs,
+    measure_momentary_lufs_curve,
+    measure_short_term_lufs_curve,
     measure_true_peak_db,
     normalize_loudness,
     true_peak_limiter,
@@ -78,6 +80,8 @@ __all__ = [
     "extract_segment",
     "fit_length",
     "measure_lufs",
+    "measure_momentary_lufs_curve",
+    "measure_short_term_lufs_curve",
     "measure_true_peak_db",
     "normalize_loudness",
     "refine_kick_phase",

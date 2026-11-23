@@ -7,8 +7,12 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from automix.analysis import analyze_track
 from automix.cli import main as cli_main
 from automix.dsp import measure_lufs, measure_true_peak_db
+from automix.planner import AutoMixPlanner, PlanOptions
+from automix.render import render_mix
+from automix.reviewer import audit_mix_plan, audit_rendered_transition
 
 
 def _synthesize_edm_track(
@@ -145,3 +149,35 @@ def test_full_cli_pipeline_e2e(tmp_path: Path) -> None:
         "--epochs", "4", "--pairs", "16", "--batch-size", "8", "--device", "cpu", "--no-neural",
     ]) == 0
     assert model_pt.exists()
+
+
+def test_club_festival_planner_render_and_post_render_audit_e2e(tmp_path: Path) -> None:
+    music_dir = tmp_path / "club_set"
+    music_dir.mkdir()
+    paths = [
+        _synthesize_edm_track(music_dir / "01_am.wav", bpm=122.0, root_hz=55.00, duration_s=24.0),
+        _synthesize_edm_track(music_dir / "02_em.wav", bpm=124.0, root_hz=82.41, duration_s=24.0),
+        _synthesize_edm_track(music_dir / "03_bm.wav", bpm=125.0, root_hz=61.74, duration_s=24.0),
+    ]
+    analyses = [analyze_track(p, prefer_neural_beats=False) for p in paths]
+    plan = AutoMixPlanner(PlanOptions(mix_mode="club", creativity="festival", ddsp_steps=25)).plan(analyses)
+    plan.validate()
+
+    by_file = {a.file: a for a in analyses}
+    ana_map = {e.id: by_file[e.file] for e in plan.tracks}
+    aud = audit_mix_plan(plan, ana_map, base_dir=tmp_path)
+    assert aud.overall_score >= 70.0
+    assert aud.critical_count == 0
+
+    rendered = render_mix(plan, base_dir=tmp_path)
+    assert np.all(np.isfinite(rendered.audio))
+    lufs = measure_lufs(rendered.audio, plan.master.sample_rate)
+    tp = measure_true_peak_db(rendered.audio, plan.master.sample_rate)
+    assert -16.5 <= lufs <= -12.0
+    assert tp <= -0.95
+
+    tr_aud = audit_rendered_transition(
+        plan, 0, analyses=ana_map, base_dir=tmp_path,
+    )
+    assert np.isfinite(tr_aud.lufs_during)
+    assert tr_aud.true_peak_db <= 0.5

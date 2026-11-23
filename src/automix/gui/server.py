@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import math
 import random
 import shutil
@@ -25,7 +26,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .. import __version__
-from ..analysis import load_audio
+from ..analysis import load_audio, strong_weak_beat_alignment_score
 from ..cancellation import OperationCancelled, raise_if_cancelled
 from ..domain import (
     CREATIVITY_LEVELS,
@@ -44,6 +45,7 @@ from ..domain import (
     TrackEntry,
     TransitionSpec,
     harmonic_compatibility,
+    tiv_beatwise_similarity,
 )
 from ..dsp import apply_track_effects, design_lr4_3band, extract_segment, normalize_loudness, true_peak_limiter
 from ..io import dump_mixplan, load_mixplan, save_mixplan
@@ -58,7 +60,7 @@ from ..ml import (
     rule_style_for_window,
     train_policy_net,
 )
-from ..planner import AutoMixPlanner, PlanOptions, find_best_loop_out
+from ..planner import AutoMixPlanner, PlanOptions, find_best_loop_in, find_best_loop_out
 from ..render import (
     TimelinePart,
     analyze_or_load,
@@ -1757,13 +1759,17 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             if style == "loop_out_blend" and loop_a is None and not req.clear_loop_a:
                 rec_a = studio.find_track_by_path(a.file, studio.plan_base_dir)
                 if rec_a is not None:
-                    loop_a = find_best_loop_out(rec_a.analysis, a.cue_out, beats)
+                    loop_a = find_best_loop_out(rec_a.analysis, a.cue_out, beats, creativity=plan.master.creativity)
                 if loop_a is None:
                     l_len = float(min(4, beats))
                     loop_a = LoopSpec(
                         at_beat=float(max(a.cue_in, a.cue_out - beats)),
                         length_beats=l_len, repeats=max(2, int(beats // l_len)), mode="repeat", role="loop_out",
                     )
+                if plan.master.creativity != "subtle" and beats >= 12 and loop_b is None and not req.clear_loop_b:
+                    rec_b = studio.find_track_by_path(b.file, studio.plan_base_dir)
+                    if rec_b is not None:
+                        loop_b = find_best_loop_in(rec_b.analysis, b.cue_in, beats, creativity=plan.master.creativity)
 
         # Garante que FX existentes não ultrapassem a transição quando `beats` diminuir
         if fx_out is not None and req.fx_out is None and fx_out.at_beat + fx_out.duration_beats > beats:
@@ -2058,27 +2064,55 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         bdir = base_dir or studio.plan_base_dir
         old = plan.transitions[idx]
         a_entry, b_entry = plan.tracks[idx], plan.tracks[idx + 1]
+        creativity = plan.master.creativity
+        rec_a = studio.find_track_by_path(a_entry.file, bdir)
+        rec_b = studio.find_track_by_path(b_entry.file, bdir)
+
         loop_a: LoopSpec | None = None
+        loop_b: LoopSpec | None = None
         if style == "loop_out_blend":
-            rec_a = studio.find_track_by_path(a_entry.file, bdir)
             if rec_a is not None:
-                loop_a = find_best_loop_out(rec_a.analysis, a_entry.cue_out, old.beats)
+                loop_a = find_best_loop_out(rec_a.analysis, a_entry.cue_out, old.beats, creativity=creativity)
             if loop_a is None:
                 l_len = float(min(4, old.beats))
                 loop_a = LoopSpec(
                     at_beat=float(max(a_entry.cue_in, a_entry.cue_out - old.beats)),
                     length_beats=l_len, repeats=max(2, int(old.beats // l_len)), mode="repeat", role="loop_out",
                 )
+            if creativity != "subtle" and old.beats >= 12 and rec_b is not None:
+                loop_b = find_best_loop_in(rec_b.analysis, b_entry.cue_in, old.beats, creativity=creativity)
+        elif style in ("bass_swap", "eq_blend", "filter_sweep", "stem_vocal_bridge") and creativity != "subtle":
+            if old.beats >= 32 or (creativity == "festival" and old.beats >= 16):
+                if rec_b is not None:
+                    loop_b = find_best_loop_in(rec_b.analysis, b_entry.cue_in, old.beats, creativity=creativity)
+                if loop_b is not None and rec_a is not None:
+                    loop_a = find_best_loop_out(rec_a.analysis, a_entry.cue_out, old.beats, creativity=creativity)
+
         use_stems, stem_mode = False, "none"
         if style == "stem_vocal_bridge":
-            rec_b = studio.find_track_by_path(b_entry.file, bdir)
             vb = 0.0
             if rec_b is not None:
                 win = rec_b.analysis.profile.slice_beats(b_entry.cue_in, b_entry.cue_in + old.beats)
                 vb = float(np.mean(win.vocal_activity))
             use_stems, stem_mode = True, ("vocal_bridge_a" if vb < 0.20 else "vocal_duck_a")
+        elif style in ("bass_swap", "eq_blend", "filter_sweep", "loop_out_blend", "drop_swap"):
+            stems_ready = (
+                old.use_stems
+                or importlib.util.find_spec("demucs_mlx") is not None
+                or importlib.util.find_spec("demucs") is not None
+            )
+            if stems_ready and creativity != "subtle" and rec_a is not None and rec_b is not None:
+                pa_v = rec_a.analysis.profile.slice_beats(a_entry.cue_out - old.beats, a_entry.cue_out)
+                pb_v = rec_b.analysis.profile.slice_beats(b_entry.cue_in, b_entry.cue_in + old.beats)
+                tiv_sim = float(np.mean(tiv_beatwise_similarity(pa_v.chroma, pb_v.chroma)))
+                rhythm_align = strong_weak_beat_alignment_score(
+                    rec_a.analysis.profile, rec_b.analysis.profile, a_entry.cue_out, b_entry.cue_in, old.beats,
+                )
+                if tiv_sim < 0.68 or camelot < 0.72 or rhythm_align < 0.62:
+                    use_stems, stem_mode = True, "drum_swap"
+
         fx_in: EffectSpec | None = None
-        if style == "riser_drop_swap" and plan.master.creativity != "subtle" and old.beats >= 8:
+        if style == "riser_drop_swap" and creativity != "subtle" and old.beats >= 8:
             fx_in = EffectSpec(
                 kind="sub_drop",
                 at_beat=float(old.beats // 2),
@@ -2090,7 +2124,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             tempo_ramp=old.tempo_ramp, use_stems=use_stems, stem_mode=stem_mode,  # type: ignore[arg-type]
             fx_out=default_fx_for_style(style, old.beats, camelot),  # type: ignore[arg-type]
             fx_in=fx_in,
-            loop_a=loop_a, curves=curves,
+            loop_a=loop_a, loop_b=loop_b, curves=curves,
         )
 
     @app.post("/api/plan/transitions/{idx}/ab-test")
@@ -2143,12 +2177,15 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 return {"same_style": True, "style": rule_style, "style_title": title}
 
             variants: dict[str, TransitionSpec] = {}
+            b_scale = resolve_tempo_scale(entry_a.bpm, entry_b.bpm)
             for who, style, init in (("rule", rule_style, None), ("net", net_style, net_curves)):
+                stub = _style_variant(plan, idx, style, AutomationCurves.equal_power(33), camelot, base_dir=base_dir)
                 curves, _ = optimize_transition_ddsp(
                     rec_a.analysis.profile, rec_b.analysis.profile,
                     cue_out_a=entry_a.cue_out, cue_in_b=entry_b.cue_in, n_beats=tr.beats,
                     style=style, bpm_a=entry_a.bpm, bpm_b=entry_b.bpm, camelot_score=camelot,
                     steps=120, init_curves=init, should_cancel=job.should_cancel,
+                    loop_a=stub.loop_a, loop_b=stub.loop_b, stem_mode=stub.stem_mode, b_scale=b_scale,
                 )
                 variants[who] = _style_variant(plan, idx, style, curves, camelot, base_dir=base_dir)
             studio.jobs.update(job, progress=0.45, message=ab_test_step(1))

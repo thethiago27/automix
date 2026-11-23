@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from ..cancellation import CancelCheck, raise_if_cancelled
-from ..domain import AutomationCurves, BeatSpectralProfile, TransitionStyle
+from ..domain import AutomationCurves, BeatSpectralProfile, LoopSpec, TransitionStyle
 from .ddsp_mixer import (
     DecodedCurves,
     DifferentiableDJMixer,
@@ -39,6 +39,7 @@ def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
         raw[0, :, 5] = _logit(np.asarray(tmpl.eq_b_low) / 1.15)
         raw[0, :, 6] = _logit(np.asarray(tmpl.eq_b_mid) / 1.15)
         raw[0, :, 7] = _logit(np.asarray(tmpl.eq_b_high) / 1.15)
+        raw[0, :, 10:12] = -4.0
     elif style == "filter_sweep":
         # A varre HPF positivo saindo; B abre de LPF negativo para flat
         raw[0, :, 0] = _logit(np.clip(1.0 - u ** 1.4, 0.02, 0.98))
@@ -46,12 +47,20 @@ def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
         raw[0, :, 2:8] = 1.4  # EQ perto de 1.0
         raw[0, :, 8] = 0.85 * (u ** 1.3)       # HPF crescendo na faixa A
         raw[0, :, 9] = -0.65 * ((1.0 - u) ** 1.3)  # LPF abrindo na faixa B
-    elif style in ("echo_out", "vinyl_brake_cut", "backspin_cut"):
-        # Entrega mais rápida no último terço
+        raw[0, :, 10:12] = -4.0
+    elif style == "echo_out":
+        # Entrega mais rápida no último terço com cauda de eco pós-fader em A
         raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(12.0 * (u - 0.62))))
         raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-12.0 * (u - 0.52))))
         raw[0, :, 2:8] = 1.2
         raw[0, :, 10] = 2.0 * u - 0.5  # FX wet crescendo na saída de A
+        raw[0, :, 11] = -4.0
+    elif style in ("vinyl_brake_cut", "backspin_cut"):
+        # Fader A cai íngreme para ~0.0 exatamente em u = 0.50 (fim do freio/backspin!)
+        raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(28.0 * (u - 0.36))), eps=1e-4)
+        raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-24.0 * (u - 0.48))), eps=1e-4)
+        raw[0, :, 2:8] = 1.2
+        raw[0, :, 10:12] = -4.0
     elif style in ("drop_swap", "riser_drop_swap"):
         # Troca limpa e rápida exatamente no meio (u=0.5); riser_drop_swap adiciona HPF crescente em A
         raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(18.0 * (u - 0.52))))
@@ -60,6 +69,7 @@ def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
         raw[0, :, 5] = _logit(1.0 / (1.0 + np.exp(-24.0 * (u - 0.5))))
         raw[0, :, 3:5] = 1.2
         raw[0, :, 6:8] = 1.2
+        raw[0, :, 10:12] = -4.0
         if style == "riser_drop_swap":
             raw[0, :, 8] = 0.75 * (u ** 1.2)
             raw[0, :, 10] = 1.8 * u - 0.4
@@ -73,6 +83,7 @@ def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
         raw[0, :, 5] = _logit(swap / 1.15)
         raw[0, :, 3:5] = 1.2
         raw[0, :, 6:8] = 1.2
+        raw[0, :, 10:12] = -4.0
 
     return raw
 
@@ -120,6 +131,10 @@ def optimize_transition_ddsp(
     lr: float = 0.06,
     init_curves: AutomationCurves | None = None,
     should_cancel: CancelCheck | None = None,
+    loop_a: LoopSpec | None = None,
+    loop_b: LoopSpec | None = None,
+    stem_mode: str = "none",
+    b_scale: float = 1.0,
 ) -> tuple[AutomationCurves, dict[str, float]]:
     """Otimiza as curvas contínuas de mixagem via gradiente através do DifferentiableDJMixer.
 
@@ -131,6 +146,7 @@ def optimize_transition_ddsp(
         profile_a, profile_b, cue_out_a, cue_in_b, n_beats,
         bpm_a=bpm_a, bpm_b=bpm_b, camelot_score=camelot_score,
         n_points=n_points, device="cpu",
+        loop_a=loop_a, loop_b=loop_b, stem_mode=stem_mode, b_scale=b_scale,
     )
     mixer = DifferentiableDJMixer()
     loss_fn = PsychoacousticMixLoss(weights_for_style(style))
@@ -141,6 +157,7 @@ def optimize_transition_ddsp(
         "vinyl_brake_cut",
         "backspin_cut",
         "riser_drop_swap",
+        "loop_out_blend",
     )
 
     # Baseline equal-power para auditoria objetiva

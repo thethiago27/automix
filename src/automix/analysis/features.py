@@ -16,6 +16,7 @@ from ..dsp.stretch import ensure_stereo
 from .beats import detect_beats_and_downbeats
 from .stems import separate_stems
 from .structure import (
+    detect_all_drops,
     detect_events,
     find_cue_candidates,
     find_highlights,
@@ -292,10 +293,13 @@ def analyze_track(
     true_peak = measure_true_peak_db(stereo, sr)
 
     hits, risers, drop = detect_events(profile)
-    sections = segment_structure(profile, grid, drop_beat=drop)
+    drops = detect_all_drops(profile, grid)
+    if drop is None and drops:
+        drop = drops[0]
+    sections = segment_structure(profile, grid, drop_beat=drop, drops=drops)
     cue_in, cue_out = find_cue_candidates(profile, sections, grid)
     loop_cands = find_loop_candidates(profile, sections, grid)
-    highlights = find_highlights(profile, sections, grid, drop_beat=drop)
+    highlights = find_highlights(profile, sections, grid, drop_beat=drop, drops=drops)
     emb = compute_timbre_embedding(profile)
 
     return TrackAnalysis(

@@ -6,6 +6,7 @@ import SwiftUI
 /// `NavigationSplitView` + toolbar unificada + avisos/toasts + dock de transporte DJ persistente.
 public struct MainWindowView: View {
     @Bindable private var store: StudioStore
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var showCreateMixSheet = false
     @State private var showBackendLogs = false
@@ -40,40 +41,16 @@ public struct MainWindowView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            NavigationSplitView {
-                sidebarContent
-                    .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
-            } detail: {
-                ZStack {
-                    Color.studioBase.ignoresSafeArea()
-
-                    VStack(spacing: 0) {
-                        if !store.missingFiles.isEmpty {
-                            missingFilesBanner
-                        }
-                        if let err = store.errorMessage, store.backendConnected {
-                            errorBanner(err)
-                        }
-
-                        detailRouter
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-
-                    if !store.toasts.isEmpty {
-                        toastOverlay
-                    }
-
-                    if !store.backendConnected && (store.isHydrating || store.backendManager.isStarting || store.backendManager.lastError != nil || store.errorMessage != nil) {
-                        backendStartupOverlay
-                    }
-                }
-            }
-            .navigationTitle(store.windowTitle)
-
-            TransportDockView(store: store)
+        NavigationSplitView {
+            sidebarContent
+                .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 260)
+        } detail: {
+            detailColumn
         }
-        .background(Color.studioBase)
+        // HIG (Toolbars › Titles): título curto da área atual, nunca o nome do app.
+        // O projeto ativo aparece no subtítulo e no menu de projeto, à esquerda da toolbar.
+        .navigationTitle(store.tab.sidebarTitle)
+        .navigationSubtitle(store.project?.name ?? "")
         .toolbar {
             toolbarItems
         }
@@ -102,6 +79,42 @@ public struct MainWindowView: View {
         }
     }
 
+    // MARK: - Detalhe
+
+    /// Coluna de conteúdo. O dock de transporte flutua em vidro sobre ela (camada funcional),
+    /// deixando a sidebar flutuante ocupar a altura inteira da janela.
+    private var detailColumn: some View {
+        ZStack {
+            Color.studioBase.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                if !store.missingFiles.isEmpty {
+                    missingFilesBanner
+                }
+                if let err = store.errorMessage, store.backendConnected {
+                    errorBanner(err)
+                }
+
+                detailRouter
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .studioScrollEdgeEffect()
+            }
+
+            if !store.toasts.isEmpty {
+                toastOverlay
+            }
+
+            if !store.backendConnected && (store.isHydrating || store.backendManager.isStarting || store.backendManager.lastError != nil || store.errorMessage != nil) {
+                backendStartupOverlay
+            }
+        }
+        .studioBottomBar {
+            TransportDockView(store: store)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
+        }
+    }
+
     // MARK: - Sidebar
 
     private var sidebarContent: some View {
@@ -121,102 +134,89 @@ public struct MainWindowView: View {
             }
         }
         .listStyle(.sidebar)
+        .studioScrollEdgeEffect()
         .safeAreaInset(edge: .bottom) {
             sidebarFooter
         }
     }
 
+    /// Linha nativa da sidebar: o sistema cuida do tamanho (Ajustes › Geral), da seleção e da
+    /// cor dos ícones, que seguem a cor de destaque escolhida pela pessoa no macOS (HIG › Sidebars).
     private func sidebarRow(for tab: StudioTab) -> some View {
-        HStack(spacing: 8) {
+        Label {
+            HStack(spacing: 6) {
+                Text(tab.sidebarTitle)
+                Spacer(minLength: 4)
+                sidebarStatus(for: tab)
+            }
+        } icon: {
             Image(systemName: tab.sidebarIcon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(store.tab == tab ? Color.studioAccent : Color.studioMuted)
-                .frame(width: 18)
-
-            Text(tab.sidebarTitle)
-                .font(.system(size: 13, weight: store.tab == tab ? .semibold : .regular))
-                .foregroundStyle(Color.studioFG)
-
-            Spacer(minLength: 4)
-
-            sidebarBadge(for: tab)
         }
-        .padding(.vertical, 2)
+        .badge(sidebarCount(for: tab))
     }
 
-    @ViewBuilder
-    private func sidebarBadge(for tab: StudioTab) -> some View {
+    /// Contagem neutra exibida como badge do sistema (0 oculta o badge).
+    private func sidebarCount(for tab: StudioTab) -> Int {
         switch tab {
         case .library:
-            if store.tracks.count > 0 {
-                HStack(spacing: 4) {
-                    if store.tracks.count >= 2 {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(Color.studioOK)
-                    }
-                    BadgePill("\(store.tracks.count)", color: store.tab == .library ? .studioAccent : .studioMuted)
-                }
-            }
+            return store.tracks.count
         case .mix:
-            if let plan = store.plan {
-                HStack(spacing: 4) {
-                    if issueAlertCount > 0 {
-                        let critical = (store.audit?.criticalCount ?? 0) > 0
-                        BadgePill(
-                            "\(issueAlertCount)",
-                            color: critical ? .studioBad : .studioWarn,
-                            icon: "exclamationmark.triangle.fill"
-                        )
-                    }
-                    BadgePill("\(plan.transitions.count)", color: store.tab == .mix ? .studioAccent : .studioMuted)
-                }
-            }
-        case .export:
-            if store.lastRender != nil {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.studioOK)
-            }
+            return store.plan?.transitions.count ?? 0
         case .trainer:
-            if store.isTraining {
-                ProgressView()
-                    .controlSize(.mini)
-            } else if !store.models.isEmpty {
-                BadgePill("\(store.models.count)", color: .studioFX)
+            return store.isTraining ? 0 : store.models.count
+        default:
+            return 0
+        }
+    }
+
+    /// Indicadores de estado. Cor fixa só quando ela carrega significado (aviso, concluído).
+    @ViewBuilder
+    private func sidebarStatus(for tab: StudioTab) -> some View {
+        switch tab {
+        case .mix where store.plan != nil && issueAlertCount > 0:
+            let critical = (store.audit?.criticalCount ?? 0) > 0
+            HStack(spacing: 2) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text("\(issueAlertCount)")
+                    .monospacedDigit()
             }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(critical ? Color.studioBad : Color.studioWarn)
+            .help(issueAlertCount == 1 ? "1 ponto de atenção no mix" : "\(issueAlertCount) pontos de atenção no mix")
+            .accessibilityLabel(issueAlertCount == 1 ? "1 ponto de atenção" : "\(issueAlertCount) pontos de atenção")
+        case .export where store.lastRender != nil:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(Color.studioOK)
+                .help("Mix já exportado")
+        case .trainer where store.isTraining:
+            ProgressView()
+                .controlSize(.mini)
+                .help("Treinando modelo…")
         default:
             EmptyView()
         }
     }
 
     private var sidebarFooter: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Divider().overlay(Color.studioLine)
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(store.backendConnected ? Color.studioOK : Color.studioWarn)
-                    .frame(width: 7, height: 7)
-                Text(store.backendConnected ? "Motor conectado" : "Conectando…")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
-                Spacer()
-                if let dev = store.health?.device {
-                    Text(dev.uppercased())
-                        .studioMono(size: 10, weight: .bold)
-                        .foregroundStyle(dev.lowercased() == "mps" ? Color.studioOK : Color.studioSubtle)
-                }
-            }
-            if let project = store.project {
-                Text(project.name)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.studioSubtle)
-                    .lineLimit(1)
+        HStack(spacing: 6) {
+            Circle()
+                .fill(store.backendConnected ? Color.studioOK : Color.studioWarn)
+                .frame(width: 7, height: 7)
+            Text(store.backendConnected ? "Motor conectado" : "Conectando…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            if let health = store.health {
+                let deviceName = health.device.uppercased()
+                Text(deviceName)
+                    .studioNumericFont(.caption2, weight: .semibold)
+                    .foregroundStyle(deviceName == "MPS" ? AnyShapeStyle(Color.studioOK) : AnyShapeStyle(.secondary))
+                    .help("Dispositivo de processamento: \(deviceName) · FFmpeg: \(health.hasFfmpeg ? "disponível" : "ausente")")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.studioPanel.opacity(0.65))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     // MARK: - Detail Router
@@ -289,18 +289,8 @@ public struct MainWindowView: View {
                     store.projectsOpen = true
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder.badge.gearshape")
-                        .foregroundStyle(Color.studioAccent)
-                    Text(store.project?.name ?? "Projeto")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundStyle(Color.studioMuted)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                Label(store.project?.name ?? "Projeto", systemImage: "folder")
+                    .labelStyle(.titleAndIcon)
             } primaryAction: {
                 store.projectsStartCreating = false
                 store.projectsOpen = true
@@ -308,60 +298,54 @@ public struct MainWindowView: View {
             .help("Trocar ou gerenciar projetos")
         }
 
-        ToolbarItemGroup(placement: .primaryAction) {
-            if let job = store.activeJob {
+        // Centro: progresso da tarefa em andamento (o sistema desenha a cápsula de vidro).
+        if let job = store.activeJob {
+            ToolbarItem(placement: .status) {
                 activeJobPill(job)
             }
+        }
 
+        // Trailing: ação secundária, espaço fixo e a única ação proeminente (HIG › Toolbars).
+        // "mix.yaml" e o dispositivo de processamento saíram da toolbar: o primeiro está no
+        // menu Arquivo (⌘O/⌘S) e em Ferramentas, o segundo no rodapé da sidebar.
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                store.reviewOpen = true
+            } label: {
+                Label {
+                    Text("Revisar com IA")
+                } icon: {
+                    Image(systemName: "checkmark.shield")
+                        .overlay(alignment: .topTrailing) {
+                            if store.pendingReview != nil {
+                                Circle()
+                                    .fill(Color.studioWarn)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
+                }
+                .labelStyle(.titleAndIcon)
+            }
+            .disabled(store.plan == nil)
+            .help(store.pendingReview != nil ? "Há uma revisão da IA aguardando sua decisão (⇧⌘R)" : "Revisar o mix atual com IA (⇧⌘R)")
+        }
+
+        if #available(macOS 26.0, *) {
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+        }
+
+        ToolbarItem(placement: .primaryAction) {
             Button {
                 showCreateMixSheet = true
             } label: {
                 Label("Criar Mix", systemImage: "sparkles")
+                    .labelStyle(.titleAndIcon)
             }
-            .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
+            .studioProminentToolbarStyle()
+            .tint(Color.studioAccent)
             .disabled(store.tracks.count < 2 || store.isBusy)
             .help(store.tracks.count < 2 ? "Adicione pelo menos 2 músicas para criar um mix" : "Gerar mix automático (⇧⌘N)")
-
-            Button {
-                store.reviewOpen = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "checkmark.shield")
-                        .foregroundStyle(Color.studioFX)
-                    Text("Revisar com IA")
-                    if store.pendingReview != nil {
-                        Circle()
-                            .fill(Color.studioWarn)
-                            .frame(width: 7, height: 7)
-                    }
-                }
-            }
-            .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
-            .disabled(store.plan == nil)
-            .help(store.pendingReview != nil ? "Há uma revisão da IA aguardando sua decisão" : "Revisar o mix atual com IA")
-
-            Menu {
-                Button("Abrir mix.yaml… (⌘O)") {
-                    Task { await store.pickAndLoadPlan() }
-                }
-                Button("Salvar mix.yaml… (⌘S)") {
-                    Task { await store.pickAndSavePlan() }
-                }
-                .disabled(store.plan == nil)
-            } label: {
-                Label("YAML", systemImage: "doc.text")
-            }
-            .help("Abrir ou salvar roteiro mix.yaml")
-
-            if let health = store.health {
-                let deviceName = health.device.uppercased()
-                BadgePill(
-                    deviceName,
-                    color: deviceName == "MPS" ? .studioOK : .studioMuted,
-                    icon: "cpu"
-                )
-                .help("Dispositivo de processamento: \(deviceName) · FFmpeg: \(health.hasFfmpeg ? "disponível" : "ausente")")
-            }
         }
     }
 
@@ -382,13 +366,13 @@ public struct MainWindowView: View {
             }
 
             Text(job.message.isEmpty ? "Processando…" : job.message)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.caption.weight(.medium))
                 .foregroundStyle(Color.studioFG)
                 .lineLimit(1)
                 .frame(maxWidth: 190, alignment: .leading)
 
             Text("\(Int((job.progress * 100).rounded()))%")
-                .studioMono(size: 11, weight: .semibold)
+                .studioNumericFont(.caption, weight: .semibold)
                 .foregroundStyle(Color.studioAccent)
 
             if job.isActive {
@@ -396,21 +380,16 @@ public struct MainWindowView: View {
                     Task { await store.cancelActiveJob() }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .disabled(job.cancelRequested == true)
                 .help(job.cancelRequested == true ? "Cancelando…" : "Cancelar tarefa")
+                .accessibilityLabel("Cancelar tarefa")
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(
-            Capsule()
-                .fill(Color.studioRaised)
-                .overlay(Capsule().strokeBorder(Color.studioLineStrong, lineWidth: 1))
-        )
+        .padding(.horizontal, 6)
         .help(job.logs.last ?? job.message)
     }
 
@@ -428,7 +407,7 @@ public struct MainWindowView: View {
                     ? "1 arquivo deste projeto não foi encontrado no disco: \(names)"
                     : "\(store.missingFiles.count) arquivos deste projeto não foram encontrados no disco: \(names)\(suffix)"
             )
-            .font(.system(size: 12, weight: .medium))
+            .font(.subheadline.weight(.medium))
             .foregroundStyle(Color.studioWarn)
             .lineLimit(1)
 
@@ -438,11 +417,12 @@ public struct MainWindowView: View {
                 Task { await store.dismissMissingFiles() }
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(Color.studioWarn)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .help("Fechar aviso")
+            .accessibilityLabel("Fechar aviso")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -457,7 +437,7 @@ public struct MainWindowView: View {
             Image(systemName: "exclamationmark.octagon.fill")
                 .foregroundStyle(Color.studioBad)
             Text(message)
-                .font(.system(size: 12, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(Color.studioFG)
                 .lineLimit(2)
             Spacer()
@@ -465,10 +445,12 @@ public struct MainWindowView: View {
                 store.clearError()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.caption.weight(.bold))
                     .foregroundStyle(Color.studioMuted)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
+            .help("Fechar erro")
+            .accessibilityLabel("Fechar erro")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -483,12 +465,12 @@ public struct MainWindowView: View {
             ForEach(store.toasts) { toast in
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: toast.kind == .err ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.subheadline)
                         .foregroundStyle(toast.kind == .err ? Color.studioBad : Color.studioOK)
                         .padding(.top, 1)
 
                     Text(toast.message)
-                        .font(.system(size: 12.5))
+                        .font(.subheadline)
                         .foregroundStyle(Color.studioFG)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -498,19 +480,16 @@ public struct MainWindowView: View {
                         store.dismissToast(id: toast.id)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(Color.studioMuted)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Dispensar notificação")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .frame(width: 340, alignment: .leading)
-                .studioCard(
-                    cornerRadius: 10,
-                    borderColor: toast.kind == .err ? Color.studioBad.opacity(0.45) : Color.studioLineStrong
-                )
-                .shadow(color: .black.opacity(0.55), radius: 14, x: 0, y: 6)
+                .studioGlass(cornerRadius: 14)
             }
         }
         .padding(16)
@@ -520,12 +499,13 @@ public struct MainWindowView: View {
 
     private var backendStartupOverlay: some View {
         ZStack {
-            Color.black.opacity(0.68).ignoresSafeArea()
+            Color.black.opacity(colorScheme == .dark ? 0.62 : 0.24)
+                .ignoresSafeArea()
 
             VStack(spacing: 16) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.studioWell)
+                        .fill(Color.studioRaised)
                         .frame(width: 56, height: 56)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -533,7 +513,7 @@ public struct MainWindowView: View {
                         )
                     if store.backendManager.lastError != nil || (!store.isHydrating && !store.backendManager.isStarting && store.errorMessage != nil) {
                         Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 24))
+                            .font(.title2)
                             .foregroundStyle(Color.studioWarn)
                     } else {
                         ProgressView()
@@ -547,18 +527,18 @@ public struct MainWindowView: View {
                             ? "Não foi possível conectar ao motor AutoMix"
                             : "Iniciando AutoMix Studio…"
                     )
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
 
                     if let err = store.backendManager.lastError ?? store.errorMessage {
                         Text(err)
-                            .font(.system(size: 12))
+                            .font(.subheadline)
                             .foregroundStyle(Color.studioBad)
                             .multilineTextAlignment(.center)
                             .textSelection(.enabled)
                     } else {
                         Text("Preparando servidor Python local, análise musical e engine de áudio.")
-                            .font(.system(size: 12.5))
+                            .font(.subheadline)
                             .foregroundStyle(Color.studioMuted)
                             .multilineTextAlignment(.center)
                     }
@@ -568,16 +548,17 @@ public struct MainWindowView: View {
                     DisclosureGroup("Logs do servidor (\(store.backendManager.logs.count))", isExpanded: $showBackendLogs) {
                         ScrollView {
                             Text(store.backendManager.logs.suffix(40).joined(separator: "\n"))
-                                .studioMono(size: 10.5)
-                                .foregroundStyle(Color.studioMuted)
+                                .studioNumericFont(.caption2)
+                                .foregroundStyle(Color.studioWellMuted)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
+                        .studioScrollEdgeEffect()
                         .frame(height: 120)
                         .padding(8)
                         .studioWell()
                     }
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
                 }
 
@@ -585,14 +566,16 @@ public struct MainWindowView: View {
                     Button {
                         Task { await store.bootstrap() }
                     } label: {
-                        Label("Tentar Novamente", systemImage: "arrow.clockwise")
+                        ProminentAccentLabel("Tentar Novamente", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(Color.studioAccent)
                 }
             }
             .padding(24)
             .frame(maxWidth: 460)
-            .studioPanel(cornerRadius: 16, borderColor: Color.studioLineStrong)
+            .studioGlass(cornerRadius: 22)
         }
     }
 
@@ -674,5 +657,31 @@ public struct MainWindowView: View {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+    }
+}
+
+private struct ProminentAccentLabel: View {
+    let title: String
+    let systemImage: String
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    init(_ title: String, systemImage: String) {
+        self.title = title
+        self.systemImage = systemImage
+    }
+
+    var body: some View {
+        Label(title, systemImage: systemImage)
+            .labelStyle(.titleAndIcon)
+            .foregroundStyle(foregroundColor)
+    }
+
+    private var foregroundColor: Color {
+        if isEnabled && controlActiveState != .inactive {
+            return .studioAccentFG
+        }
+        return isEnabled ? .primary : .secondary
     }
 }

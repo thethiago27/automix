@@ -55,18 +55,89 @@ def foote_novelty(ssm: np.ndarray, half_width: int = 8) -> np.ndarray:
     return nov / m if m > 1e-8 else nov
 
 
+def _score_drop_candidates(
+    profile: BeatSpectralProfile,
+    grid: BeatGrid | None = None,
+) -> np.ndarray:
+    """Pontua cada batida da faixa inteira como candidata a `drop` (RMS + aparição brusca de sub-grave)."""
+    n = len(profile)
+    scores = np.zeros(n, dtype=np.float64)
+    if n < 24:
+        return scores
+
+    rms = profile.rms.astype(np.float64)
+    low_lin = 10.0 ** (np.clip(profile.low_db, -80.0, 0.0) / 20.0)
+    p85_rms = float(np.percentile(rms, 85)) + 1e-8
+    p90_low = float(np.percentile(low_lin, 90)) + 1e-8
+    bpb = max(1, grid.beats_per_bar) if grid is not None else 4
+    phase = grid.downbeat_phase if grid is not None else 0
+
+    for b in range(8, n - 8):
+        prev_rms = float(np.mean(rms[b - 8 : b])) + 1e-8
+        post_rms = float(np.mean(rms[b : b + 8]))
+        rms_ratio = post_rms / prev_rms
+
+        prev_low = float(np.mean(low_lin[b - 8 : b])) + 1e-8
+        post_low = float(np.mean(low_lin[b : b + 8]))
+        low_ratio = post_low / prev_low
+
+        imm_prev_low = float(np.mean(low_lin[b - 4 : b])) + 1e-8
+        imm_post_low = float(np.mean(low_lin[b : b + 4]))
+        sharp_low_ratio = imm_post_low / imm_prev_low
+        low_db_jump = float(np.mean(profile.low_db[b : b + 4])) - float(np.mean(profile.low_db[b - 4 : b]))
+
+        if post_rms < 0.55 * p85_rms and post_low < 0.45 * p90_low:
+            continue
+        if rms_ratio < 1.12 and low_db_jump < 4.0:
+            continue
+
+        score = (
+            0.45 * min(3.5, rms_ratio)
+            + 0.35 * min(3.5, low_ratio)
+            + 0.20 * min(3.5, sharp_low_ratio)
+        )
+        if grid is not None and (b - phase) % bpb == 0:
+            score += 0.03
+        if score >= 1.20:
+            scores[b] = score
+    return scores
+
+
+def detect_all_drops(
+    profile: BeatSpectralProfile,
+    grid: BeatGrid | None = None,
+    min_separation: int = 16,
+) -> tuple[int, ...]:
+    """Detecta TODOS os drops significativos ao longo de toda a faixa (TimeCues / Raveform)."""
+    n = len(profile)
+    if n < 24:
+        return ()
+    scores = _score_drop_candidates(profile, grid=grid)
+    ranked = sorted(
+        (b for b in range(8, n - 8) if scores[b] > 0.0),
+        key=lambda b: (-scores[b], b),
+    )
+    chosen: list[int] = []
+    for b in ranked:
+        if all(abs(b - prev) >= min_separation for prev in chosen):
+            chosen.append(b)
+    return tuple(sorted(chosen))
+
+
 def detect_events(
     profile: BeatSpectralProfile,
     rise: float = 1.12,
     peak_factor: float = 1.15,
     riser_brightness: float = 1.05,
 ) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...], int | None]:
-    """Detecta impactos (`hits`), subidas (`risers`) e o `drop` principal (evolução do `reelbeat`)."""
+    """Detecta impactos (`hits`), subidas Gestalt 4-16b (`risers`) e o `drop` principal em toda a faixa."""
     n = len(profile)
     rms = profile.rms
     peak = profile.peak
     cent = profile.centroid
-    low_lin = 10.0 ** (profile.low_db / 20.0)
+    flat = profile.flatness
+    high_db = profile.high_db
+    low_lin = 10.0 ** (np.clip(profile.low_db, -80.0, 0.0) / 20.0)
 
     hits: list[int] = []
     for b in range(3, n - 2):
@@ -88,41 +159,65 @@ def detect_events(
         else:
             clean.append(h)
 
-    # Subidas (risers): aumento de brilho ou flatness nos 4-8 batimentos antes de um impacto
+    # Subidas (risers) de 4 a 16 batidas usando tríade Gestalt (Biliousis & Dahl 2026) + corte de grave
     risers: list[tuple[int, int]] = []
     for h in clean:
         if h < 8:
             continue
-        ref_cent = float(np.median(cent[max(0, h - 16) : h - 4]))
-        win_cent = cent[h - 4 : h]
-        bright_count = int(np.sum(win_cent > riser_brightness * ref_cent)) if ref_cent > 0 else 0
-        # Alternativa: queda momentânea de grave seguida de explosão (típico de build-up eletrônico)
+        lo = max(0, h - 16)
+        if lo >= 4:
+            base_lo, base_hi = max(0, lo - 8), lo
+        else:
+            base_lo, base_hi = 0, max(1, h - 4)
+
+        ref_cent = float(np.median(cent[base_lo:base_hi]))
+        ref_flat = float(np.median(flat[base_lo:base_hi]))
+        ref_high = float(np.median(high_db[base_lo:base_hi]))
+        ref_peak = float(np.median(peak[base_lo:base_hi]))
+        ref_low = float(np.median(low_lin[base_lo:base_hi]))
+
+        ref_cent_4 = float(np.median(cent[max(0, h - 16) : h - 4]))
+        bright_count = int(np.sum(cent[h - 4 : h] > riser_brightness * ref_cent_4)) if ref_cent_4 > 0 else 0
         pre_low = float(np.mean(low_lin[h - 4 : h]))
         post_low = float(np.mean(low_lin[h : min(n, h + 4)]))
         bass_drop = pre_low > 1e-8 and (post_low / pre_low) >= 1.35
-        if bright_count >= 3 or bass_drop:
-            risers.append((h - 4, h))
 
-    # Drop principal: maior salto combinado de RMS + sub-grave na primeira metade da música
-    drop: int | None = None
-    if n >= 24:
-        best_score = 0.0
-        limit = max(12, min(n - 8, int(n * 0.55)))
-        for b in range(8, limit):
-            prev_rms = float(np.mean(rms[b - 8 : b])) + 1e-8
-            post_rms = float(np.mean(rms[b : b + 8]))
-            rms_ratio = post_rms / prev_rms
+        span_len = h - lo
+        g = np.zeros(span_len, dtype=np.float64)
+        for idx, t in enumerate(range(lo, h)):
+            c_sc = min(1.0, max(0.0, (float(cent[t]) / max(1e-6, ref_cent) - 1.0) / 0.35)) if ref_cent > 0 else 0.0
+            f_sc = max(
+                min(1.0, max(0.0, (float(flat[t]) / max(1e-6, ref_flat) - 1.0) / 0.40)) if ref_flat > 0 else 0.0,
+                min(1.0, max(0.0, (float(high_db[t]) - ref_high) / 6.0)),
+            )
+            p_sc = min(1.0, max(0.0, (float(peak[t]) / max(1e-6, ref_peak) - 1.0) / 0.35)) if ref_peak > 0 else 0.0
+            l_sc = min(1.0, max(0.0, (1.0 - float(low_lin[t]) / max(1e-6, ref_low)) / 0.35)) if ref_low > 0 else 0.0
+            g[idx] = 0.35 * c_sc + 0.25 * f_sc + 0.20 * p_sc + 0.20 * l_sc
 
-            prev_low = float(np.mean(low_lin[b - 8 : b])) + 1e-8
-            post_low = float(np.mean(low_lin[b : b + 8]))
-            low_ratio = post_low / prev_low
+        tail_gestalt = float(np.mean(g[-4:])) >= 0.20
+        if not (tail_gestalt or bright_count >= 3 or bass_drop):
+            continue
 
-            score = 0.6 * rms_ratio + 0.4 * min(3.0, low_ratio)
-            if score > best_score:
-                best_score = score
-                drop = b
-        if best_score < 1.18:
-            drop = None
+        start = h - 4
+        for t in range(h - 5, lo - 1, -1):
+            idx = t - lo
+            active = (
+                g[idx] >= 0.14
+                or (ref_cent > 0 and float(cent[t]) > riser_brightness * ref_cent)
+                or (ref_flat > 0 and float(flat[t]) > 1.15 * ref_flat)
+                or (ref_peak > 0 and float(peak[t]) > 1.10 * ref_peak)
+                or (ref_low > 0 and float(low_lin[t]) < 0.78 * ref_low)
+            )
+            if active:
+                start = t
+            else:
+                break
+        risers.append((int(start), int(h)))
+
+    # Drop principal: maior salto combinado em QUALQUER parte da faixa (sem trava de 55%)
+    drop_scores = _score_drop_candidates(profile)
+    all_drops = detect_all_drops(profile)
+    drop: int | None = max(all_drops, key=lambda b: (drop_scores[b], -b)) if all_drops else None
 
     return tuple(clean), tuple(risers), drop
 
@@ -144,50 +239,97 @@ def _pick_novelty_peaks(novelty: np.ndarray, min_distance: int = 8, threshold: f
     return peaks
 
 
+def _rbf_ssm(features: np.ndarray) -> np.ndarray:
+    """SSM por núcleo Gaussiano RBF sobre vetores de dinâmica/bandas (Vande Veire & De Bie 2018)."""
+    x = np.asarray(features, dtype=np.float64)
+    diff = x[:, None, :] - x[None, :, :]
+    d2 = np.sum(diff * diff, axis=-1)
+    nz = d2[d2 > 1e-12]
+    sigma2 = max(0.05, float(np.median(nz))) if len(nz) else 1.0
+    return np.exp(-d2 / (2.0 * sigma2))
+
+
 def segment_structure(
     profile: BeatSpectralProfile,
     grid: BeatGrid,
     drop_beat: int | None = None,
+    drops: tuple[int, ...] | None = None,
 ) -> tuple[Section, ...]:
-    """Segmenta a música em seções funcionais alinhadas a compassos usando SSM + Foote multi-escala."""
+    """Segmenta a música em seções funcionais usando SSM geométrica (RMS × MFCC) e fraseamento de 4/8 compassos."""
     n = len(profile)
     if n < 8:
         e = float(np.mean(profile.energy_normalized())) if n else 0.0
         return (Section(0, max(1, n), "verse", e),)
 
-    # Matriz de características combinando timbre (MFCC) + harmonia (chroma) + dinâmica
+    bpb = max(1, grid.beats_per_bar)
+    e_norm = profile.energy_normalized()
+    low_n = np.clip((profile.low_db + 60.0) / 60.0, 0.0, 1.0)
+    mid_n = np.clip((profile.mid_db + 60.0) / 60.0, 0.0, 1.0)
+    high_n = np.clip((profile.high_db + 60.0) / 60.0, 0.0, 1.0)
+
+    rms_feats = np.stack([e_norm, low_n, mid_n, high_n], axis=1)
+    ssm_rms = _rbf_ssm(rms_feats)
+
     mfcc_t = profile.mfcc.T
-    mfcc_std = np.std(mfcc_t, axis=0, keepdims=True) + 1e-6
-    mfcc_z = (mfcc_t - np.mean(mfcc_t, axis=0, keepdims=True)) / mfcc_std
-    feat = np.concatenate([profile.to_feature_matrix(), 0.35 * mfcc_z], axis=1)
+    if float(np.std(mfcc_t)) > 1e-6:
+        mfcc_std = np.std(mfcc_t, axis=0, keepdims=True) + 1e-6
+        mfcc_z = (mfcc_t - np.mean(mfcc_t, axis=0, keepdims=True)) / mfcc_std
+        ssm_mfcc = self_similarity_matrix(np.concatenate([profile.to_feature_matrix()[:, 9:], 0.45 * mfcc_z], axis=1))
+    else:
+        ssm_mfcc = self_similarity_matrix(profile.to_feature_matrix())
 
-    ssm = self_similarity_matrix(feat)
-    nov_short = foote_novelty(ssm, half_width=8)
-    nov_long = foote_novelty(ssm, half_width=16)
-    novelty = 0.45 * nov_short + 0.55 * nov_long
+    hw_4bar = bpb * 2 if n < 128 else bpb * 4
+    hw_8bar = bpb * 4 if n < 128 else bpb * 8
 
-    raw_peaks = _pick_novelty_peaks(novelty, min_distance=max(8, grid.beats_per_bar * 2), threshold=0.22)
-    # Alinha fronteiras aos downbeats (compassos) e adiciona o drop se existir
+    def _geom_nov(hw: int) -> np.ndarray:
+        nr = foote_novelty(ssm_rms, half_width=hw)
+        nm = foote_novelty(ssm_mfcc, half_width=hw)
+        if float(np.max(nr)) > 1e-8 and float(np.max(nm)) > 1e-8:
+            g = np.sqrt(np.maximum(0.0, nr) * np.maximum(0.0, nm))
+            mg = float(np.max(g))
+            return g / mg if mg > 1e-8 else g
+        return nr if float(np.max(nr)) >= float(np.max(nm)) else nm
+
+    nov_4 = _geom_nov(hw_4bar)
+    nov_8 = _geom_nov(hw_8bar)
+    novelty = 0.45 * nov_4 + 0.55 * nov_8
+    max_nov = float(np.max(novelty))
+    if max_nov > 1e-8:
+        novelty = novelty / max_nov
+
+    raw_peaks = _pick_novelty_peaks(novelty, min_distance=max(8, bpb * 2), threshold=0.22)
+
+    # Alinhamento à frase de 4 compassos dentro de ±1 compasso, preservando inícios irregulares agudos (EDM-CUE)
     snapped = {0, n}
     for p in raw_peaks:
-        b = grid.snap_to_bar(p)
+        b_bar = grid.snap_to_bar(p)
+        b_phrase = grid.snap_to_phrase(p, phrase_bars=4)
+        if abs(b_bar - b_phrase) <= bpb:
+            is_sharp_irregular = b_bar != b_phrase and float(novelty[b_bar]) >= 0.72 and float(novelty[b_phrase]) < 0.25
+            b = b_bar if is_sharp_irregular else b_phrase
+        else:
+            b = b_bar
         if 4 <= b <= n - 4:
             snapped.add(b)
+
+    all_drops = drops if drops is not None else detect_all_drops(profile, grid)
+    drop_anchors = set(all_drops)
     if drop_beat is not None:
-        db = grid.snap_to_bar(drop_beat)
+        drop_anchors.add(drop_beat)
+    for d in drop_anchors:
+        db = grid.snap_to_bar(d)
         if 4 <= db <= n - 4:
             snapped.add(db)
 
     bounds = sorted(snapped)
     # Funde seções muito curtas (< 2 compassos) com a vizinha
-    min_sec = grid.beats_per_bar * 2
+    min_sec = bpb * 2
     merged = [bounds[0]]
     for b in bounds[1:-1]:
         if b - merged[-1] >= min_sec and (bounds[-1] - b) >= min_sec:
             merged.append(b)
     merged.append(bounds[-1])
 
-    e_norm = profile.energy_normalized()
     low_lin = 10.0 ** (profile.low_db / 20.0)
     low_norm = low_lin / (float(np.percentile(low_lin, 90)) + 1e-8)
     global_e = float(np.mean(e_norm))
@@ -200,13 +342,14 @@ def segment_structure(
         seg_low = float(np.mean(low_norm[s0:s1]))
         seg_slope = float(e_norm[s1 - 1] - e_norm[s0]) if (s1 - s0) >= 4 else 0.0
         next_e = float(np.mean(e_norm[merged[i + 1] : merged[i + 2]])) if i + 1 < n_secs else seg_e
+        has_drop = any(s0 <= d < s1 for d in drop_anchors)
 
         label: SectionLabel
         if i == 0 and (seg_e < global_e * 0.95 or s1 <= min(64, int(n * 0.25))):
             label = "intro"
         elif i == n_secs - 1 and (seg_e < global_e * 0.95 or (n - s0) <= min(64, int(n * 0.25))):
             label = "outro"
-        elif drop_beat is not None and s0 <= drop_beat < s1:
+        elif has_drop and seg_e >= global_e * 0.90:
             label = "drop"
         elif seg_e >= global_e * 1.08 and seg_low >= 0.72:
             label = "drop"
@@ -328,41 +471,156 @@ def find_cue_candidates(
     return tuple(cue_in), tuple(cue_out)
 
 
+def strong_weak_beat_alignment_score(
+    profile_a: BeatSpectralProfile,
+    profile_b: BeatSpectralProfile,
+    cue_out_a: int,
+    cue_in_b: int,
+    n_beats: int,
+) -> float:
+    """Correlação cruzada [0, 1] de potência grave+média (<1500 Hz) entre batidas (Ishizaki 2009)."""
+    if n_beats <= 0 or len(profile_a) == 0 or len(profile_b) == 0:
+        return 0.0
+    pa = profile_a.slice_beats(cue_out_a - n_beats, cue_out_a)
+    pb = profile_b.slice_beats(cue_in_b, cue_in_b + n_beats)
+
+    pow_a = (
+        10.0 ** (np.clip(pa.low_db, -80.0, 0.0) / 20.0)
+        + 0.5 * 10.0 ** (np.clip(pa.mid_db, -80.0, 0.0) / 20.0)
+    ) ** 2
+    pow_b = (
+        10.0 ** (np.clip(pb.low_db, -80.0, 0.0) / 20.0)
+        + 0.5 * 10.0 ** (np.clip(pb.mid_db, -80.0, 0.0) / 20.0)
+    ) ** 2
+
+    da = pow_a.astype(np.float64) - float(np.mean(pow_a))
+    db = pow_b.astype(np.float64) - float(np.mean(pow_b))
+    na = float(np.linalg.norm(da))
+    nb = float(np.linalg.norm(db))
+    if na <= 1e-8 and nb <= 1e-8:
+        return 1.0
+    if na <= 1e-8 or nb <= 1e-8:
+        return 0.5
+    r = float(np.dot(da, db) / (na * nb))
+    return float(np.clip(0.5 * (r + 1.0), 0.0, 1.0))
+
+
+def vocal_boundary_cleanliness(
+    profile: BeatSpectralProfile,
+    start_beat: int,
+    length_beats: int,
+) -> float:
+    """Avalia quão livres de vocal e saltos bruscos estão as bordas `[start_beat, start_beat + length_beats - 1]`."""
+    n = len(profile)
+    end_beat = start_beat + length_beats - 1
+    if n == 0 or length_beats <= 0 or start_beat < 0 or end_beat >= n:
+        return 0.0
+
+    v = np.clip(profile.vocal_activity.astype(np.float64), 0.0, 1.0)
+    v_start = float(v[start_beat])
+    v_end = float(v[end_beat])
+    max_voc = max(v_start, v_end)
+    edge_voc = 0.5 * (v_start + v_end)
+
+    seam_grad = abs(v_end - v_start)
+    prev_grad = abs(v_start - float(v[start_beat - 1])) if start_beat > 0 else 0.0
+    next_grad = abs(float(v[end_beat + 1]) - v_end) if end_beat + 1 < n else 0.0
+    edge_grad = max(seam_grad, prev_grad, next_grad)
+
+    penalty = 0.70 * min(1.0, max_voc * 1.25) + 0.20 * edge_voc + 0.15 * min(1.0, edge_grad)
+    return float(np.clip(1.0 - penalty, 0.0, 1.0))
+
+
+def _structural_repetition_fitness(
+    sim: np.ndarray,
+    start_beat: int,
+    length_beats: int,
+    bar_positions: list[int],
+    tau: float = 0.72,
+) -> float:
+    """Fitness estrutural de loopabilidade φ(α) = 2σ̄γ̄ / (σ̄ + γ̄) (Müller, Jiang & Grosche 2013)."""
+    n = sim.shape[0]
+    if length_beats <= 0 or n <= length_beats:
+        return 0.0
+    diag_matches: list[tuple[float, int]] = []
+    for j in bar_positions:
+        if j + length_beats > n:
+            continue
+        if not (j + length_beats <= start_beat or j >= start_beat + length_beats):
+            continue
+        diag_sim = float(np.mean(sim[start_beat + np.arange(length_beats), j + np.arange(length_beats)]))
+        if diag_sim >= tau:
+            diag_matches.append((diag_sim, j))
+    if not diag_matches:
+        return 0.0
+
+    diag_matches.sort(key=lambda item: item[0], reverse=True)
+    chosen_sims: list[float] = []
+    occupied: list[int] = []
+    for s_val, j in diag_matches:
+        if any(not (j + length_beats <= p or j >= p + length_beats) for p in occupied):
+            continue
+        occupied.append(j)
+        chosen_sims.append(s_val)
+
+    if not chosen_sims:
+        return 0.0
+    sigma_bar = float(np.mean(chosen_sims))
+    gamma_bar = min(1.0, float(len(chosen_sims) * length_beats) / float(max(1, n - length_beats)))
+    denom = sigma_bar + gamma_bar
+    return (2.0 * sigma_bar * gamma_bar / denom) if denom > 1e-9 else 0.0
+
+
 def find_loop_candidates(
     profile: BeatSpectralProfile,
     sections: tuple[Section, ...],
     grid: BeatGrid,
-    max_candidates: int = 8,
+    max_candidates: int = 12,
 ) -> tuple[LoopCandidate, ...]:
-    """Identifica os melhores trechos de 4 ou 8 batidas para loops DJ (groove instrumental, vocal hook e buildup).
+    """Identifica os melhores trechos em potências de 2 (4, 8, 16, 32 batidas) para loops DJ.
 
-    Critérios de engenharia DJ:
-    - Alinhamento estrito ao compasso (`downbeat_phase + k * beats_per_bar`);
-    - Continuidade na costura (energia e croma do fim do loop combinando com o início para virar sem degrau);
-    - Estabilidade rítmica (`percussive_ratio` consistente);
-    - Classificação de papel: `instrumental_groove` (sem voz, ideal para Loop-Out/Loop-In),
-      `vocal_hook` (gancho vocal marcante) ou `buildup_groove` (tensão pré-drop).
+    Inclui fitness de repetição estrutural φ(α) (Müller et al. 2013), guarda de fronteira vocal
+    para não fatiar sílabas/palavras nas bordas, e cotas por categoria (`instrumental_groove`,
+    `buildup_groove`, `vocal_hook`).
     """
     n = len(profile)
     bpb = max(1, grid.beats_per_bar)
-    if n < bpb * 2:
+    if n < bpb:
         return ()
 
     e_norm = profile.energy_normalized()
-    chroma = profile.chroma  # (12, N)
+    chroma = profile.chroma.astype(np.float64)
     c_norms = np.linalg.norm(chroma, axis=0, keepdims=True) + 1e-8
     chroma_n = chroma / c_norms
+    s_chroma = np.clip(chroma_n.T @ chroma_n, 0.0, 1.0)
+
+    mfcc = profile.mfcc.astype(np.float64)
+    if float(np.std(mfcc)) > 1e-6:
+        mfcc_std = np.std(mfcc, axis=1, keepdims=True) + 1e-6
+        mfcc_z = (mfcc - np.mean(mfcc, axis=1, keepdims=True)) / mfcc_std
+        mfcc_n = mfcc_z / (np.linalg.norm(mfcc_z, axis=0, keepdims=True) + 1e-8)
+        s_mfcc = np.clip(0.5 * (mfcc_n.T @ mfcc_n + 1.0), 0.0, 1.0)
+        sim = 0.60 * s_chroma + 0.40 * s_mfcc
+    else:
+        sim = s_chroma
 
     sec_label: list[str] = ["verse"] * n
     for sec in sections:
         for b in range(sec.start_beat, min(n, sec.end_beat)):
             sec_label[b] = sec.label
 
-    scored: list[LoopCandidate] = []
-    lengths = [bpb, bpb * 2] if n >= bpb * 4 else [bpb]
+    lengths = [L for L in (bpb, bpb * 2, bpb * 4, bpb * 8) if L <= n]
+    if not lengths:
+        lengths = [bpb]
+    bar_positions = list(range(grid.downbeat_phase, n, bpb))
 
+    scored: list[LoopCandidate] = []
     for length in lengths:
         for b in range(grid.downbeat_phase, n - length + 1, bpb):
+            # Guarda de fronteira vocal: rejeita loops que cortam vocal ativo (> 0.35) nas bordas
+            if float(profile.vocal_activity[b]) > 0.35 or float(profile.vocal_activity[b + length - 1]) > 0.35:
+                continue
+
             e_win = e_norm[b : b + length]
             mean_e = float(np.mean(e_win))
             if mean_e < 0.14:
@@ -372,28 +630,34 @@ def find_loop_candidates(
             perc_mean = float(np.mean(profile.percussive_ratio[b : b + length]))
             rms_std = float(np.std(e_win))
 
-            # Continuidade de costura: quão bem o final do loop emenda no início
+            # Continuidade de costura + limpeza vocal de borda
             e_seam = 1.0 - min(1.0, abs(float(e_win[-1]) - float(e_win[0])) * 1.8)
             c_seam = float(np.clip(np.dot(chroma_n[:, b + length - 1], chroma_n[:, b]), 0.0, 1.0))
             steadiness = float(np.clip(1.0 - rms_std * 2.2, 0.0, 1.0))
-            seam_quality = 0.45 * e_seam + 0.30 * c_seam + 0.25 * steadiness
+            vbc = vocal_boundary_cleanliness(profile, b, length)
+            seam_quality = 0.35 * e_seam + 0.25 * c_seam + 0.20 * steadiness + 0.20 * vbc
 
+            phi = _structural_repetition_fitness(sim, b, length, bar_positions)
             lbl = sec_label[b]
+            len_bonus = (
+                0.06 if length == bpb * 2 else (0.04 if length == bpb * 4 else (0.02 if length == bpb * 8 else 0.0))
+            )
+
             if lbl == "buildup":
                 kind = "buildup_groove"
-                score = 0.40 * mean_e + 0.30 * perc_mean + 0.30 * seam_quality
-            elif voc_mean >= 0.35 and mean_e >= 0.42:
+                score = 0.34 * mean_e + 0.24 * perc_mean + 0.24 * seam_quality + 0.18 * phi + len_bonus
+            elif voc_mean >= 0.25 and mean_e >= 0.35:
                 kind = "vocal_hook"
-                score = 0.40 * voc_mean + 0.35 * mean_e + 0.25 * seam_quality
+                score = 0.32 * voc_mean + 0.26 * mean_e + 0.24 * seam_quality + 0.18 * phi + len_bonus
             else:
                 kind = "instrumental_groove"
-                lbl_bonus = 0.14 if lbl in ("outro", "intro") else (0.08 if lbl == "drop" else 0.0)
-                len_bonus = 0.05 if length == bpb * 2 else 0.0
+                lbl_bonus = 0.12 if lbl in ("outro", "intro") else (0.08 if lbl == "drop" else 0.0)
                 score = (
-                    0.38 * (1.0 - voc_mean)
-                    + 0.26 * perc_mean
-                    + 0.26 * seam_quality
-                    + 0.10 * min(1.0, mean_e * 1.2)
+                    0.32 * (1.0 - voc_mean)
+                    + 0.22 * perc_mean
+                    + 0.22 * seam_quality
+                    + 0.08 * min(1.0, mean_e * 1.2)
+                    + 0.16 * phi
                     + lbl_bonus
                     + len_bonus
                 )
@@ -408,15 +672,48 @@ def find_loop_candidates(
             ))
 
     scored.sort(key=lambda c: c.score, reverse=True)
-    # Seleciona candidatos diversos sem sobrepor o mesmo compasso
+
+    def _conflicts(cand: LoopCandidate, prev: LoopCandidate) -> bool:
+        if cand.kind != prev.kind:
+            return False
+        c_end = cand.start_beat + cand.length_beats
+        p_end = prev.start_beat + prev.length_beats
+        inter = max(0, min(c_end, p_end) - max(cand.start_beat, prev.start_beat))
+        if cand.length_beats == prev.length_beats:
+            return abs(cand.start_beat - prev.start_beat) < bpb or inter > (
+                prev.length_beats // 2 if prev.length_beats >= bpb * 8 else 0
+            )
+        return cand.start_beat == prev.start_beat or (inter / max(cand.length_beats, prev.length_beats)) > 0.75
+
+    # Cotas por categoria para evitar que grooves instrumentais expulsem vocal_hook / buildup_groove
+    kinds_order = ("instrumental_groove", "buildup_groove", "vocal_hook")
+    by_kind: dict[str, list[LoopCandidate]] = {k: [c for c in scored if c.kind == k] for k in kinds_order}
+    present_kinds = [k for k in kinds_order if by_kind[k]]
+
     chosen: list[LoopCandidate] = []
+    if present_kinds and max_candidates > 0:
+        quota = max(1, max_candidates // max(3, len(present_kinds) + 1))
+        kind_counts = {k: 0 for k in present_kinds}
+        for _ in range(quota):
+            for k in present_kinds:
+                if len(chosen) >= max_candidates:
+                    break
+                for cand in by_kind[k]:
+                    if cand in chosen:
+                        continue
+                    if not any(_conflicts(cand, prev) for prev in chosen):
+                        chosen.append(cand)
+                        kind_counts[k] += 1
+                        break
+
     for cand in scored:
-        if any(abs(cand.start_beat - prev.start_beat) < bpb and cand.kind == prev.kind for prev in chosen):
-            continue
-        chosen.append(cand)
         if len(chosen) >= max_candidates:
             break
+        if cand in chosen or any(_conflicts(cand, prev) for prev in chosen):
+            continue
+        chosen.append(cand)
 
+    chosen.sort(key=lambda c: c.score, reverse=True)
     return tuple(chosen)
 
 
@@ -426,6 +723,7 @@ def find_highlights(
     grid: BeatGrid,
     drop_beat: int | None = None,
     max_highlights: int = 4,
+    drops: tuple[int, ...] | None = None,
 ) -> tuple[HighlightSegment, ...]:
     """Encontra os trechos mais empolgantes (highlights / Hot Cues) da música para seleção inteligente."""
     n = len(profile)
@@ -439,9 +737,12 @@ def find_highlights(
 
     candidates: list[HighlightSegment] = []
 
-    # 1. Highlight principal ancorado no drop (inclui 8 batidas de buildup antes + 32-48 batidas de drop)
-    if drop_beat is not None:
-        d_bar = grid.snap_to_bar(drop_beat)
+    # 1. Highlight principal ancorado nos drops detectados (buildup + 32-48 batidas de drop)
+    drop_list = list(drops) if drops else ([drop_beat] if drop_beat is not None else [])
+    if drop_beat is not None and drop_beat not in drop_list:
+        drop_list.insert(0, drop_beat)
+    for d_idx in drop_list:
+        d_bar = grid.snap_to_bar(d_idx)
         pre = min(d_bar, bpb * 2)
         h_start = max(grid.downbeat_phase, d_bar - pre)
         h_end = min(n, grid.snap_to_bar(min(n, d_bar + bpb * 10), "floor"))

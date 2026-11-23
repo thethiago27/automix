@@ -68,6 +68,107 @@ private func nearestBeatIndex(for deck: DeckState, at sec: Double) -> Int {
     return max(0, Int(((sec * max(40.0, deck.bpm)) / 60.0).rounded()))
 }
 
+private func wellHotCueColor(_ hc: HotCuePoint) -> Color {
+    switch hc.color.lowercased() {
+    case "#fb7185":
+        return .studioWellDeckB
+    case "#22d3ee", "#06b6d4":
+        return .studioWellAccent
+    case "#38bdf8":
+        return MusicMetadata.sectionMeta[.intro]?.wellColor ?? .studioWellAccent
+    case "#818cf8":
+        return MusicMetadata.sectionMeta[.verse]?.wellColor ?? .studioWellFX
+    case "#fbbf24", "#f97316":
+        return .studioWellWarn
+    case "#34d399":
+        return .studioWellOK
+    case "#a78bfa":
+        return .studioWellFX
+    case "#94a3b8":
+        return .studioWellMuted
+    default:
+        return .studioWellAccent
+    }
+}
+
+private func rgbWaveformBarColor(low: Double, mid: Double, high: Double, alpha: Double) -> Color {
+    let sum = low + mid + high + 1e-4
+    let wl = low / sum
+    let wm = mid / sum
+    let wh = high / sum
+
+    let r = min(1.0, (wl * 255.0 + wm * 34.0 + wh * 210.0) / 255.0)
+    let g = min(1.0, (wl * 110.0 + wm * 225.0 + wh * 225.0) / 255.0)
+    let b = min(1.0, (wl * 95.0 + wm * 238.0 + wh * 255.0) / 255.0)
+    return Color(.sRGB, red: r, green: g, blue: b, opacity: alpha)
+}
+
+private struct ProminentAccentLabel: View {
+    let title: String
+    let systemImage: String
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    var body: some View {
+        if isEnabled && controlActiveState != .inactive {
+            Label(title, systemImage: systemImage)
+                .foregroundStyle(Color.studioAccentFG)
+        } else {
+            Label(title, systemImage: systemImage)
+        }
+    }
+}
+
+// MARK: - Estilo Tátil de Precisão para Pads de Hardware
+
+private struct ConsolePadButtonStyle: ButtonStyle {
+    var active: Bool = false
+    var accent: Color = .studioAccent
+    var solidWhenActive: Bool = false
+    var cornerRadius: CGFloat = 6
+    var restingOnCard: Bool = true
+    var activeBorderOpacity: Double = 0.88
+    var restingBorderColor: Color?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let dark = colorScheme == .dark
+        let restingFill = restingOnCard ? Color.studioPanel : Color.studioRaised
+        let activeFill: Color = solidWhenActive
+            ? accent
+            : accent.opacity(dark ? 0.22 : 0.14)
+        let fill = active
+            ? activeFill
+            : (configuration.isPressed ? Color.studioHover : restingFill)
+        let border: Color = active
+            ? accent.opacity(activeBorderOpacity)
+            : (restingBorderColor ?? Color.studioLine)
+        let fg: Color = {
+            if active && solidWhenActive {
+                return .studioPanel
+            }
+            return active ? accent : .studioFG
+        }()
+
+        configuration.label
+            .foregroundStyle(fg)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(fill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(border, lineWidth: active ? 1.25 : 1)
+            )
+            .opacity(isEnabled ? 1.0 : 0.42)
+            .scaleEffect(configuration.isPressed && isEnabled ? 0.97 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
+    }
+}
+
 // MARK: - DjConsoleView
 
 /// Console DJ Dual-Deck em tempo real (estilo CDJ-3000 + DJM-A9) integrado ao `DJConsoleEngine` e `StudioStore`.
@@ -103,41 +204,20 @@ public struct DjConsoleView: View {
     }
 
     private var emptyLibraryState: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.studioRaised)
-                    .frame(width: 64, height: 64)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(Color.studioAccent.opacity(0.35), lineWidth: 1)
-                    )
-                Image(systemName: "opticaldisc.fill")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(Color.studioAccent)
-            }
-
-            VStack(spacing: 6) {
-                Text("Mesa de DJ aguardando músicas")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Color.studioFG)
-
-                Text("Adicione músicas na aba Músicas para carregar nos Decks A e B, mixar ao vivo com crossfader, loops, slip roll, isolador EQ e efeitos sincronizados ao BPM.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color.studioMuted)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 460)
-            }
-
+        ContentUnavailableView {
+            Label("Mesa de DJ aguardando músicas", systemImage: "opticaldisc")
+        } description: {
+            Text("Adicione músicas na aba Músicas para carregar nos Decks A e B, mixar ao vivo com crossfader, loops, slip roll, isolador EQ e efeitos sincronizados ao BPM.")
+        } actions: {
             Button {
                 store.setTab(.library)
             } label: {
                 Label("Ir para Músicas", systemImage: "music.note.list")
             }
-            .buttonStyle(StudioButtonStyle(variant: .primary, size: .lg))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
     }
 
     private var consoleContent: some View {
@@ -174,6 +254,7 @@ public struct DjConsoleView: View {
                 .frame(maxWidth: 1640)
                 .frame(maxWidth: .infinity)
             }
+            .studioScrollEdgeEffect()
         }
     }
 
@@ -211,30 +292,30 @@ public struct DjConsoleView: View {
         return HStack(spacing: 12) {
             HStack(spacing: 10) {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.studioWell)
+                    .fill(Color.studioAccentSoft)
                     .frame(width: 34, height: 34)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.studioAccent.opacity(0.35), lineWidth: 1)
+                            .strokeBorder(Color.studioAccent.opacity(0.32), lineWidth: 1)
                     )
                     .overlay {
                         Image(systemName: "slider.vertical.3")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                             .foregroundStyle(Color.studioAccent)
                     }
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 8) {
                         Text("Mesa de DJ Ao Vivo")
-                            .font(.system(size: 13.5, weight: .semibold))
+                            .font(.headline)
                             .foregroundStyle(Color.studioFG)
 
                         BadgePill("CDJ-3000 · DJM-A9", color: .studioAccent)
                     }
 
                     Text("Loops sem clique, Slip Roll, Hot Cues, Backspin, Isolador EQ, Color FX e Beat FX em tempo real.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.studioSubtle)
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
                         .lineLimit(1)
                 }
             }
@@ -243,15 +324,14 @@ public struct DjConsoleView: View {
 
             if !transitions.isEmpty {
                 let safeIdx = max(0, min(transitions.count - 1, loadedTransitionIdx))
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     Button {
                         Task { await loadTransitionOntoDecks(safeIdx - 1) }
                     } label: {
                         Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 24)
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(safeIdx <= 0)
                     .help("Carregar transição anterior")
 
@@ -273,37 +353,38 @@ public struct DjConsoleView: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
+                    .controlSize(.small)
                     .frame(maxWidth: 250)
 
                     Button {
                         Task { await loadTransitionOntoDecks(safeIdx + 1) }
                     } label: {
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .frame(width: 24, height: 24)
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(safeIdx >= transitions.count - 1)
                     .help("Carregar próxima transição")
 
                     Button("Carregar Par") {
                         Task { await loadTransitionOntoDecks(safeIdx) }
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .studioWell(cornerRadius: 8)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .studioCard(cornerRadius: 8)
             }
 
             // Master Volume rápido
             HStack(spacing: 6) {
                 Image(systemName: "speaker.wave.2.fill")
-                    .font(.system(size: 11))
+                    .font(.caption)
                     .foregroundStyle(Color.studioMuted)
 
                 Text("MST")
-                    .studioMono(size: 10, weight: .semibold)
+                    .studioNumericFont(.caption2, weight: .semibold)
                     .foregroundStyle(Color.studioSubtle)
 
                 Slider(
@@ -313,24 +394,27 @@ public struct DjConsoleView: View {
                     ),
                     in: 0...1
                 )
+                .controlSize(.small)
                 .tint(Color.studioAccent)
-                .frame(width: 78)
+                .frame(width: 80)
 
                 Text("\(Int((console.state.masterVolume * 100).rounded()))%")
-                    .studioMono(size: 10.5, weight: .semibold)
+                    .studioNumericFont(.caption2, weight: .semibold)
                     .foregroundStyle(Color.studioFG)
                     .frame(width: 36, alignment: .trailing)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .studioWell(cornerRadius: 8)
+            .studioCard(cornerRadius: 8)
 
             Button {
                 console.pauseAll()
             } label: {
                 Label("Pausar tudo", systemImage: "stop.fill")
             }
-            .buttonStyle(StudioButtonStyle(variant: anyPlaying ? .danger : .ghost, size: .sm))
+            .buttonStyle(.bordered)
+            .tint(anyPlaying ? Color.studioBad : nil)
+            .controlSize(.small)
             .disabled(!anyPlaying)
         }
         .padding(.horizontal, 14)
@@ -482,37 +566,28 @@ private struct DualDeckWaveformsBay: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Text("WAVEFORMS RGB · GRADE DE BATIDAS (BEATMATCHING)")
-                    .studioMono(size: 9.5, weight: .bold)
-                    .foregroundStyle(Color.studioSubtle)
+                Text("Waveforms RGB · Grade de Batidas")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
 
                 Spacer()
 
-                HStack(spacing: 4) {
-                    Text("ZOOM")
-                        .studioMono(size: 9, weight: .semibold)
+                HStack(spacing: 6) {
+                    Text("Zoom")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(Color.studioSubtle)
 
-                    ForEach([6.0, 10.0, 16.0], id: \.self) { sec in
-                        let selected = abs(zoomWindowSec - sec) < 0.1
-                        Button("\(Int(sec))s") {
-                            zoomWindowSec = sec
-                        }
-                        .buttonStyle(.plain)
-                        .studioMono(size: 9.5, weight: .bold)
-                        .foregroundStyle(selected ? Color.studioAccent : Color.studioMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(selected ? Color.studioAccent.opacity(0.16) : Color.studioWell)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(selected ? Color.studioAccent.opacity(0.55) : Color.studioLine, lineWidth: 1)
-                        )
+                    Picker("Zoom", selection: $zoomWindowSec) {
+                        Text("6s").tag(6.0)
+                        Text("10s").tag(10.0)
+                        Text("16s").tag(16.0)
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .fixedSize()
                 }
+                .help("Janela de zoom das waveforms sincronizadas")
             }
 
             TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !anyAnimating)) { _ in
@@ -556,7 +631,7 @@ private struct DeckWaveformRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            // Identificação lateral do Deck
+            // Identificação lateral do Deck (adaptativa Claro/Escuro)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 5) {
                     BadgePill("DECK \(deck.id.rawValue)", color: accent)
@@ -569,7 +644,7 @@ private struct DeckWaveformRow: View {
                 }
 
                 Text(deck.trackId != nil ? deck.title : "Vazio")
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(deck.trackId != nil ? Color.studioFG : Color.studioSubtle)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -578,17 +653,17 @@ private struct DeckWaveformRow: View {
                     let effBpm = deck.bpm * (1.0 + deck.pitchPct / 100.0)
                     HStack(spacing: 6) {
                         Text(String(format: "%.1f BPM", effBpm))
-                            .studioMono(size: 10, weight: .bold)
+                            .studioNumericFont(.caption, weight: .bold)
                             .foregroundStyle(accent)
                         Text(MusicMetadata.formatTimePrecise(livePos))
-                            .studioMono(size: 10, weight: .medium)
+                            .studioNumericFont(.caption, weight: .medium)
                             .foregroundStyle(Color.studioMuted)
                     }
                 }
             }
-            .frame(width: 162, alignment: .leading)
+            .frame(width: 164, alignment: .leading)
 
-            // Stack: Zoomed Beat-Grid Scrolling Canvas + Overview Strip click-to-seek
+            // Stack de instrumentos em cavidade recuada `studioWell`
             VStack(spacing: 4) {
                 zoomedScrollingCanvas
                 overviewStripCanvas
@@ -598,19 +673,19 @@ private struct DeckWaveformRow: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(Color.studioAccent)
+                            .tint(Color.studioWellAccent)
                         Text("Decodificando áudio…")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.studioAccent)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.studioWellAccent)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.studioWell.opacity(0.84))
+                    .background(Color.studioWell.opacity(0.86))
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
             }
         }
         .padding(8)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 
     private var zoomedScrollingCanvas: some View {
@@ -623,7 +698,7 @@ private struct DeckWaveformRow: View {
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
+                    .strokeBorder(Color.studioLine, lineWidth: 1)
             )
             .contentShape(Rectangle())
             .gesture(
@@ -655,7 +730,7 @@ private struct DeckWaveformRow: View {
             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.06), lineWidth: 1)
+                    .strokeBorder(Color.studioLine, lineWidth: 1)
             )
             .contentShape(Rectangle())
             .gesture(
@@ -683,19 +758,19 @@ private struct DeckWaveformRow: View {
         let h = size.height
         guard w > 0, h > 0 else { return }
 
-        context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(hex: "#05070C")))
+        context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.studioWell))
 
         let midY = h / 2.0 + 1.0
         var centerAxis = Path()
         centerAxis.move(to: CGPoint(x: 0, y: midY))
         centerAxis.addLine(to: CGPoint(x: w, y: midY))
-        context.stroke(centerAxis, with: .color(Color.white.opacity(0.06)), lineWidth: 1)
+        context.stroke(centerAxis, with: .color(.studioWellLine), lineWidth: 1)
 
         guard deck.trackId != nil, deck.duration > 0 else {
             var centerLine = Path()
             centerLine.move(to: CGPoint(x: w / 2, y: 0))
             centerLine.addLine(to: CGPoint(x: w / 2, y: h))
-            context.stroke(centerLine, with: .color(Color.white.opacity(0.18)), lineWidth: 1.5)
+            context.stroke(centerLine, with: .color(Color.studioWellMuted.opacity(0.45)), lineWidth: 1.5)
             return
         }
 
@@ -717,7 +792,7 @@ private struct DeckWaveformRow: View {
             let x1 = min(w, secToX(s1))
             let spanW = max(1, x1 - x0)
             let meta = MusicMetadata.sectionMeta[sec.label] ?? MusicMetadata.sectionMeta[.verse]!
-            let col = Color(hex: meta.color)
+            let col = meta.wellColor
 
             context.fill(Path(CGRect(x: x0, y: 0, width: spanW, height: h)), with: .color(col.opacity(0.11)))
             context.fill(Path(CGRect(x: x0, y: 0, width: spanW, height: 2.5)), with: .color(col))
@@ -739,13 +814,13 @@ private struct DeckWaveformRow: View {
                 tick.addLine(to: CGPoint(x: x, y: isDownbeat ? h : h - 5))
                 context.stroke(
                     tick,
-                    with: .color(isDownbeat ? Color.white.opacity(0.28) : Color.white.opacity(0.08)),
+                    with: .color(isDownbeat ? Color.studioWellFG.opacity(0.28) : Color.studioWellLine.opacity(0.75)),
                     lineWidth: isDownbeat ? 1.2 : 0.75
                 )
                 if isDownbeat {
                     let barLabel = Text("B\(idx)")
                         .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(Color.studioSubtle.opacity(0.85))
+                        .foregroundStyle(Color.studioWellMuted)
                     context.draw(context.resolve(barLabel), at: CGPoint(x: x + 2, y: h - 6), anchor: .leading)
                 }
             }
@@ -763,7 +838,7 @@ private struct DeckWaveformRow: View {
                 tick.addLine(to: CGPoint(x: x, y: isDownbeat ? h : h - 5))
                 context.stroke(
                     tick,
-                    with: .color(isDownbeat ? Color.white.opacity(0.25) : Color.white.opacity(0.07)),
+                    with: .color(isDownbeat ? Color.studioWellFG.opacity(0.25) : Color.studioWellLine.opacity(0.65)),
                     lineWidth: isDownbeat ? 1.2 : 0.75
                 )
             }
@@ -795,19 +870,10 @@ private struct DeckWaveformRow: View {
                              (idx1 < wf.high.count ? wf.high[idx1] : a * 0.2) * frac
 
                     let barH = max(1.2, CGFloat(a) * maxHalf)
-                    let sum = l + m + hi + 1e-4
-                    let wl = l / sum
-                    let wm = m / sum
-                    let wh = hi / sum
-
-                    let r = min(1.0, (wl * 255.0 + wm * 34.0 + wh * 210.0) / 255.0)
-                    let g = min(1.0, (wl * 110.0 + wm * 225.0 + wh * 225.0) / 255.0)
-                    let b = min(1.0, (wl * 95.0 + wm * 238.0 + wh * 255.0) / 255.0)
-
                     let passed = x < centerX
                     let alpha = passed ? (0.45 + 0.35 * a) : (0.62 + 0.38 * a)
                     let rect = CGRect(x: x, y: midY - barH, width: barW, height: barH * 2)
-                    context.fill(Path(rect), with: .color(Color(.sRGB, red: r, green: g, blue: b, opacity: alpha)))
+                    context.fill(Path(rect), with: .color(rgbWaveformBarColor(low: l, mid: m, high: hi, alpha: alpha)))
 
                     if hi > 0.35 {
                         let innerH = barH * CGFloat(min(0.55, hi * 0.6))
@@ -826,7 +892,7 @@ private struct DeckWaveformRow: View {
             let lx0 = max(0, secToX(loop.startSec))
             let lx1 = min(w, secToX(loop.endSec))
             let lw = max(4, lx1 - lx0)
-            let loopCol: Color = loop.isSlipRoll ? .studioWarn : .studioAccent
+            let loopCol: Color = loop.isSlipRoll ? .studioWellWarn : .studioWellAccent
             let rect = CGRect(x: lx0, y: 3, width: lw, height: h - 6)
             context.fill(Path(rect), with: .color(loopCol.opacity(0.22)))
             context.stroke(Path(rect.insetBy(dx: 0.5, dy: 0.5)), with: .color(loopCol), lineWidth: 1.4)
@@ -835,7 +901,7 @@ private struct DeckWaveformRow: View {
         // 5. Hot cues na janela visível
         for hc in deck.hotCues where hc.sec >= winStart && hc.sec <= winEnd {
             let hx = secToX(hc.sec)
-            let hcColor = Color(hex: hc.color)
+            let hcColor = wellHotCueColor(hc)
             var line = Path()
             line.move(to: CGPoint(x: hx, y: 3))
             line.addLine(to: CGPoint(x: hx, y: h))
@@ -845,7 +911,7 @@ private struct DeckWaveformRow: View {
             context.fill(Path(roundedRect: flagRect, cornerRadius: 2), with: .color(hcColor))
             let letter = Text(String(UnicodeScalar(65 + (hc.index % 26)) ?? "A"))
                 .font(.system(size: 7, weight: .bold, design: .monospaced))
-                .foregroundStyle(Color(hex: "#06080D"))
+                .foregroundStyle(Color.studioWell)
             context.draw(context.resolve(letter), at: CGPoint(x: flagRect.midX, y: flagRect.midY), anchor: .center)
         }
 
@@ -857,7 +923,7 @@ private struct DeckWaveformRow: View {
                 var dropLine = Path()
                 dropLine.move(to: CGPoint(x: dx, y: 2))
                 dropLine.addLine(to: CGPoint(x: dx, y: h - 2))
-                context.stroke(dropLine, with: .color(.studioWarn), style: StrokeStyle(lineWidth: 1.4, dash: [3, 2]))
+                context.stroke(dropLine, with: .color(.studioWellWarn), style: StrokeStyle(lineWidth: 1.4, dash: [3, 2]))
             }
         }
 
@@ -868,23 +934,23 @@ private struct DeckWaveformRow: View {
             tri.addLine(to: CGPoint(x: cx + 5, y: h))
             tri.addLine(to: CGPoint(x: cx, y: h - 7))
             tri.closeSubpath()
-            context.fill(tri, with: .color(.studioCue))
+            context.fill(tri, with: .color(.studioWellWarn))
         }
 
-        // 7. Playhead central fixo (CDJ Performance)
+        // 7. Playhead central fixo com contraste nítido (sem brilho difuso)
         let centerX = w * 0.5
-        var glowLine = Path()
-        glowLine.move(to: CGPoint(x: centerX, y: 0))
-        glowLine.addLine(to: CGPoint(x: centerX, y: h))
-        context.stroke(glowLine, with: .color(accent.opacity(0.35)), lineWidth: 5)
-        context.stroke(glowLine, with: .color(.white), lineWidth: 2)
+        var playLine = Path()
+        playLine.move(to: CGPoint(x: centerX, y: 0))
+        playLine.addLine(to: CGPoint(x: centerX, y: h))
+        context.stroke(playLine, with: .color(Color.studioWell.opacity(0.6)), lineWidth: 3.5)
+        context.stroke(playLine, with: .color(.studioWellFG), lineWidth: 1.75)
 
         var topCap = Path()
         topCap.move(to: CGPoint(x: centerX - 4.5, y: 0))
         topCap.addLine(to: CGPoint(x: centerX + 4.5, y: 0))
         topCap.addLine(to: CGPoint(x: centerX, y: 5.5))
         topCap.closeSubpath()
-        context.fill(topCap, with: .color(.white))
+        context.fill(topCap, with: .color(.studioWellFG))
     }
 
     private func drawOverviewStrip(context: inout GraphicsContext, size: CGSize) {
@@ -892,7 +958,7 @@ private struct DeckWaveformRow: View {
         let h = size.height
         guard w > 0, h > 0 else { return }
 
-        context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color.studioWell))
+        context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.studioWell))
 
         let dur = max(0.1, deck.duration)
         func secToX(_ sec: Double) -> CGFloat {
@@ -905,7 +971,7 @@ private struct DeckWaveformRow: View {
             let x1 = secToX(beatSec(sec.endBeat))
             let spanW = max(1, x1 - x0)
             let meta = MusicMetadata.sectionMeta[sec.label] ?? MusicMetadata.sectionMeta[.verse]!
-            let col = Color(hex: meta.color)
+            let col = meta.wellColor
             context.fill(Path(CGRect(x: x0, y: 0, width: spanW, height: h)), with: .color(col.opacity(0.10)))
             context.fill(Path(CGRect(x: x0, y: 0, width: max(1, spanW - 0.5), height: 2)), with: .color(col))
         }
@@ -914,7 +980,7 @@ private struct DeckWaveformRow: View {
         var centerLine = Path()
         centerLine.move(to: CGPoint(x: 0, y: midY))
         centerLine.addLine(to: CGPoint(x: w, y: midY))
-        context.stroke(centerLine, with: .color(Color.white.opacity(0.06)), lineWidth: 1)
+        context.stroke(centerLine, with: .color(.studioWellLine), lineWidth: 1)
 
         // Waveform RGB completa
         let playX = deck.trackId != nil ? secToX(livePos) : 0
@@ -932,20 +998,11 @@ private struct DeckWaveformRow: View {
                 let x = CGFloat(i) * stepX
                 let barH = max(1.0, CGFloat(a) * maxHalf)
 
-                let sum = l + m + hi + 1e-4
-                let wl = l / sum
-                let wm = m / sum
-                let wh = hi / sum
-
-                let r = min(1.0, (wl * 255.0 + wm * 34.0 + wh * 210.0) / 255.0)
-                let g = min(1.0, (wl * 110.0 + wm * 225.0 + wh * 225.0) / 255.0)
-                let b = min(1.0, (wl * 95.0 + wm * 238.0 + wh * 255.0) / 255.0)
-
                 let passed = x < playX
                 let alpha = passed ? (0.35 + 0.32 * a) : (0.55 + 0.42 * a)
                 context.fill(
                     Path(CGRect(x: x, y: midY - barH, width: barW, height: barH * 2)),
-                    with: .color(Color(.sRGB, red: r, green: g, blue: b, opacity: alpha))
+                    with: .color(rgbWaveformBarColor(low: l, mid: m, high: hi, alpha: alpha))
                 )
             }
         }
@@ -955,7 +1012,7 @@ private struct DeckWaveformRow: View {
             let lx0 = secToX(loop.startSec)
             let lx1 = secToX(loop.endSec)
             let lw = max(4, lx1 - lx0)
-            let loopCol: Color = loop.isSlipRoll ? .studioWarn : .studioAccent
+            let loopCol: Color = loop.isSlipRoll ? .studioWellWarn : .studioWellAccent
             let rect = CGRect(x: lx0, y: 2, width: lw, height: h - 4)
             context.fill(Path(rect), with: .color(loopCol.opacity(0.24)))
             context.stroke(Path(rect.insetBy(dx: 0.5, dy: 0.5)), with: .color(loopCol), lineWidth: 1.2)
@@ -964,7 +1021,7 @@ private struct DeckWaveformRow: View {
         // Hot cues
         for hc in deck.hotCues {
             let hx = secToX(hc.sec)
-            let hcColor = Color(hex: hc.color)
+            let hcColor = wellHotCueColor(hc)
             var line = Path()
             line.move(to: CGPoint(x: hx, y: 2))
             line.addLine(to: CGPoint(x: hx, y: h))
@@ -972,7 +1029,7 @@ private struct DeckWaveformRow: View {
             context.fill(Path(CGRect(x: hx - 1.5, y: 2, width: 3, height: 3)), with: .color(hcColor))
         }
 
-        // Cue point principal (âmbar)
+        // Cue point principal + playhead 60fps nítido
         if deck.trackId != nil {
             let cx = secToX(deck.cuePoint)
             var tri = Path()
@@ -980,14 +1037,13 @@ private struct DeckWaveformRow: View {
             tri.addLine(to: CGPoint(x: cx + 3.5, y: h))
             tri.addLine(to: CGPoint(x: cx, y: h - 5))
             tri.closeSubpath()
-            context.fill(tri, with: .color(.studioCue))
+            context.fill(tri, with: .color(.studioWellWarn))
 
-            // Playhead 60fps
             var pLine = Path()
             pLine.move(to: CGPoint(x: playX, y: 0))
             pLine.addLine(to: CGPoint(x: playX, y: h))
-            context.stroke(pLine, with: .color(accent.opacity(0.4)), lineWidth: 3.5)
-            context.stroke(pLine, with: .color(.white), lineWidth: 1.8)
+            context.stroke(pLine, with: .color(Color.studioWell.opacity(0.55)), lineWidth: 3.2)
+            context.stroke(pLine, with: .color(.studioWellFG), lineWidth: 1.75)
         }
     }
 }
@@ -1006,11 +1062,16 @@ private struct DeckUnitView: View {
     let onPushCue: (CuePlanTarget) -> Void
     let onPushLoop: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isCueHeld = false
     @State private var deleteCueMode = false
 
     private var accent: Color {
         deck.id == .A ? .studioAccent : .studioDeckB
+    }
+
+    private var wellAccent: Color {
+        deck.id == .A ? .studioWellAccent : .studioWellDeckB
     }
 
     private var canPlay: Bool {
@@ -1043,10 +1104,10 @@ private struct DeckUnitView: View {
             }
         }
         .padding(12)
-        .studioPanel(cornerRadius: 12, borderColor: accent.opacity(0.32))
+        .studioPanel(cornerRadius: 12, borderColor: .studioLine)
         .overlay(alignment: .top) {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(accent.opacity(0.75))
+                .fill(accent.opacity(0.82))
                 .frame(height: 2)
                 .padding(.horizontal, 14)
         }
@@ -1060,6 +1121,10 @@ private struct DeckUnitView: View {
     private var trackSelectorHeader: some View {
         HStack(spacing: 8) {
             BadgePill("DECK \(deck.id.rawValue)", color: accent)
+
+            if deck.trackId != nil && !deck.musicalKey.isEmpty {
+                CamelotBadgeView(musicalKey: deck.musicalKey, compact: true)
+            }
 
             Picker(
                 "Selecionar música no Deck \(deck.id.rawValue)",
@@ -1092,37 +1157,34 @@ private struct DeckUnitView: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
-                        if deck.trackId != nil {
-                            CamelotBadgeView(musicalKey: deck.musicalKey, compact: true)
-                        }
                         Text(MusicMetadata.formatTimePrecise(livePos))
-                            .studioMono(size: 13, weight: .bold)
-                            .foregroundStyle(Color.studioFG)
+                            .studioNumericFont(.callout, weight: .bold)
+                            .foregroundStyle(Color.studioWellFG)
 
                         Text("−\(MusicMetadata.formatTimePrecise(remaining))")
-                            .studioMono(size: 11.5, weight: .medium)
-                            .foregroundStyle(Color.studioSubtle)
+                            .studioNumericFont(.caption, weight: .medium)
+                            .foregroundStyle(Color.studioWellMuted)
                     }
 
                     HStack(spacing: 8) {
                         Text("CUE \(MusicMetadata.formatTimePrecise(deck.cuePoint))")
-                            .studioMono(size: 10, weight: .medium)
-                            .foregroundStyle(Color.studioSubtle)
+                            .studioNumericFont(.caption2, weight: .medium)
+                            .foregroundStyle(Color.studioWellMuted)
 
                         if let drop = deck.drop {
                             HStack(spacing: 3) {
                                 Image(systemName: "flame.fill")
-                                    .font(.system(size: 9))
+                                    .font(.caption2)
                                 Text("DROP B\(drop)")
-                                    .studioMono(size: 10, weight: .bold)
+                                    .studioNumericFont(.caption2, weight: .bold)
                             }
-                            .foregroundStyle(Color.studioCue)
+                            .foregroundStyle(Color.studioWellWarn)
                         }
 
                         if let trick = deck.trickActive {
                             Text(trick == .backspin ? "BACKSPIN" : "BRAKE")
-                                .studioMono(size: 10, weight: .bold)
-                                .foregroundStyle(Color.studioWarn)
+                                .studioNumericFont(.caption2, weight: .bold)
+                                .foregroundStyle(Color.studioWellWarn)
                         }
                     }
                 }
@@ -1132,54 +1194,32 @@ private struct DeckUnitView: View {
                 VStack(alignment: .trailing, spacing: 5) {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
                         Text(effectiveBpm > 0 ? String(format: "%.1f", effectiveBpm) : "---.-")
-                            .studioMono(size: 18, weight: .bold)
-                            .foregroundStyle(accent)
+                            .studioNumericFont(.title3, weight: .bold)
+                            .foregroundStyle(wellAccent)
 
                         Text("BPM")
-                            .studioMono(size: 9, weight: .semibold)
-                            .foregroundStyle(Color.studioSubtle)
+                            .studioNumericFont(.caption2, weight: .semibold)
+                            .foregroundStyle(Color.studioWellMuted)
                     }
 
                     HStack(spacing: 4) {
-                        Button {
+                        lcdStatusButton(
+                            title: "MASTER",
+                            active: isMaster,
+                            activeColor: .studioWellWarn,
+                            enabled: canPlay
+                        ) {
                             console.setMasterDeck(deck.id)
-                        } label: {
-                            Text("MASTER")
-                                .studioMono(size: 9.5, weight: .bold)
-                                .foregroundStyle(isMaster ? Color.studioCue : Color.studioSubtle)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(isMaster ? Color.studioCue.opacity(0.20) : Color.studioWell)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .strokeBorder(isMaster ? Color.studioCue.opacity(0.65) : Color.studioLine, lineWidth: 1)
-                                )
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!canPlay)
 
-                        Button {
+                        lcdStatusButton(
+                            title: "SYNC",
+                            active: isSyncedWithOther,
+                            activeColor: wellAccent,
+                            enabled: canPlay && otherDeck.trackId != nil
+                        ) {
                             console.syncDeckToOther(deck.id)
-                        } label: {
-                            Text("SYNC")
-                                .studioMono(size: 9.5, weight: .bold)
-                                .foregroundStyle(isSyncedWithOther ? accent : Color.studioMuted)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(isSyncedWithOther ? Color.studioRaised : Color.studioWell)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .strokeBorder(isSyncedWithOther ? accent.opacity(0.55) : Color.studioLine, lineWidth: 1)
-                                )
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!canPlay || otherDeck.trackId == nil)
                         .help("Sincronizar BPM com Deck \(otherDeck.id.rawValue)")
                     }
                 }
@@ -1188,6 +1228,33 @@ private struct DeckUnitView: View {
             .padding(.vertical, 8)
             .studioLCD(cornerRadius: 8)
         }
+    }
+
+    private func lcdStatusButton(
+        title: String,
+        active: Bool,
+        activeColor: Color,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .studioNumericFont(.caption2, weight: .bold)
+                .foregroundStyle(active ? activeColor : Color.studioWellMuted)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(active ? activeColor.opacity(0.22) : Color.studioWellTrack.opacity(0.65))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(active ? activeColor.opacity(0.75) : Color.studioWellLine, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1.0 : 0.45)
     }
 
     // MARK: Centro do Deck (Transport + Jog Wheel + Pitch ±12%)
@@ -1205,20 +1272,12 @@ private struct DeckUnitView: View {
                     console.setCuePoint(deck.id)
                 } label: {
                     Text("MARCAR CUE AQUI")
-                        .studioMono(size: 9.5, weight: .semibold)
+                        .studioNumericFont(.caption2, weight: .semibold)
                         .foregroundStyle(Color.studioMuted)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.studioWell)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.studioLine, lineWidth: 1)
-                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ConsolePadButtonStyle(cornerRadius: 6, restingOnCard: false))
                 .disabled(!canPlay)
 
                 // Beat Jump (-8, -4, -1, +1, +4, +8)
@@ -1228,26 +1287,18 @@ private struct DeckUnitView: View {
                             console.beatJump(deck.id, deltaBeats: delta)
                         } label: {
                             Text(delta > 0 ? "+\(Int(delta))" : "\(Int(delta))")
-                                .studioMono(size: 9.5, weight: .semibold)
+                                .studioNumericFont(.caption2, weight: .semibold)
                                 .foregroundStyle(Color.studioMuted)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 22)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(Color.studioWell)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .strokeBorder(Color.studioLine, lineWidth: 1)
-                                )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ConsolePadButtonStyle(cornerRadius: 4, restingOnCard: false))
                         .disabled(!canPlay)
                         .help("Saltar \(delta > 0 ? "+\(Int(delta))" : "\(Int(delta))") batidas")
                     }
                 }
             }
-            .frame(width: 126)
+            .frame(width: 128)
 
             Spacer(minLength: 4)
 
@@ -1266,7 +1317,7 @@ private struct DeckUnitView: View {
             // Pitch Fader ±12% + Reset
             VStack(spacing: 5) {
                 Text("TEMPO")
-                    .studioMono(size: 9, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
                     .foregroundStyle(Color.studioSubtle)
 
                 VerticalHardwareFader(
@@ -1288,56 +1339,58 @@ private struct DeckUnitView: View {
                     console.setPitchPct(deck.id, pct: 0)
                 } label: {
                     Text(String(format: "%@%.1f%%", deck.pitchPct >= 0 ? "+" : "", deck.pitchPct))
-                        .studioMono(size: 10, weight: .bold)
+                        .studioNumericFont(.caption2, weight: .bold)
                         .foregroundStyle(abs(deck.pitchPct) > 0.05 ? accent : Color.studioFG)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(Color.studioWell)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .strokeBorder(abs(deck.pitchPct) > 0.05 ? accent.opacity(0.45) : Color.studioLine, lineWidth: 1)
-                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(
+                    ConsolePadButtonStyle(
+                        active: abs(deck.pitchPct) > 0.05,
+                        accent: accent,
+                        cornerRadius: 5,
+                        restingOnCard: false,
+                        activeBorderOpacity: 0.65
+                    )
+                )
                 .disabled(!canPlay || deck.pitchPct == 0)
                 .help("Zerar pitch (0.0%)")
             }
-            .frame(width: 56)
+            .frame(width: 58)
         }
         .padding(.vertical, 2)
     }
 
     private var cueHoldButton: some View {
+        let dark = colorScheme == .dark
         let lit = canPlay
+        let fillColor: Color = isCueHeld
+            ? Color.studioCue.opacity(dark ? 0.24 : 0.16)
+            : Color.studioRaised
+        let ringColor: Color = isCueHeld
+            ? Color.studioCue
+            : Color.studioCue.opacity(lit ? 0.78 : 0.28)
+
         return ZStack {
             Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [Color(hex: "#1D2638"), Color(hex: "#111622"), Color(hex: "#0B0E17")],
-                        center: UnitPoint(x: 0.35, y: 0.30),
-                        startRadius: 2,
-                        endRadius: 28
-                    )
+                .fill(fillColor)
+                .overlay(
+                    Circle()
+                        .inset(by: 3)
+                        .strokeBorder(Color.studioLine, lineWidth: 0.75)
                 )
                 .overlay(
                     Circle()
-                        .strokeBorder(
-                            isCueHeld ? Color.studioCue : Color.studioCue.opacity(lit ? 0.78 : 0.25),
-                            lineWidth: 2
-                        )
+                        .strokeBorder(ringColor, lineWidth: isCueHeld ? 2.0 : 1.5)
                 )
-                .shadow(color: isCueHeld ? Color.studioCue.opacity(0.55) : Color.studioCue.opacity(lit ? 0.22 : 0), radius: 7)
 
             Text("CUE")
-                .studioMono(size: 10, weight: .bold)
+                .studioNumericFont(.caption2, weight: .bold)
                 .foregroundStyle(Color.studioCue)
         }
         .frame(width: 48, height: 48)
-        .scaleEffect(isCueHeld ? 0.94 : 1.0)
-        .opacity(lit ? 1.0 : 0.35)
+        .scaleEffect(isCueHeld ? 0.96 : 1.0)
+        .opacity(lit ? 1.0 : 0.38)
         .contentShape(Circle())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -1361,37 +1414,40 @@ private struct DeckUnitView: View {
     }
 
     private var playPauseButton: some View {
-        Button {
+        let dark = colorScheme == .dark
+        let fillColor: Color = deck.playing
+            ? Color.studioOK.opacity(dark ? 0.22 : 0.14)
+            : Color.studioRaised
+        let ringColor: Color = deck.playing
+            ? Color.studioOK
+            : Color.studioOK.opacity(canPlay ? 0.65 : 0.24)
+
+        return Button {
             console.togglePlayDeck(deck.id)
         } label: {
             ZStack {
                 Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color(hex: "#1D2638"), Color(hex: "#111622"), Color(hex: "#0B0E17")],
-                            center: UnitPoint(x: 0.35, y: 0.30),
-                            startRadius: 2,
-                            endRadius: 30
-                        )
+                    .fill(fillColor)
+                    .overlay(
+                        Circle()
+                            .inset(by: 3)
+                            .strokeBorder(Color.studioLine, lineWidth: 0.75)
                     )
                     .overlay(
                         Circle()
-                            .strokeBorder(
-                                deck.playing ? Color.studioOK : Color.studioOK.opacity(canPlay ? 0.50 : 0.22),
-                                lineWidth: 2
-                            )
+                            .strokeBorder(ringColor, lineWidth: deck.playing ? 2.0 : 1.5)
                     )
-                    .shadow(color: deck.playing ? Color.studioOK.opacity(0.55) : .clear, radius: 9)
 
                 Image(systemName: deck.playing ? "pause.fill" : "play.fill")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(deck.playing ? Color.studioOK : Color.studioOK.opacity(0.85))
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Color.studioOK)
                     .offset(x: deck.playing ? 0 : 1)
             }
             .frame(width: 52, height: 52)
         }
         .buttonStyle(.plain)
         .disabled(!canPlay)
+        .opacity(canPlay ? 1.0 : 0.38)
         .help(deck.playing ? "Pausar Deck \(deck.id.rawValue)" : "Tocar Deck \(deck.id.rawValue)")
     }
 
@@ -1400,34 +1456,48 @@ private struct DeckUnitView: View {
     private var loopAndSlipRollPanel: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Label("AUTO LOOP", systemImage: "repeat")
-                    .studioMono(size: 9.5, weight: .bold)
-                    .foregroundStyle(Color.studioSubtle)
+                Label("Auto Loop", systemImage: "repeat")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
 
                 Spacer()
 
-                Button("1/2×") {
+                Button {
                     console.halveLoop(deck.id)
+                } label: {
+                    Text("1/2×")
+                        .studioNumericFont(.caption2, weight: .bold)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 9.5, weight: .bold)
-                .foregroundStyle(Color.studioWarn)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.studioWarn.opacity(0.12)))
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.studioWarn.opacity(0.40), lineWidth: 1))
+                .buttonStyle(
+                    ConsolePadButtonStyle(
+                        active: deck.loop != nil,
+                        accent: .studioWarn,
+                        cornerRadius: 4,
+                        restingOnCard: true,
+                        activeBorderOpacity: 0.5
+                    )
+                )
                 .disabled(deck.loop == nil)
 
-                Button("2×") {
+                Button {
                     console.doubleLoop(deck.id)
+                } label: {
+                    Text("2×")
+                        .studioNumericFont(.caption2, weight: .bold)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 9.5, weight: .bold)
-                .foregroundStyle(Color.studioOK)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4).fill(Color.studioOK.opacity(0.12)))
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.studioOK.opacity(0.40), lineWidth: 1))
+                .buttonStyle(
+                    ConsolePadButtonStyle(
+                        active: deck.loop != nil,
+                        accent: .studioOK,
+                        cornerRadius: 4,
+                        restingOnCard: true,
+                        activeBorderOpacity: 0.5
+                    )
+                )
                 .disabled(deck.loop == nil)
 
                 if let loop = deck.loop {
@@ -1435,14 +1505,19 @@ private struct DeckUnitView: View {
                         console.clearLoop(deck.id)
                     } label: {
                         Text("SAIR (\(formatBeatLength(loop.beats))b)")
-                            .studioMono(size: 9.5, weight: .bold)
-                            .foregroundStyle(Color.studioWarn)
+                            .studioNumericFont(.caption2, weight: .bold)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.studioWarn.opacity(0.20)))
-                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.studioWarn.opacity(0.55), lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(
+                        ConsolePadButtonStyle(
+                            active: true,
+                            accent: .studioWarn,
+                            cornerRadius: 4,
+                            restingOnCard: true,
+                            activeBorderOpacity: 0.75
+                        )
+                    )
                 }
             }
 
@@ -1454,20 +1529,18 @@ private struct DeckUnitView: View {
                         console.setBeatLoop(deck.id, beats: beats)
                     } label: {
                         Text("\(formatBeatLength(beats))b")
-                            .studioMono(size: 10.5, weight: .bold)
-                            .foregroundStyle(active ? accent : Color.studioFG)
+                            .studioNumericFont(.caption2, weight: .bold)
                             .frame(maxWidth: .infinity)
                             .frame(height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(active ? accent.opacity(0.22) : Color.studioPanel.opacity(0.85))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(active ? accent : Color.studioLine, lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(
+                        ConsolePadButtonStyle(
+                            active: active,
+                            accent: accent,
+                            cornerRadius: 6,
+                            restingOnCard: true
+                        )
+                    )
                     .disabled(!canPlay)
                 }
             }
@@ -1475,9 +1548,9 @@ private struct DeckUnitView: View {
             // Slip Roll (segurar para travar roll e voltar sincronizado)
             HStack(spacing: 5) {
                 Text("SLIP ROLL")
-                    .studioMono(size: 9, weight: .bold)
-                    .foregroundStyle(Color.studioWarn.opacity(0.85))
-                    .frame(width: 58, alignment: .leading)
+                    .studioNumericFont(.caption2, weight: .bold)
+                    .foregroundStyle(Color.studioCue)
+                    .frame(width: 62, alignment: .leading)
 
                 ForEach(slipRollLengths, id: \.self) { beats in
                     let active = deck.loop.map { $0.isSlipRoll && abs($0.beats - beats) < 0.01 } ?? false
@@ -1491,8 +1564,8 @@ private struct DeckUnitView: View {
                 }
             }
         }
-        .padding(9)
-        .studioWell(cornerRadius: 10)
+        .padding(10)
+        .studioCard(cornerRadius: 10)
     }
 
     // MARK: 8-Slot Hot Cue Pad Grid
@@ -1500,41 +1573,28 @@ private struct DeckUnitView: View {
     private var hotCuePadGrid: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("HOT CUES (8 PADS)")
-                    .studioMono(size: 9.5, weight: .bold)
-                    .foregroundStyle(Color.studioSubtle)
+                Text("Hot Cues (8 Pads)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
 
                 Spacer()
 
                 Button {
                     deleteCueMode.toggle()
                 } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: deleteCueMode ? "trash.fill" : "trash")
-                            .font(.system(size: 9.5))
-                        Text(deleteCueMode ? "MODO LIMPAR" : "LIMPAR")
-                            .studioMono(size: 9, weight: .bold)
-                    }
-                    .foregroundStyle(deleteCueMode ? Color.studioBad : Color.studioSubtle)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(deleteCueMode ? Color.studioBad.opacity(0.18) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(deleteCueMode ? Color.studioBad.opacity(0.55) : Color.clear, lineWidth: 1)
-                    )
+                    Label(deleteCueMode ? "Modo Limpar" : "Limpar", systemImage: deleteCueMode ? "trash.fill" : "trash")
+                        .font(.caption2.weight(.semibold))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .tint(deleteCueMode ? Color.studioBad : nil)
+                .controlSize(.mini)
                 .help("Ative para apagar Hot Cues ao clicar (ou use Shift+clique / clique direito)")
             }
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 4), spacing: 5) {
                 ForEach(0..<8, id: \.self) { idx in
                     let hc = deck.hotCues.first { $0.index == idx }
-                    let padColor = hc.map { Color(hex: $0.color) } ?? Color.studioSubtle
+                    let padColor = hc.map { Color.studioAdaptiveHex($0.color) } ?? Color.studioSubtle
                     let letter = String(UnicodeScalar(65 + idx) ?? "A")
 
                     Button {
@@ -1552,43 +1612,34 @@ private struct DeckUnitView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 3) {
                                 Text(hc.map { "\(letter) · B\(Int($0.beat.rounded()))" } ?? letter)
-                                    .studioMono(size: 9, weight: .bold)
+                                    .studioNumericFont(.caption2, weight: .bold)
                                     .foregroundStyle(hc != nil ? padColor : Color.studioSubtle)
                                 Spacer(minLength: 0)
                                 if deleteCueMode && hc != nil {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 8, weight: .bold))
+                                        .font(.caption2.weight(.bold))
                                         .foregroundStyle(Color.studioBad)
                                 }
                             }
 
                             Text(hc?.label ?? "DEFINIR")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(hc != nil ? Color.studioFG : Color.studioSubtle.opacity(0.75))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(hc != nil ? Color.studioFG : Color.studioSubtle)
                                 .lineLimit(1)
                         }
                         .padding(.horizontal, 6)
                         .padding(.vertical, 5)
                         .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(
-                                    hc != nil
-                                        ? padColor.opacity(deleteCueMode ? 0.10 : 0.18)
-                                        : Color.studioPanel.opacity(0.45)
-                                )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(
-                                    deleteCueMode && hc != nil
-                                        ? Color.studioBad.opacity(0.6)
-                                        : (hc != nil ? padColor.opacity(0.55) : Color.studioLine),
-                                    lineWidth: 1
-                                )
-                        )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(
+                        ConsolePadButtonStyle(
+                            active: hc != nil,
+                            accent: deleteCueMode && hc != nil ? .studioBad : padColor,
+                            cornerRadius: 7,
+                            restingOnCard: true,
+                            activeBorderOpacity: 0.65
+                        )
+                    )
                     .disabled(!canPlay)
                     .contextMenu {
                         if let hc {
@@ -1609,95 +1660,85 @@ private struct DeckUnitView: View {
                 }
             }
         }
-        .padding(9)
-        .studioWell(cornerRadius: 10)
+        .padding(10)
+        .studioCard(cornerRadius: 10)
     }
 
     // MARK: Performance FX (Backspin & Vinyl Brake)
 
     private var performanceTricksRow: some View {
         HStack(spacing: 6) {
-            let backspinActive = deck.trickActive == .backspin
-            let brakeActive = deck.trickActive == .brake
-
-            Button {
+            trickButton(
+                title: "BACKSPIN",
+                subtitle: "SPINBACK",
+                icon: "arrow.uturn.backward.circle.fill",
+                active: deck.trickActive == .backspin,
+                accent: .studioCue
+            ) {
                 console.triggerBackspin(deck.id)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .font(.system(size: 13))
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("BACKSPIN")
-                            .studioMono(size: 10, weight: .bold)
-                        Text("SPINBACK")
-                            .studioMono(size: 8, weight: .medium)
-                            .opacity(0.8)
-                    }
-                    Spacer(minLength: 0)
-                    if backspinActive {
-                        Text("ATIVO")
-                            .studioMono(size: 8.5, weight: .bold)
-                    }
-                }
-                .foregroundStyle(Color(hex: "#FDBA74"))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(hex: "#F97316").opacity(backspinActive ? 0.34 : 0.14))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color(hex: "#F97316").opacity(backspinActive ? 0.95 : 0.45), lineWidth: backspinActive ? 1.5 : 1)
-                )
             }
-            .buttonStyle(.plain)
-            .disabled(!canPlay)
 
-            Button {
+            trickButton(
+                title: "VINYL BRAKE",
+                subtitle: "FREIO VINIL",
+                icon: "record.circle",
+                active: deck.trickActive == .brake,
+                accent: .studioDeckB
+            ) {
                 console.triggerVinylBrake(deck.id)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "record.circle")
-                        .font(.system(size: 13))
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("VINYL BRAKE")
-                            .studioMono(size: 10, weight: .bold)
-                        Text("FREIO VINIL")
-                            .studioMono(size: 8, weight: .medium)
-                            .opacity(0.8)
-                    }
-                    Spacer(minLength: 0)
-                    if brakeActive {
-                        Text("ATIVO")
-                            .studioMono(size: 8.5, weight: .bold)
-                    }
-                }
-                .foregroundStyle(Color.studioDeckB)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.studioDeckB.opacity(brakeActive ? 0.34 : 0.14))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.studioDeckB.opacity(brakeActive ? 0.95 : 0.45), lineWidth: brakeActive ? 1.5 : 1)
-                )
             }
-            .buttonStyle(.plain)
-            .disabled(!canPlay)
         }
+    }
+
+    private func trickButton(
+        title: String,
+        subtitle: String,
+        icon: String,
+        active: Bool,
+        accent trickColor: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.callout)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title)
+                        .studioNumericFont(.caption2, weight: .bold)
+                    Text(subtitle)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Color.studioMuted)
+                }
+                Spacer(minLength: 0)
+                if active {
+                    Text("ATIVO")
+                        .studioNumericFont(.caption2, weight: .bold)
+                }
+            }
+            .foregroundStyle(trickColor)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(
+            ConsolePadButtonStyle(
+                active: active,
+                accent: trickColor,
+                cornerRadius: 8,
+                restingOnCard: false,
+                activeBorderOpacity: 0.95,
+                restingBorderColor: trickColor.opacity(0.42)
+            )
+        )
+        .disabled(!canPlay)
     }
 
     // MARK: Sincronizar CUE / Loop com MixPlan
 
     private var mixPlanSyncFooter: some View {
         HStack(spacing: 6) {
-            Text("SINCRONIZAR COM MIX:")
-                .studioMono(size: 9, weight: .semibold)
+            Text("Sincronizar com Mix:")
+                .font(.caption.weight(.medium))
                 .foregroundStyle(Color.studioSubtle)
 
             Spacer(minLength: 4)
@@ -1705,25 +1746,29 @@ private struct DeckUnitView: View {
             Button("CUE → Entrada") {
                 onPushCue(.cueIn)
             }
-            .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
 
             Button("CUE → Saída") {
                 onPushCue(.cueOut)
             }
-            .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
 
             if let loop = deck.loop, !loop.isSlipRoll {
                 Button {
                     onPushLoop()
                 } label: {
-                    Label("Salvar Loop", systemImage: "square.and.arrow.down")
+                    ProminentAccentLabel(title: "Salvar Loop", systemImage: "square.and.arrow.down")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
+                .buttonStyle(.borderedProminent)
+                .tint(Color.studioAccent)
+                .controlSize(.small)
             }
         }
-        .padding(.top, 4)
+        .padding(.top, 6)
         .overlay(alignment: .top) {
-            Divider().background(Color.studioLine)
+            Divider()
         }
     }
 }
@@ -1735,28 +1780,35 @@ private struct SlipRollPad: View {
     let onPress: () -> Void
     let onRelease: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isHeld = false
 
     var body: some View {
+        let dark = colorScheme == .dark
+        let lit = active || isHeld
+        let fill = lit
+            ? Color.studioWarn.opacity(dark ? 0.24 : 0.16)
+            : Color.studioPanel
+
         VStack(spacing: 1) {
             Text(label)
-                .studioMono(size: 10.5, weight: .bold)
+                .studioNumericFont(.caption2, weight: .bold)
             Text("SEGURAR")
-                .studioMono(size: 7.5, weight: .medium)
-                .foregroundStyle(Color.studioWarn.opacity(0.9))
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.studioCue)
         }
-        .foregroundStyle(active || isHeld ? Color.studioWarn : Color.studioFG)
+        .foregroundStyle(lit ? Color.studioCue : Color.studioFG)
         .frame(maxWidth: .infinity)
         .frame(height: 30)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(active || isHeld ? Color.studioWarn.opacity(0.28) : Color.studioPanel.opacity(0.65))
+                .fill(fill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(active || isHeld ? Color.studioWarn : Color.studioWarn.opacity(0.32), lineWidth: 1)
+                .strokeBorder(lit ? Color.studioCue : Color.studioCue.opacity(0.36), lineWidth: lit ? 1.25 : 1)
         )
-        .opacity(enabled ? 1.0 : 0.35)
+        .opacity(enabled ? 1.0 : 0.38)
         .contentShape(RoundedRectangle(cornerRadius: 6))
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -1835,7 +1887,7 @@ private struct MixerCenterView: View {
                     .foregroundStyle(Color.studioFX)
                     .frame(height: 46)
             }
-            .studioMono(size: 9, weight: .bold)
+            .studioNumericFont(.caption2, weight: .bold)
             .foregroundStyle(Color.studioSubtle)
             .frame(width: 28)
 
@@ -1850,40 +1902,41 @@ private struct MixerCenterView: View {
         let activeItem = colorFxItems.first { $0.type == console.state.colorFxType }
         return VStack(spacing: 6) {
             HStack {
-                Text("SOUND COLOR FX")
-                    .studioMono(size: 9.5, weight: .bold)
-                    .foregroundStyle(Color.studioSubtle)
+                Text("Sound Color FX")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
                 Spacer()
                 Text(activeItem?.label ?? "FILTER")
-                    .studioMono(size: 9.5, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
                     .foregroundStyle(Color.studioFX)
             }
 
             HStack(spacing: 4) {
                 ForEach(colorFxItems) { item in
                     let active = console.state.colorFxType == item.type
-                    Button(item.label) {
+                    Button {
                         console.setColorFxType(item.type)
+                    } label: {
+                        Text(item.label)
+                            .studioNumericFont(.caption2, weight: .bold)
+                            .foregroundStyle(active ? Color.studioFX : Color.studioMuted)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
                     }
-                    .buttonStyle(.plain)
-                    .studioMono(size: 9.5, weight: .bold)
-                    .foregroundStyle(active ? Color.studioFX : Color.studioMuted)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(active ? Color.studioFX.opacity(0.24) : Color.studioPanel.opacity(0.7))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(active ? Color.studioFX : Color.studioLine, lineWidth: 1)
+                    .buttonStyle(
+                        ConsolePadButtonStyle(
+                            active: active,
+                            accent: .studioFX,
+                            cornerRadius: 5,
+                            restingOnCard: true
+                        )
                     )
                     .help(item.hint)
                 }
             }
         }
         .padding(8)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 
     // MARK: 3. Faders de Canal + VU Meters (Deck A, Master, Deck B)
@@ -1892,7 +1945,7 @@ private struct MixerCenterView: View {
         HStack(alignment: .center, spacing: 8) {
             VStack(spacing: 4) {
                 Text("CH A")
-                    .studioMono(size: 9.5, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
                     .foregroundStyle(Color.studioAccent)
 
                 VerticalHardwareFader(
@@ -1906,35 +1959,29 @@ private struct MixerCenterView: View {
                     showCenterTick: false,
                     inverted: false,
                     height: 92,
-                    enabled: true
+                    enabled: true,
+                    restingOnCard: true
                 )
 
                 Text("\(Int((deckA.fader * 100).rounded()))%")
-                    .studioMono(size: 9.5, weight: .medium)
+                    .studioNumericFont(.caption2, weight: .medium)
                     .foregroundStyle(Color.studioSubtle)
             }
             .frame(maxWidth: .infinity)
 
-            // Ponte VU Estéreo: Deck A | Master | Deck B
+            // Ponte VU Estéreo em cavidade recuada `studioWell`
             HStack(spacing: 8) {
-                vuChannelColumn(label: "A", color: .studioAccent, left: console.vuA.0, right: console.vuA.1)
-                vuChannelColumn(label: "MST", color: .studioOK, left: console.vuMaster.0, right: console.vuMaster.1)
-                vuChannelColumn(label: "B", color: .studioDeckB, left: console.vuB.0, right: console.vuB.1)
+                vuChannelColumn(label: "A", color: .studioWellAccent, left: console.vuA.0, right: console.vuA.1)
+                vuChannelColumn(label: "MST", color: .studioWellOK, left: console.vuMaster.0, right: console.vuMaster.1)
+                vuChannelColumn(label: "B", color: .studioWellDeckB, left: console.vuB.0, right: console.vuB.1)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(hex: "#04060A"))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.studioLine, lineWidth: 1)
-            )
+            .studioWell(cornerRadius: 6)
 
             VStack(spacing: 4) {
                 Text("CH B")
-                    .studioMono(size: 9.5, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
                     .foregroundStyle(Color.studioDeckB)
 
                 VerticalHardwareFader(
@@ -1948,18 +1995,19 @@ private struct MixerCenterView: View {
                     showCenterTick: false,
                     inverted: false,
                     height: 92,
-                    enabled: true
+                    enabled: true,
+                    restingOnCard: true
                 )
 
                 Text("\(Int((deckB.fader * 100).rounded()))%")
-                    .studioMono(size: 9.5, weight: .medium)
+                    .studioNumericFont(.caption2, weight: .medium)
                     .foregroundStyle(Color.studioSubtle)
             }
             .frame(maxWidth: .infinity)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 9)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 
     private func vuChannelColumn(label: String, color: Color, left: Float, right: Float) -> some View {
@@ -1968,7 +2016,7 @@ private struct MixerCenterView: View {
                 .frame(width: 14, height: 96)
 
             Text(label)
-                .studioMono(size: 8.5, weight: .bold)
+                .studioNumericFont(.caption2, weight: .bold)
                 .foregroundStyle(color)
         }
     }
@@ -1978,53 +2026,50 @@ private struct MixerCenterView: View {
     private var beatFxSection: some View {
         VStack(spacing: 7) {
             HStack {
-                Label("BEAT FX", systemImage: "sparkles")
-                    .studioMono(size: 9.5, weight: .bold)
+                Label("Beat FX", systemImage: "sparkles")
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.studioFX)
 
                 Spacer()
 
-                HStack(spacing: 3) {
+                Picker(
+                    "Destino Beat FX",
+                    selection: Binding(
+                        get: { console.state.beatFxTarget },
+                        set: { console.setBeatFxTarget($0) }
+                    )
+                ) {
                     ForEach(BeatFxTarget.allCases) { target in
-                        let selected = console.state.beatFxTarget == target
-                        Button(target == .MASTER ? "MST" : target.rawValue) {
-                            console.setBeatFxTarget(target)
-                        }
-                        .buttonStyle(.plain)
-                        .studioMono(size: 9, weight: .bold)
-                        .foregroundStyle(selected ? Color.studioAccent : Color.studioSubtle)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(selected ? Color.studioAccent.opacity(0.22) : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(selected ? Color.studioAccent.opacity(0.55) : Color.clear, lineWidth: 1)
-                        )
+                        Text(target == .MASTER ? "MST" : target.rawValue)
+                            .tag(target)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+                .fixedSize()
             }
 
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                 ForEach(beatFxItems) { item in
                     let selected = console.state.beatFxType == item.type
-                    Button(item.label) {
+                    Button {
                         console.setBeatFxType(item.type)
+                    } label: {
+                        Text(item.label)
+                            .studioNumericFont(.caption2, weight: .semibold)
+                            .foregroundStyle(selected ? Color.studioFX : Color.studioMuted)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 24)
                     }
-                    .buttonStyle(.plain)
-                    .studioMono(size: 9.5, weight: .semibold)
-                    .foregroundStyle(selected ? Color.studioFG : Color.studioSubtle)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(selected ? Color.studioRaised : Color.studioPanel.opacity(0.55))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(selected ? Color.studioFX.opacity(0.65) : Color.studioLine, lineWidth: 1)
+                    .buttonStyle(
+                        ConsolePadButtonStyle(
+                            active: selected,
+                            accent: .studioFX,
+                            cornerRadius: 5,
+                            restingOnCard: true,
+                            activeBorderOpacity: 0.75
+                        )
                     )
                 }
             }
@@ -2033,21 +2078,23 @@ private struct MixerCenterView: View {
                 HStack(spacing: 2) {
                     ForEach(beatFxFractions, id: \.self) { beats in
                         let selected = abs(console.state.beatFxBeats - beats) < 0.01
-                        Button(formatBeatLength(beats)) {
+                        Button {
                             console.setBeatFxBeats(beats)
+                        } label: {
+                            Text(formatBeatLength(beats))
+                                .studioNumericFont(.caption2, weight: selected ? .bold : .medium)
+                                .foregroundStyle(selected ? Color.studioAccent : Color.studioSubtle)
+                                .padding(.horizontal, 5)
+                                .frame(height: 22)
                         }
-                        .buttonStyle(.plain)
-                        .studioMono(size: 9, weight: selected ? .bold : .medium)
-                        .foregroundStyle(selected ? Color.studioAccent : Color.studioSubtle)
-                        .padding(.horizontal, 5)
-                        .frame(height: 22)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(selected ? Color.studioRaised : Color.studioPanel.opacity(0.4))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(selected ? Color.studioAccent.opacity(0.55) : Color.studioLine, lineWidth: 1)
+                        .buttonStyle(
+                            ConsolePadButtonStyle(
+                                active: selected,
+                                accent: .studioAccent,
+                                cornerRadius: 4,
+                                restingOnCard: true,
+                                activeBorderOpacity: 0.65
+                            )
                         )
                     }
                 }
@@ -2071,28 +2118,27 @@ private struct MixerCenterView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 10))
+                            .font(.caption2)
                         Text(console.state.beatFxOn ? "ON" : "OFF")
-                            .studioMono(size: 10.5, weight: .bold)
+                            .studioNumericFont(.caption2, weight: .bold)
                     }
-                    .foregroundStyle(console.state.beatFxOn ? Color(hex: "#0A0D14") : Color.studioMuted)
                     .padding(.horizontal, 10)
                     .frame(height: 30)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(console.state.beatFxOn ? Color.studioFX : Color.studioPanel)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(console.state.beatFxOn ? Color.studioFX : Color.studioLineStrong, lineWidth: 1)
-                    )
-                    .shadow(color: console.state.beatFxOn ? Color.studioFX.opacity(0.65) : .clear, radius: 8)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(
+                    ConsolePadButtonStyle(
+                        active: console.state.beatFxOn,
+                        accent: .studioFX,
+                        solidWhenActive: true,
+                        cornerRadius: 7,
+                        restingOnCard: true,
+                        restingBorderColor: .studioLineStrong
+                    )
+                )
             }
         }
         .padding(9)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 
     // MARK: 5. Crossfader + Curva + Auto-Fade
@@ -2100,41 +2146,36 @@ private struct MixerCenterView: View {
     private var crossfaderSection: some View {
         VStack(spacing: 7) {
             HStack {
-                Label("CROSSFADER", systemImage: "arrow.left.arrow.right")
-                    .studioMono(size: 9.5, weight: .bold)
-                    .foregroundStyle(Color.studioSubtle)
+                Label("Crossfader", systemImage: "arrow.left.arrow.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
 
                 Spacer()
 
-                HStack(spacing: 3) {
+                Picker(
+                    "Curva do Crossfader",
+                    selection: Binding(
+                        get: { console.state.crossfaderCurve },
+                        set: { console.setCrossfaderCurve($0) }
+                    )
+                ) {
                     ForEach(CrossfaderCurve.allCases) { curve in
-                        let selected = console.state.crossfaderCurve == curve
-                        Button(curve.rawValue.uppercased()) {
-                            console.setCrossfaderCurve(curve)
-                        }
-                        .buttonStyle(.plain)
-                        .studioMono(size: 8.5, weight: .bold)
-                        .foregroundStyle(selected ? Color.studioFG : Color.studioSubtle)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(selected ? Color.studioRaised : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(selected ? Color.studioLineStrong : Color.clear, lineWidth: 1)
-                        )
+                        Text(curve.rawValue.uppercased())
+                            .tag(curve)
                     }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.mini)
+                .fixedSize()
             }
 
             HStack(spacing: 8) {
                 Button("A") {
                     console.setCrossfader(-1)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 10.5, weight: .bold)
+                .buttonStyle(.borderless)
+                .studioNumericFont(.caption, weight: .bold)
                 .foregroundStyle(Color.studioAccent)
 
                 HorizontalCrossfader(
@@ -2147,91 +2188,85 @@ private struct MixerCenterView: View {
                 Button("B") {
                     console.setCrossfader(1)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 10.5, weight: .bold)
+                .buttonStyle(.borderless)
+                .studioNumericFont(.caption, weight: .bold)
                 .foregroundStyle(Color.studioDeckB)
             }
 
             HStack(spacing: 5) {
-                Button("← A") {
+                Button {
                     console.autoFadeTo(-1, durationSec: 4.0)
+                } label: {
+                    Text("← A")
+                        .studioNumericFont(.caption2, weight: .bold)
+                        .foregroundStyle(Color.studioAccent)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 9.5, weight: .bold)
-                .foregroundStyle(Color.studioAccent)
-                .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.studioPanel.opacity(0.75)))
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.studioAccent.opacity(0.32), lineWidth: 1))
+                .buttonStyle(
+                    ConsolePadButtonStyle(
+                        cornerRadius: 5,
+                        restingOnCard: true,
+                        restingBorderColor: Color.studioAccent.opacity(0.35)
+                    )
+                )
 
-                Button("CENTRO") {
+                Button {
                     console.setCrossfader(0)
+                } label: {
+                    Text("CENTRO")
+                        .studioNumericFont(.caption2, weight: .semibold)
+                        .foregroundStyle(Color.studioMuted)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 9.5, weight: .semibold)
-                .foregroundStyle(Color.studioMuted)
-                .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.studioPanel.opacity(0.75)))
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.studioLine, lineWidth: 1))
+                .buttonStyle(ConsolePadButtonStyle(cornerRadius: 5, restingOnCard: true))
 
-                Button("B →") {
+                Button {
                     console.autoFadeTo(1, durationSec: 4.0)
+                } label: {
+                    Text("B →")
+                        .studioNumericFont(.caption2, weight: .bold)
+                        .foregroundStyle(Color.studioDeckB)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 24)
                 }
-                .buttonStyle(.plain)
-                .studioMono(size: 9.5, weight: .bold)
-                .foregroundStyle(Color.studioDeckB)
-                .frame(maxWidth: .infinity)
-                .frame(height: 24)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.studioPanel.opacity(0.75)))
-                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Color.studioDeckB.opacity(0.32), lineWidth: 1))
+                .buttonStyle(
+                    ConsolePadButtonStyle(
+                        cornerRadius: 5,
+                        restingOnCard: true,
+                        restingBorderColor: Color.studioDeckB.opacity(0.35)
+                    )
+                )
             }
         }
         .padding(9)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 
     // MARK: 6. DJ Sampler + Volume Master
 
     private var samplerAndMasterSection: some View {
-        HStack(spacing: 8) {
-            Button {
-                console.triggerNoiseRiser(beats: 4)
-            } label: {
-                VStack(spacing: 1) {
-                    Text("NOISE RISER (4b)")
-                        .studioMono(size: 9.5, weight: .bold)
-                    Text("SAMPLER")
-                        .studioMono(size: 8, weight: .medium)
-                        .opacity(0.75)
-                }
-                .foregroundStyle(Color.studioFX)
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.studioFX.opacity(0.14)))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.studioFX.opacity(0.45), lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-            .help("Disparar Noise Riser sincronizado em 4 batidas")
+        let subDropColor = MusicMetadata.effectMeta[.sub_drop]?.swiftUIColor ?? .studioFX
 
-            Button {
-                console.triggerSubDrop()
-            } label: {
-                VStack(spacing: 1) {
-                    Text("SUB DROP 808")
-                        .studioMono(size: 9.5, weight: .bold)
-                    Text("IMPACTO")
-                        .studioMono(size: 8, weight: .medium)
-                        .opacity(0.75)
-                }
-                .foregroundStyle(Color(hex: "#A5B4FC"))
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color(hex: "#6366F1").opacity(0.15)))
-                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color(hex: "#6366F1").opacity(0.48), lineWidth: 1))
+        return HStack(spacing: 8) {
+            samplerPadButton(
+                title: "NOISE RISER (4b)",
+                subtitle: "SAMPLER",
+                color: .studioFX,
+                help: "Disparar Noise Riser sincronizado em 4 batidas"
+            ) {
+                console.triggerNoiseRiser(beats: 4)
             }
-            .buttonStyle(.plain)
-            .help("Disparar Sub Drop 808 no downbeat")
+
+            samplerPadButton(
+                title: "SUB DROP 808",
+                subtitle: "IMPACTO",
+                color: subDropColor,
+                help: "Disparar Sub Drop 808 no downbeat"
+            ) {
+                console.triggerSubDrop()
+            }
 
             RotaryKnob(
                 value: Binding(
@@ -2246,7 +2281,38 @@ private struct MixerCenterView: View {
             )
         }
         .padding(8)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
+    }
+
+    private func samplerPadButton(
+        title: String,
+        subtitle: String,
+        color: Color,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 1) {
+                Text(title)
+                    .studioNumericFont(.caption2, weight: .bold)
+                Text(subtitle)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(Color.studioMuted)
+            }
+            .foregroundStyle(color)
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+        }
+        .buttonStyle(
+            ConsolePadButtonStyle(
+                active: true,
+                accent: color,
+                cornerRadius: 7,
+                restingOnCard: true,
+                activeBorderOpacity: 0.45
+            )
+        )
+        .help(help)
     }
 }
 
@@ -2271,17 +2337,17 @@ private struct ChannelEqColumnView: View {
         VStack(spacing: 8) {
             HStack(spacing: 5) {
                 Text("CH \(deck.id.rawValue)")
-                    .studioMono(size: 10, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
                     .foregroundStyle(accent)
 
                 Button {
                     console.resetDeckEQ(deck.id)
                 } label: {
                     Image(systemName: "arrow.counterclockwise")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(isDirty ? Color.studioFG : Color.studioSubtle.opacity(0.45))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .disabled(!isDirty)
                 .help("Resetar EQ e Color do Canal \(deck.id.rawValue)")
             }
@@ -2325,26 +2391,25 @@ private struct ChannelEqColumnView: View {
                 console.toggleDeckKill(deck.id, band: band)
             } label: {
                 Text("KILL")
-                    .studioMono(size: 8.5, weight: .bold)
+                    .studioNumericFont(.caption2, weight: .bold)
                     .foregroundStyle(killed ? Color.studioBad : Color.studioSubtle)
-                    .frame(width: 30, height: 20)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(killed ? Color.studioBad.opacity(0.24) : Color.studioWell)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(killed ? Color.studioBad : Color.studioLine, lineWidth: 1)
-                    )
+                    .frame(width: 34, height: 20)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(
+                ConsolePadButtonStyle(
+                    active: killed,
+                    accent: .studioBad,
+                    cornerRadius: 4,
+                    restingOnCard: false
+                )
+            )
             .help("Cortar totalmente \(band.rawValue.uppercased()) do Deck \(deck.id.rawValue)")
         }
         .frame(height: 42)
     }
 }
 
-// MARK: - Controles Físicos Customizados (Faders Verticais & Crossfader)
+// MARK: - Controles Físicos Vetoriais (Faders Verticais & Crossfader)
 
 private struct VerticalHardwareFader: View {
     @Binding var value: Double
@@ -2355,6 +2420,7 @@ private struct VerticalHardwareFader: View {
     let inverted: Bool
     let height: CGFloat
     let enabled: Bool
+    var restingOnCard: Bool = false
 
     private var span: Double {
         max(1e-6, range.upperBound - range.lowerBound)
@@ -2373,42 +2439,35 @@ private struct VerticalHardwareFader: View {
             let yCenter = 8 + CGFloat(1.0 - normalized) * trackH
 
             ZStack {
-                // Canaleta do fader
+                // Canaleta recuada do fader
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(Color(hex: "#05070B"))
+                    .fill(Color.studioWell)
                     .frame(width: 6, height: trackH + 6)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                            .strokeBorder(Color.studioLine, lineWidth: 1)
                     )
 
                 if showCenterTick {
                     Rectangle()
-                        .fill(Color.white.opacity(0.32))
+                        .fill(Color.studioLineStrong)
                         .frame(width: 22, height: 1)
                         .position(x: geo.size.width / 2, y: 8 + trackH * 0.5)
                 }
 
-                // Cap metálico deslizante
+                // Cap vetorial plano de precisão
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(hex: "#2B3448"), Color(hex: "#1A202E")],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                    .fill(restingOnCard ? Color.studioPanel : Color.studioRaised)
                     .frame(width: 26, height: capH)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                            .strokeBorder(Color.studioLineStrong, lineWidth: 1)
                     )
                     .overlay {
                         Rectangle()
                             .fill(accent)
                             .frame(width: 16, height: 2)
                     }
-                    .shadow(color: .black.opacity(0.65), radius: 3, y: 1)
                     .position(x: geo.size.width / 2, y: yCenter)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2454,37 +2513,30 @@ private struct HorizontalCrossfader: View {
 
             ZStack {
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(Color(hex: "#05070B"))
+                    .fill(Color.studioWell)
                     .frame(height: 6)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                            .strokeBorder(Color.studioLine, lineWidth: 1)
                     )
 
                 Rectangle()
-                    .fill(Color.white.opacity(0.28))
+                    .fill(Color.studioLineStrong)
                     .frame(width: 1, height: 18)
                     .position(x: geo.size.width / 2, y: geo.size.height / 2)
 
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(hex: "#2D374C"), Color(hex: "#19202E")],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
+                    .fill(Color.studioPanel)
                     .frame(width: 14, height: 22)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                            .strokeBorder(Color.studioLineStrong, lineWidth: 1)
                     )
                     .overlay {
                         Rectangle()
                             .fill(Color.studioFG)
                             .frame(width: 2, height: 14)
                     }
-                    .shadow(color: .black.opacity(0.65), radius: 3, y: 1)
                     .position(x: xPos, y: geo.size.height / 2)
             }
             .contentShape(Rectangle())

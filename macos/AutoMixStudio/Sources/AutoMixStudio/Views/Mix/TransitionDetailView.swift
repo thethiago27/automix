@@ -87,7 +87,7 @@ public struct TransitionDetailView: View {
 
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Curvas de automação")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.headline)
                         .foregroundStyle(Color.studioFG)
 
                     CurveEditorView(
@@ -114,7 +114,7 @@ public struct TransitionDetailView: View {
     @ViewBuilder
     private func headerSection(tr: PlanTransition, isPlayingThis: Bool) -> some View {
         let styleMeta = MusicMetadata.transitionStyleMeta[tr.style]
-        let styleColor = Color(hex: styleMeta?.color ?? "#22D3EE")
+        let styleColor = styleMeta?.swiftUIColor ?? .studioAccent
         let bpmDiffPct = tr.bpmA > 0 ? ((tr.bpmB - tr.bpmA) / tr.bpmA) * 100.0 : 0.0
 
         VStack(alignment: .leading, spacing: 14) {
@@ -122,7 +122,7 @@ public struct TransitionDetailView: View {
                 BadgePill("Transição \(index + 1) / \(totalTransitions)", color: .studioAccent)
                 BadgePill(styleMeta?.dj ?? tr.style.rawValue, color: styleColor)
                 Text("\(tr.beats) batidas · \(String(format: "%.1f", tr.durationSec)) s")
-                    .studioMono(size: 11.5)
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioMuted)
 
                 Spacer()
@@ -132,7 +132,7 @@ public struct TransitionDetailView: View {
                 } label: {
                     Label("Mesa DJ", systemImage: "record.circle")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                .buttonStyle(.bordered)
                 .help("Carregar este par nos Decks A e B da Mesa de DJ ao vivo")
 
                 Button {
@@ -160,7 +160,7 @@ public struct TransitionDetailView: View {
                         )
                     }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
+                .buttonStyle(.borderedProminent)
                 .disabled(auditioningIndex != nil && auditioningIndex != index)
             }
 
@@ -168,23 +168,23 @@ public struct TransitionDetailView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("DECK A · SAINDO")
-                            .studioMono(size: 10, weight: .bold)
+                        Text("Deck A · Saindo")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.studioAccent)
                         Spacer()
                         CamelotBadgeView(musicalKey: tr.keyA, compact: true)
                         Text(String(format: "%.1f BPM", tr.bpmA))
-                            .studioMono(size: 11)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioMuted)
                     }
                     Text(tr.fromName)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.headline)
                         .foregroundStyle(Color.studioFG)
                         .lineLimit(1)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
                 .overlay(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(Color.studioAccent)
@@ -194,35 +194,39 @@ public struct TransitionDetailView: View {
 
                 VStack(spacing: 4) {
                     Image(systemName: "arrow.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.studioMuted)
                         .frame(width: 28, height: 28)
-                        .background(Circle().fill(Color.studioWell).overlay(Circle().strokeBorder(Color.studioLine, lineWidth: 1)))
+                        .background(
+                            Circle()
+                                .fill(Color.studioRaised)
+                                .overlay(Circle().strokeBorder(Color.studioLine, lineWidth: 1))
+                        )
 
                     Text(String(format: "%+.1f%%", bpmDiffPct))
-                        .studioMono(size: 10, weight: .medium)
+                        .studioNumericFont(.caption2, weight: .medium)
                         .foregroundStyle(abs(bpmDiffPct) > 6 ? Color.studioWarn : Color.studioSubtle)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
-                        Text("DECK B · ENTRANDO")
-                            .studioMono(size: 10, weight: .bold)
+                        Text("Deck B · Entrando")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.studioDeckB)
                         Spacer()
                         CamelotBadgeView(musicalKey: tr.keyB, compact: true)
                         Text(String(format: "%.1f BPM", tr.bpmB))
-                            .studioMono(size: 11)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioMuted)
                     }
                     Text(tr.toName)
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.headline)
                         .foregroundStyle(Color.studioFG)
                         .lineLimit(1)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
                 .overlay(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(Color.studioDeckB)
@@ -254,7 +258,7 @@ public struct TransitionDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("Alinhamento de Cues & Sobreposição", systemImage: "timeline.selection")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 BadgePill("Camelot: \(tr.camelotRelation) (\(harmonyPct)%)", color: harmonyColor)
@@ -264,27 +268,27 @@ public struct TransitionDetailView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Saída Deck A: B\(exitStartA) → B\(cueOutA)")
-                        .studioMono(size: 11.5, weight: .semibold)
+                        .studioNumericFont(.caption, weight: .semibold)
                         .foregroundStyle(Color.studioAccent)
                     Text("Janela da faixa A: B\(cueInA) .. B\(cueOutA) (total \(totalA)b)")
-                        .studioMono(size: 10.5)
+                        .studioNumericFont(.caption2)
                         .foregroundStyle(Color.studioSubtle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Entrada Deck B: B\(cueInB) → B\(entryEndB)")
-                        .studioMono(size: 11.5, weight: .semibold)
+                        .studioNumericFont(.caption, weight: .semibold)
                         .foregroundStyle(Color.studioDeckB)
                     Text("Janela da faixa B: B\(cueInB) .. B\(cueOutB) (total \(totalB)b)")
-                        .studioMono(size: 10.5)
+                        .studioNumericFont(.caption2)
                         .foregroundStyle(Color.studioSubtle)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(10)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
             }
         }
         .padding(14)
@@ -306,7 +310,7 @@ public struct TransitionDetailView: View {
         let bassText = bassLevelText(issues: issues, bassClash: bassClash)
         let bassTone: Color = bassText == "Baixo" ? .studioOK : (bassText == "Moderado" ? .studioWarn : (bassText == "Alto" ? .studioBad : .studioFG))
 
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 138), spacing: 8)], spacing: 8) {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 144), spacing: 8)], spacing: 8) {
             TelemetryMetricCard(
                 label: "Ganho DDSP",
                 value: imp.map { String(format: "%+.0f%%", $0) } ?? "—",
@@ -358,14 +362,14 @@ public struct TransitionDetailView: View {
     private func styleSelectorSection(tr: PlanTransition) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Estilo da transição")
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.headline)
                 .foregroundStyle(Color.studioFG)
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 8) {
                 ForEach(Self.orderedStyles) { style in
                     if let meta = MusicMetadata.transitionStyleMeta[style] {
                         let active = tr.style == style
-                        let styleColor = Color(hex: meta.color)
+                        let styleColor = meta.swiftUIColor
 
                         Button {
                             guard style != tr.style else { return }
@@ -377,22 +381,22 @@ public struct TransitionDetailView: View {
                         } label: {
                             HStack(spacing: 10) {
                                 RoundedRectangle(cornerRadius: 2)
-                                    .fill(styleColor.opacity(active ? 1.0 : 0.45))
+                                    .fill(styleColor.opacity(active ? 1.0 : 0.48))
                                     .frame(width: 3)
                                     .padding(.vertical, 4)
 
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack {
                                         Text(meta.title)
-                                            .font(.system(size: 13, weight: .semibold))
+                                            .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(Color.studioFG)
                                         Spacer()
-                                        Text(meta.dj.uppercased())
-                                            .studioMono(size: 9.5, weight: .semibold)
+                                        Text(meta.dj)
+                                            .font(.caption2.weight(.semibold))
                                             .foregroundStyle(active ? styleColor : Color.studioSubtle)
                                     }
                                     Text(meta.desc)
-                                        .font(.system(size: 11.5))
+                                        .font(.caption)
                                         .foregroundStyle(Color.studioMuted)
                                         .lineLimit(2)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -403,11 +407,11 @@ public struct TransitionDetailView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(active ? styleColor.opacity(0.11) : Color.studioPanel)
+                                    .fill(active ? styleColor.opacity(0.12) : Color.studioPanel)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(active ? styleColor.opacity(0.6) : Color.studioLine, lineWidth: 1)
+                                    .strokeBorder(active ? styleColor.opacity(0.65) : Color.studioLine, lineWidth: active ? 1.5 : 1)
                             )
                             .opacity(pendingStyle == style ? 0.6 : 1.0)
                         }
@@ -427,22 +431,31 @@ public struct TransitionDetailView: View {
 
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Text("Duração em batidas")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color.studioMuted)
                         Text("\(tr.beats)b (\(String(format: "%.1f", tr.durationSec)) s)")
-                            .studioMono(size: 12, weight: .semibold)
+                            .studioNumericFont(.subheadline, weight: .semibold)
                             .foregroundStyle(Color.studioFG)
                     }
 
                     HStack(spacing: 6) {
                         ForEach([4, 8, 16, 32, 64], id: \.self) { preset in
-                            Button("\(preset)b") {
-                                Task { await store.updateTransition(index, patch: UpdateTransitionPatch(beats: preset)) }
-                            }
-                            .buttonStyle(StudioButtonStyle(variant: tr.beats == preset ? .primary : .secondary, size: .sm))
+                            Toggle(
+                                "\(preset)b",
+                                isOn: Binding(
+                                    get: { tr.beats == preset },
+                                    set: { isOn in
+                                        if isOn && tr.beats != preset {
+                                            Task { await store.updateTransition(index, patch: UpdateTransitionPatch(beats: preset)) }
+                                        }
+                                    }
+                                )
+                            )
+                            .toggleStyle(.button)
+                            .controlSize(.small)
                             .disabled(preset > maxOverlap || store.isBusy)
                         }
 
@@ -466,7 +479,7 @@ public struct TransitionDetailView: View {
 
                 Spacer()
 
-                VStack(alignment: .trailing, spacing: 6) {
+                VStack(alignment: .trailing, spacing: 8) {
                     HStack(spacing: 8) {
                         Picker("Estilo DDSP", selection: Binding(
                             get: { optimizeStyle ?? tr.style },
@@ -496,13 +509,13 @@ public struct TransitionDetailView: View {
                                 Text(isOptimizing ? "Otimizando…" : "Otimizar com DDSP")
                             }
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                        .buttonStyle(.borderedProminent)
                         .disabled(isOptimizing || store.isBusy)
                     }
 
                     HStack(spacing: 8) {
                         Text("Passos: \(Int(ddspSteps))")
-                            .studioMono(size: 11)
+                            .studioNumericFont(.caption)
                             .foregroundStyle(Color.studioSubtle)
                         Slider(value: $ddspSteps, in: 40...260, step: 20)
                             .frame(width: 140)
@@ -527,11 +540,11 @@ public struct TransitionDetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Label("Loops & Efeitos na Transição", systemImage: "repeat")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 Text("Deck A (saindo) e Deck B (entrando)")
-                    .font(.system(size: 11))
+                    .font(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
 
@@ -539,19 +552,21 @@ public struct TransitionDetailView: View {
                 // Loop-Out Deck A
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("LOOP-OUT DECK A")
-                            .studioMono(size: 10.5, weight: .bold)
+                        Text("Loop-Out · Deck A")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.studioAccent)
                         Spacer()
                         if tr.loopA != nil {
-                            Button("Desativar") {
+                            Button("Desativar", role: .destructive) {
                                 Task { await store.updateTransition(index, patch: UpdateTransitionPatch(clearLoopA: true)) }
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
 
                     HStack(spacing: 8) {
+                        let loopALengthOptions = Array(Set([0, 4, 8] + (tr.loopA.map { [Int($0.lengthBeats)] } ?? []))).sorted()
                         Picker("Tamanho Loop-Out", selection: Binding(
                             get: { tr.loopA.map { Int($0.lengthBeats) } ?? 0 },
                             set: { nextLen in
@@ -569,9 +584,9 @@ public struct TransitionDetailView: View {
                                 }
                             }
                         )) {
-                            Text("Desligado").tag(0)
-                            Text("Loop 4 batidas").tag(4)
-                            Text("Loop 8 batidas").tag(8)
+                            ForEach(loopALengthOptions, id: \.self) { len in
+                                Text(len == 0 ? "Desligado" : "Loop \(len) batidas").tag(len)
+                            }
                         }
                         .labelsHidden()
 
@@ -608,7 +623,7 @@ public struct TransitionDetailView: View {
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Repetições")
-                                    .studioMono(size: 10)
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                                 Picker("", selection: Binding(
                                     get: { loopA.repeats },
@@ -629,24 +644,26 @@ public struct TransitionDetailView: View {
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
 
                 // Loop-In Teaser Deck B
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("LOOP-IN TEASER DECK B")
-                            .studioMono(size: 10.5, weight: .bold)
+                        Text("Loop-In Teaser · Deck B")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.studioDeckB)
                         Spacer()
                         if tr.loopB != nil {
-                            Button("Desativar") {
+                            Button("Desativar", role: .destructive) {
                                 Task { await store.updateTransition(index, patch: UpdateTransitionPatch(clearLoopB: true)) }
                             }
-                            .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
 
                     HStack(spacing: 8) {
+                        let loopBLengthOptions = Array(Set([0, 4, 8] + (tr.loopB.map { [Int($0.lengthBeats)] } ?? []))).sorted()
                         Picker("Tamanho Loop-In", selection: Binding(
                             get: { tr.loopB.map { Int($0.lengthBeats) } ?? 0 },
                             set: { nextLen in
@@ -664,9 +681,9 @@ public struct TransitionDetailView: View {
                                 }
                             }
                         )) {
-                            Text("Desligado").tag(0)
-                            Text("Teaser 4 batidas").tag(4)
-                            Text("Teaser 8 batidas").tag(8)
+                            ForEach(loopBLengthOptions, id: \.self) { len in
+                                Text(len == 0 ? "Desligado" : "Teaser \(len) batidas").tag(len)
+                            }
                         }
                         .labelsHidden()
 
@@ -703,7 +720,7 @@ public struct TransitionDetailView: View {
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("Repetições")
-                                    .studioMono(size: 10)
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                                 Picker("", selection: Binding(
                                     get: { loopB.repeats },
@@ -724,10 +741,10 @@ public struct TransitionDetailView: View {
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
             }
 
-            Divider().background(Color.studioLine)
+            Divider()
 
             // FX Saída (Deck A) e FX Entrada (Deck B)
             HStack(alignment: .top, spacing: 12) {
@@ -796,17 +813,18 @@ public struct TransitionDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "wand.and.stars")
-                    .font(.system(size: 11))
+                    .font(.caption)
                     .foregroundStyle(accent)
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
                 Spacer()
                 if effect != nil {
-                    Button("Limpar") {
+                    Button("Limpar", role: .destructive) {
                         onSelectKind(nil)
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
                 }
             }
 
@@ -840,7 +858,7 @@ public struct TransitionDetailView: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Duração FX")
-                            .studioMono(size: 10)
+                            .font(.caption)
                             .foregroundStyle(Color.studioSubtle)
                         Picker("", selection: Binding(
                             get: { Int(effect.durationBeats) },
@@ -863,7 +881,7 @@ public struct TransitionDetailView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 
     // MARK: - Tempo Ramp & Stems
@@ -873,7 +891,7 @@ public struct TransitionDetailView: View {
         HStack(alignment: .top, spacing: 16) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Ajuste de andamento (Tempo Ramp)")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
 
                 Picker("", selection: Binding(
@@ -904,7 +922,7 @@ public struct TransitionDetailView: View {
                     }
                 )) {
                     Text("Separação de faixas (Stems)")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.studioFG)
                 }
                 .toggleStyle(.switch)
@@ -939,7 +957,7 @@ public struct TransitionDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Audição da Transição & Espectrograma", systemImage: "waveform")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
 
                 Spacer()
@@ -964,7 +982,8 @@ public struct TransitionDetailView: View {
                 } label: {
                     Label(isPlayingThis ? "Pausar" : "Ouvir Transição", systemImage: isPlayingThis ? "pause.fill" : "play.fill")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(auditioningIndex != nil && auditioningIndex != index)
             }
 
@@ -995,11 +1014,11 @@ public struct TransitionDetailView: View {
                         aud.kickShiftMs
                     )
                 )
-                .studioMono(size: 11)
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioSubtle)
             } else {
                 Text("Clique em \"Ouvir Transição\" para renderizar a prévia com alinhamento de bumbo e espectrograma Mel.")
-                    .font(.system(size: 12))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             }
         }
@@ -1051,7 +1070,7 @@ struct AuditIssueListView: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(Color.studioOK)
                     Text(okText)
-                        .font(.system(size: 13))
+                        .font(.callout)
                         .foregroundStyle(Color.studioOK)
                 }
                 .padding(.horizontal, 12)
@@ -1059,10 +1078,10 @@ struct AuditIssueListView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.studioOK.opacity(0.08))
+                        .fill(Color.studioOK.opacity(0.09))
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(Color.studioOK.opacity(0.24), lineWidth: 1)
+                                .strokeBorder(Color.studioOK.opacity(0.26), lineWidth: 1)
                         )
                 )
             }
@@ -1080,15 +1099,15 @@ struct AuditIssueListView: View {
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text("\(label): ")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.callout.weight(.semibold))
                                 .foregroundStyle(tone)
                             + Text(issue.title)
-                                .font(.system(size: 13))
+                                .font(.callout)
                                 .foregroundStyle(Color.studioFG)
 
                             if !issue.fix.isEmpty {
                                 Text(issue.fix)
-                                    .font(.system(size: 12))
+                                    .font(.subheadline)
                                     .foregroundStyle(Color.studioMuted)
                             }
 
@@ -1100,14 +1119,15 @@ struct AuditIssueListView: View {
                                 }
                             } label: {
                                 Text(expanded ? "Ocultar detalhe técnico" : "Detalhe técnico")
-                                    .font(.system(size: 11))
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
 
                             if expanded {
                                 Text(issue.technical)
-                                    .studioMono(size: 11)
+                                    .studioNumericFont(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                                     .textSelection(.enabled)
                                     .padding(.top, 2)
@@ -1118,7 +1138,7 @@ struct AuditIssueListView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(tone.opacity(issue.level == .info ? 0.04 : 0.08))
+                            .fill(tone.opacity(issue.level == .info ? 0.05 : 0.09))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .strokeBorder(tone.opacity(0.28), lineWidth: 1)
@@ -1137,19 +1157,19 @@ private struct TelemetryMetricCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(label.uppercased())
-                .studioMono(size: 9.5, weight: .medium)
-                .foregroundStyle(Color.studioSubtle)
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Color.studioMuted)
                 .lineLimit(1)
             Text(value)
-                .studioMono(size: 13, weight: .semibold)
+                .studioNumericFont(.subheadline, weight: .semibold)
                 .foregroundStyle(tone)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .studioWell(cornerRadius: 8)
+        .studioCard(cornerRadius: 8)
     }
 }
 
@@ -1169,7 +1189,7 @@ private struct BeatStepFieldView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(label)
-                .studioMono(size: 10)
+                .font(.caption)
                 .foregroundStyle(Color.studioSubtle)
                 .lineLimit(1)
 
@@ -1177,18 +1197,20 @@ private struct BeatStepFieldView: View {
                 Button("−\(Int(step))") {
                     onCommit(clamp(value - step))
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(value <= minValue)
 
                 Text(value.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(value))" : String(format: "%.1f", value))
-                    .studioMono(size: 12, weight: .semibold)
+                    .studioNumericFont(.callout, weight: .semibold)
                     .foregroundStyle(Color.studioFG)
                     .frame(minWidth: 38)
 
                 Button("+\(Int(step))") {
                     onCommit(clamp(value + step))
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(value >= maxValue)
             }
         }

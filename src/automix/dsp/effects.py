@@ -21,6 +21,7 @@ Todos os efeitos operam em estéreo canônico `(2, N)` float32, parametrizados e
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -28,7 +29,7 @@ import pedalboard
 from scipy import interpolate, signal
 
 from ..domain import BeatGrid, EffectSpec, LoopSpec
-from .crossover import apply_3band_isolator
+from .crossover import apply_3band_isolator, design_lr4_3band, split_3band
 from .filters import dj_color_filter, svf_filter
 from .stretch import ensure_stereo
 
@@ -39,6 +40,81 @@ except ImportError:  # pragma: no cover
         def _wrap(fn):
             return fn
         return _wrap
+
+
+def _lr4_hpf_sos(fc: float, sr: int) -> np.ndarray:
+    """Linkwitz-Riley de 4ª ordem (24 dB/oitava) passa-altas para isolar sub-graves."""
+    wn = min(max(20.0, float(fc)) / (0.5 * float(sr)), 0.45)
+    sos_b2 = signal.butter(2, wn, btype="highpass", output="sos")
+    return np.vstack([sos_b2, sos_b2])
+
+
+def _apply_mid_high_fx(
+    audio: np.ndarray,
+    sr: int,
+    fn: Callable[[np.ndarray], np.ndarray],
+    low_hz: float = 220.0,
+    high_hz: float = 2500.0,
+) -> np.ndarray:
+    """Mantém `< low_hz` 100% seco/mono-coerente via LR4+APF enquanto aplica `fn` em MID+HIGH."""
+    x = ensure_stereo(audio)
+    fc_lo = max(200.0, float(low_hz))
+    fc_hi = min(0.45 * float(sr), max(fc_lo * 2.0, float(high_hz)))
+    if fc_lo >= fc_hi or fc_hi >= 0.48 * float(sr):
+        return ensure_stereo(fn(x))
+    crossover = design_lr4_3band(sr, low_hz=fc_lo, high_hz=fc_hi)
+    low, mid, high = split_3band(x, sr, crossover=crossover)
+    mid_high = (mid + high).astype(np.float32)
+    fx_mh = ensure_stereo(fn(mid_high))
+    if fx_mh.shape[1] != low.shape[1]:
+        return fx_mh.astype(np.float32)
+    return (low + fx_mh).astype(np.float32)
+
+
+def _tile_power_complementary(grain: np.ndarray, length: int, fade: int) -> np.ndarray:
+    """Overlap-add circular potência-complementar ajustado à fase (Fink, Holters & Zölzer, DAFx-16).
+
+    Preserva exatamente o período `gl = grain.shape[1]` sem deriva rítmica nem queda contra zeros:
+    mede a correlação normalizada `r in [-1, 1]` entre `g[:, -f:]` e `g[:, :f]` e normaliza os pesos
+    lineares `w0, wi0 = 1 - w0` por `sqrt(w0^2 + 2*r*w0*wi0 + wi0^2 + 1e-12)`.
+    """
+    g = ensure_stereo(grain)
+    gl = g.shape[1]
+    if gl < 8 or length <= 0:
+        return np.zeros((2, max(0, length)), dtype=np.float32)
+
+    f = min(int(fade), gl // 4)
+    buf = np.zeros((2, length), dtype=np.float32)
+
+    w: np.ndarray | None = None
+    wi: np.ndarray | None = None
+    if f > 1:
+        tail_f = g[:, gl - f : gl].astype(np.float64)
+        head_f = g[:, :f].astype(np.float64)
+        den = float(np.sqrt(np.sum(tail_f * tail_f) * np.sum(head_f * head_f)))
+        r_raw = float(np.clip(np.sum(tail_f * head_f) / den, -1.0, 1.0)) if den > 1e-12 else 1.0
+        r = float(np.clip(r_raw, -0.99, 1.0))
+        w0 = np.linspace(0.0, 1.0, f, dtype=np.float64)
+        wi0 = 1.0 - w0
+        norm = np.sqrt(w0 * w0 + 2.0 * r * w0 * wi0 + wi0 * wi0 + 1e-12)
+        w = (w0 / norm).astype(np.float32)[None, :]
+        wi = (wi0 / norm).astype(np.float32)[None, :]
+
+    pos = 0
+    first = True
+    while pos < length:
+        take = min(gl, length - pos)
+        seg = g[:, :take]
+        if not first and w is not None and wi is not None:
+            ov = min(f, take)
+            buf[:, pos : pos + ov] = g[:, gl - f : gl - f + ov] * wi[:, :ov] + seg[:, :ov] * w[:, :ov]
+            if take > ov:
+                buf[:, pos + ov : pos + take] = seg[:, ov:take]
+        else:
+            buf[:, pos : pos + take] = seg
+        pos += gl
+        first = False
+    return buf
 
 
 @njit(cache=True)
@@ -140,21 +216,22 @@ def effect_echo_out(
     tone_low_hz: float = 320.0,
     tone_high_hz: float = 5200.0,
     tail_beats: float = 0.0,
+    wet_only: bool = False,
 ) -> np.ndarray:
     """Echo Out de DJ sincronizado ao BPM (padrão 3/4 de batida = dotted eighth).
 
-    O sinal seco (dry) entra no delay e faz fade-out suave a partir de `dry_fade_start`,
-    deixando as repetições quentes em ping-pong decaírem no ritmo da música.
+    O sinal seco (dry) entra no delay via HPF LR4 >= 200 Hz e faz fade-out suave a partir de
+    `dry_fade_start`, deixando as repetições quentes em ping-pong decaírem no ritmo da música.
     """
     x = ensure_stereo(audio)
     n = x.shape[1]
-    tail_samples = max(0, int(round(tail_beats * (60.0 / bpm) * sr)))
+    tail_samples = max(0, int(round(max(0.0, float(tail_beats)) * (60.0 / max(20.0, float(bpm))) * sr)))
     total = n + tail_samples
 
     padded = np.zeros((2, total), dtype=np.float32)
     padded[:, :n] = x
 
-    delay_sec = max(0.02, subdivision * (60.0 / bpm))
+    delay_sec = max(0.02, subdivision * (60.0 / max(20.0, float(bpm))))
     delay_samples = max(1, int(round(delay_sec * sr)))
 
     # Envelope de envio (send) e do sinal seco (dry)
@@ -170,19 +247,29 @@ def effect_echo_out(
     # O envio fica ativo enquanto há sinal antes do corte seco
     send_env = dry_env.copy()
 
+    # Isolamento LR4 >= 200 Hz no envio e na saída wet para nunca embolar sub-graves (< 200 Hz)
+    hpf_send_hz = max(200.0, min(260.0, float(tone_low_hz)))
+    sos_send = _lr4_hpf_sos(hpf_send_hz, sr)
+    send_sig = signal.sosfilt(sos_send, padded, axis=1).astype(np.float32)
+
     # Coeficientes dos filtros 1-polo LP/HP no loop de realimentação
+    eff_low_hz = max(200.0, float(tone_low_hz))
     lp_alpha = 1.0 - math.exp(-2.0 * math.pi * tone_high_hz / sr)
-    rc_hp = 1.0 / (2.0 * math.pi * tone_low_hz)
+    rc_hp = 1.0 / (2.0 * math.pi * eff_low_hz)
     dt = 1.0 / sr
     hp_alpha = rc_hp / (rc_hp + dt)
 
     wet_l, wet_r = _pingpong_delay_kernel(
-        padded[0], padded[1], send_env, delay_samples,
+        send_sig[0], send_sig[1], send_env, delay_samples,
         float(np.clip(feedback, 0.0, 0.92)), float(lp_alpha), float(hp_alpha),
     )
     wet = np.stack([wet_l, wet_r], axis=0)
+    wet = signal.sosfilt(_lr4_hpf_sos(max(200.0, hpf_send_hz - 20.0), sr), wet, axis=1).astype(np.float32)
+    wet_scaled = (wet * np.float32(wet_mix)).astype(np.float32)
 
-    out = padded * dry_env[None, :] + wet * np.float32(wet_mix)
+    if wet_only:
+        return wet_scaled
+    out = padded * dry_env[None, :] + wet_scaled
     return out.astype(np.float32)
 
 
@@ -196,19 +283,21 @@ def effect_reverb_wash(
     dry_end: float = 0.15,
     pre_hpf_hz: float = 220.0,
     tail_seconds: float = 0.0,
+    wet_only: bool = False,
 ) -> np.ndarray:
-    """Wash de reverb crescente (estilo build-up/transição atmosférica) com pré-HPF limpo."""
+    """Wash de reverb crescente (estilo build-up/transição atmosférica) com pré-HPF LR4 >= 200 Hz."""
     x = ensure_stereo(audio)
     n = x.shape[1]
-    tail_samples = max(0, int(round(tail_seconds * sr)))
+    tail_samples = max(0, int(round(max(0.0, float(tail_seconds)) * sr)))
     total = n + tail_samples
 
     padded = np.zeros((2, total), dtype=np.float32)
     padded[:, :n] = x
 
-    # Pré-filtro HPF no envio do reverb para nunca embolar sub-graves
-    sos = signal.butter(2, min(pre_hpf_hz / (0.5 * sr), 0.45), btype="highpass", output="sos")
-    rev_in = signal.sosfilt(sos, padded, axis=1).astype(np.float32)
+    # Pré-filtro HPF LR4 >= 200 Hz no envio e retorno do reverb para nunca embolar sub-graves
+    hpf_fc = max(200.0, float(pre_hpf_hz))
+    sos_lr4 = _lr4_hpf_sos(hpf_fc, sr)
+    rev_in = signal.sosfilt(sos_lr4, padded, axis=1).astype(np.float32)
 
     board = pedalboard.Pedalboard([
         pedalboard.Reverb(
@@ -220,6 +309,7 @@ def effect_reverb_wash(
         )
     ])
     wet = ensure_stereo(board(rev_in, float(sr)))
+    wet = signal.sosfilt(sos_lr4, wet, axis=1).astype(np.float32)
 
     u = np.linspace(0.0, 1.0, n, dtype=np.float32)
     wet_env = np.full(total, float(wet_end), dtype=np.float32)
@@ -228,7 +318,10 @@ def effect_reverb_wash(
     dry_env = np.zeros(total, dtype=np.float32)
     dry_env[:n] = 1.0 + (float(dry_end) - 1.0) * (u ** 1.6)
 
-    out = padded * dry_env[None, :] + wet * wet_env[None, :]
+    wet_scaled = (wet * wet_env[None, :]).astype(np.float32)
+    if wet_only:
+        return wet_scaled
+    out = padded * dry_env[None, :] + wet_scaled
     return out.astype(np.float32)
 
 
@@ -364,28 +457,38 @@ def effect_flanger(
     max_ms: float = 5.5,
     feedback: float = 0.45,
     mix: float = 0.5,
+    isolate_low: bool = True,
+    low_hz: float = 220.0,
 ) -> np.ndarray:
-    """Flanger estéreo com LFO sincronizado a `period_beats` batidas (desfasado 90° em R)."""
+    """Flanger estéreo com LFO sincronizado a `period_beats` batidas (desfasado 90° em R).
+
+    Com `isolate_low=True`, mantém `< 200 Hz` 100% seco/mono-coerente via crossover LR4+APF.
+    """
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 16:
         return x.copy()
 
-    t = np.arange(n, dtype=np.float64) / float(sr)
-    lfo_hz = (bpm / 60.0) / max(0.25, float(period_beats))
-    min_s = min_ms * 1e-3 * sr
-    max_s = max_ms * 1e-3 * sr
-    mid_s = 0.5 * (min_s + max_s)
-    amp_s = 0.5 * (max_s - min_s)
+    def _run(sig: np.ndarray) -> np.ndarray:
+        t = np.arange(n, dtype=np.float64) / float(sr)
+        lfo_hz = (bpm / 60.0) / max(0.25, float(period_beats))
+        min_s = min_ms * 1e-3 * sr
+        max_s = max_ms * 1e-3 * sr
+        mid_s = 0.5 * (min_s + max_s)
+        amp_s = 0.5 * (max_s - min_s)
 
-    d_l = mid_s + amp_s * np.sin(2.0 * np.pi * lfo_hz * t)
-    d_r = mid_s + amp_s * np.sin(2.0 * np.pi * lfo_hz * t + 0.5 * np.pi)
+        d_l = mid_s + amp_s * np.sin(2.0 * np.pi * lfo_hz * t)
+        d_r = mid_s + amp_s * np.sin(2.0 * np.pi * lfo_hz * t + 0.5 * np.pi)
 
-    fb = float(np.clip(feedback, -0.85, 0.85))
-    mx = float(np.clip(mix, 0.0, 1.0))
-    out_l = _flanger_channel_kernel(x[0], d_l, fb, mx)
-    out_r = _flanger_channel_kernel(x[1], d_r, fb, mx)
-    return np.stack([out_l, out_r], axis=0)
+        fb = float(np.clip(feedback, -0.85, 0.85))
+        mx = float(np.clip(mix, 0.0, 1.0))
+        out_l = _flanger_channel_kernel(sig[0], d_l, fb, mx)
+        out_r = _flanger_channel_kernel(sig[1], d_r, fb, mx)
+        return np.stack([out_l, out_r], axis=0)
+
+    if isolate_low:
+        return _apply_mid_high_fx(x, sr, _run, low_hz=low_hz)
+    return _run(x)
 
 
 def effect_eq_kill(
@@ -467,8 +570,13 @@ def effect_trans_gate(
     attack_ms: float = 4.0,
     release_ms: float = 12.0,
     pattern: tuple[int, ...] | list[int] | None = None,
+    isolate_low: bool = True,
+    low_hz: float = 220.0,
 ) -> np.ndarray:
-    """Trance Gate / Chopper estilo Pioneer DJM Trans sincronizado ao BPM (zero cliques)."""
+    """Trance Gate / Chopper estilo Pioneer DJM Trans sincronizado ao BPM (zero cliques).
+
+    Com `isolate_low=True`, mantém `< 200 Hz` seco para o bumbo/sub-baixo continuar sólido.
+    """
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 32:
@@ -493,6 +601,9 @@ def effect_trans_gate(
     rel = 1.0 - math.exp(-1.0 / max(1.0, (max(0.5, float(release_ms)) * 1e-3) * sr))
     smooth = _smooth_gate_kernel(raw_gate, atk, rel)
     gain = (1.0 - dep) + dep * smooth
+
+    if isolate_low:
+        return _apply_mid_high_fx(x, sr, lambda mh: (mh * gain[None, :]).astype(np.float32), low_hz=low_hz)
     return (x * gain[None, :]).astype(np.float32)
 
 
@@ -531,35 +642,45 @@ def effect_phaser(
     stages: int = 6,
     feedback: float = 0.45,
     mix: float = 0.55,
+    isolate_low: bool = True,
+    low_hz: float = 220.0,
 ) -> np.ndarray:
-    """Phaser estéreo de 6 estágios All-Pass com LFO sincronizado ao compasso (90° L/R)."""
+    """Phaser estéreo de 6 estágios All-Pass com LFO sincronizado ao compasso (90° L/R).
+
+    Com `isolate_low=True`, mantém `< 200 Hz` 100% seco/mono-coerente via crossover LR4+APF.
+    """
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 32:
         return x.copy()
 
-    t = np.arange(n, dtype=np.float64) / float(sr)
-    lfo_hz = (max(20.0, float(bpm)) / 60.0) / max(0.5, float(period_beats))
-    lo = max(40.0, float(min_hz))
-    hi = min(sr * 0.42, max(lo + 40.0, float(max_hz)))
-    log_lo, log_hi = math.log(lo), math.log(hi)
+    def _run(sig: np.ndarray) -> np.ndarray:
+        t = np.arange(n, dtype=np.float64) / float(sr)
+        lfo_hz = (max(20.0, float(bpm)) / 60.0) / max(0.5, float(period_beats))
+        lo = max(40.0, float(min_hz))
+        hi = min(sr * 0.42, max(lo + 40.0, float(max_hz)))
+        log_lo, log_hi = math.log(lo), math.log(hi)
 
-    lfo_l = 0.5 * (1.0 + np.sin(2.0 * np.pi * lfo_hz * t))
-    lfo_r = 0.5 * (1.0 + np.sin(2.0 * np.pi * lfo_hz * t + 0.5 * np.pi))
+        lfo_l = 0.5 * (1.0 + np.sin(2.0 * np.pi * lfo_hz * t))
+        lfo_r = 0.5 * (1.0 + np.sin(2.0 * np.pi * lfo_hz * t + 0.5 * np.pi))
 
-    fc_l = np.exp(log_lo + (log_hi - log_lo) * lfo_l)
-    fc_r = np.exp(log_lo + (log_hi - log_lo) * lfo_r)
-    tan_l = np.tan(np.pi * fc_l / float(sr))
-    tan_r = np.tan(np.pi * fc_r / float(sr))
-    a_l = (tan_l - 1.0) / (tan_l + 1.0)
-    a_r = (tan_r - 1.0) / (tan_r + 1.0)
+        fc_l = np.exp(log_lo + (log_hi - log_lo) * lfo_l)
+        fc_r = np.exp(log_lo + (log_hi - log_lo) * lfo_r)
+        tan_l = np.tan(np.pi * fc_l / float(sr))
+        tan_r = np.tan(np.pi * fc_r / float(sr))
+        a_l = (tan_l - 1.0) / (tan_l + 1.0)
+        a_r = (tan_r - 1.0) / (tan_r + 1.0)
 
-    n_st = max(2, min(12, int(stages)))
-    fb = float(np.clip(feedback, -0.82, 0.82))
-    mx = float(np.clip(mix, 0.0, 1.0))
-    out_l = _phaser_channel_kernel(x[0], a_l, n_st, fb, mx)
-    out_r = _phaser_channel_kernel(x[1], a_r, n_st, fb, mx)
-    return np.stack([out_l, out_r], axis=0)
+        n_st = max(2, min(12, int(stages)))
+        fb = float(np.clip(feedback, -0.82, 0.82))
+        mx = float(np.clip(mix, 0.0, 1.0))
+        out_l = _phaser_channel_kernel(sig[0], a_l, n_st, fb, mx)
+        out_r = _phaser_channel_kernel(sig[1], a_r, n_st, fb, mx)
+        return np.stack([out_l, out_r], axis=0)
+
+    if isolate_low:
+        return _apply_mid_high_fx(x, sr, _run, low_hz=low_hz)
+    return _run(x)
 
 
 def effect_noise_riser(
@@ -616,12 +737,13 @@ def effect_spiral_echo(
     pitch_ratio: float = 1.06,
     dry_fade_start: float = 0.50,
     tail_beats: float = 2.0,
+    wet_only: bool = False,
 ) -> np.ndarray:
     """Pioneer DJM Spiral / Pitch Echo: cada repetição no BPM desloca o pitch em espiral estéreo."""
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 32:
-        return x.copy()
+        return np.zeros_like(x) if wet_only else x.copy()
 
     beat_sec = 60.0 / max(20.0, float(bpm))
     delay_samples = max(64, int(round(max(0.0625, float(subdivision)) * beat_sec * sr)))
@@ -639,7 +761,8 @@ def effect_spiral_echo(
     out = np.zeros((2, total), dtype=np.float32)
     out[:, :n] = x * dry_env[None, :]
 
-    # Filtro passa-banda quente para as espirais
+    # HPF LR4 >= 200 Hz no envio e retorno + passa-banda quente para as espirais
+    sos_hpf = _lr4_hpf_sos(240.0, sr)
     lo_n = min(300.0 / (0.5 * sr), 0.40)
     hi_n = min(5600.0 / (0.5 * sr), 0.46)
     sos_bp = signal.butter(2, [lo_n, hi_n], btype="bandpass", output="sos")
@@ -648,29 +771,28 @@ def effect_spiral_echo(
     pr = float(np.clip(pitch_ratio, 0.80, 1.25))
     wet = np.zeros((2, total), dtype=np.float32)
 
-    tap = signal.sosfilt(sos_bp, x * dry_env[None, :], axis=1).astype(np.float32)
+    tap_in = signal.sosfilt(sos_hpf, x * dry_env[None, :], axis=1).astype(np.float32)
+    tap = signal.sosfilt(sos_bp, tap_in, axis=1).astype(np.float32)
+    semitones = 12.0 * math.log2(pr)
+    ps = pedalboard.PitchShift(semitones=semitones) if abs(semitones) > 1e-3 else None
     gain = fb
-    max_taps = 7
+    max_taps = 10
     for k in range(1, max_taps + 1):
         offset = k * delay_samples
         if offset >= total or gain < 0.02:
             break
-        # Reamostra cada tap em `pr` para criar a subida/descida em espiral
-        m_in = tap.shape[1]
-        m_out = max(16, int(round(m_in / pr)))
-        pos = np.linspace(0.0, m_in - 1.0, m_out, dtype=np.float64)
-        t_in = np.arange(m_in, dtype=np.float64)
-        shifted = np.stack([
-            np.interp(pos, t_in, tap[1].astype(np.float64)).astype(np.float32),  # ping-pong L <-> R
-            np.interp(pos, t_in, tap[0].astype(np.float64)).astype(np.float32),
-        ], axis=0)
-        tap = signal.sosfilt(sos_bp, shifted, axis=1).astype(np.float32)
-
         take = min(tap.shape[1], total - offset)
+        swapped = np.stack([tap[1, :take], tap[0, :take]], axis=0)  # ping-pong L <-> R
+        shifted = ps(swapped, float(sr))[:, :take] if ps is not None else swapped
+        tap = signal.sosfilt(sos_bp, ensure_stereo(shifted), axis=1).astype(np.float32)
         wet[:, offset : offset + take] += tap[:, :take] * np.float32(gain)
         gain *= fb
 
-    out += wet * np.float32(np.clip(wet_mix, 0.0, 1.2))
+    wet = signal.sosfilt(sos_hpf, wet, axis=1).astype(np.float32)
+    wet_scaled = (wet * np.float32(np.clip(wet_mix, 0.0, 1.2))).astype(np.float32)
+    if wet_only:
+        return wet_scaled
+    out += wet_scaled
     return out.astype(np.float32)
 
 
@@ -681,9 +803,13 @@ def effect_bitcrush(
     downsample: int = 6,
     mix: float = 0.75,
     ramp: bool = True,
+    isolate_low: bool = True,
+    low_hz: float = 220.0,
 ) -> np.ndarray:
-    """Pioneer DJM Crush: redução de resolução de bits + decimação de sample rate (textura lo-fi)."""
-    del sr
+    """Pioneer DJM Crush: redução de resolução de bits + decimação de sample rate (textura lo-fi).
+
+    Com `isolate_low=True`, mantém `< 200 Hz` seco e limpa qualquer aliasing sub-grave da quantização.
+    """
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 16:
@@ -691,17 +817,29 @@ def effect_bitcrush(
 
     ds = max(1, min(32, int(round(downsample))))
     levels = 2.0 ** float(np.clip(bits, 2.0, 14.0))
-    quant = np.round(x * levels) / levels
-    if ds > 1:
-        held = np.repeat(quant[:, ::ds], ds, axis=1)[:, :n]
-    else:
-        held = quant
-
     mx = float(np.clip(mix, 0.0, 1.0))
     if ramp:
         w = (0.15 * mx + 0.85 * mx * np.linspace(0.0, 1.0, n, dtype=np.float32) ** 1.3)[None, :]
     else:
         w = np.float32(mx)
+
+    if isolate_low:
+        fc_lo = max(200.0, float(low_hz))
+        sos_hpf = _lr4_hpf_sos(fc_lo, sr)
+
+        def _crush_mh(mh: np.ndarray) -> np.ndarray:
+            q_mh = np.round(mh * levels) / levels
+            h_mh = np.repeat(q_mh[:, ::ds], ds, axis=1)[:, : mh.shape[1]] if ds > 1 else q_mh
+            diff_wet = signal.sosfilt(sos_hpf, (h_mh - mh) * w, axis=1).astype(np.float32)
+            return (mh + diff_wet).astype(np.float32)
+
+        return _apply_mid_high_fx(x, sr, _crush_mh, low_hz=fc_lo)
+
+    quant = np.round(x * levels) / levels
+    if ds > 1:
+        held = np.repeat(quant[:, ::ds], ds, axis=1)[:, :n]
+    else:
+        held = quant
     return (x * (1.0 - w) + held * w).astype(np.float32)
 
 
@@ -713,8 +851,13 @@ def effect_slip_roll(
     hpf_start_hz: float | None = 120.0,
     hpf_end_hz: float | None = 1800.0,
     stutter_fade_ms: float = 4.0,
+    roll_beats: float | None = None,
 ) -> np.ndarray:
-    """Slip Roll / Loop Roll: repete uma fatia fixa de `loop_beats` com zero cliques e volta exata na grade."""
+    """Slip Roll / Loop Roll: repete fatia de `loop_beats` mantendo playhead virtual contínuo.
+
+    Se `roll_beats` for menor que a duração total de `audio`, a cabeça virtual avança durante o
+    roll e o áudio retoma exatamente na posição decorrida da linha do tempo (`x[:, roll_n:]`) em fase.
+    """
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 32:
@@ -722,23 +865,28 @@ def effect_slip_roll(
 
     beat_samples = (60.0 / max(20.0, float(bpm))) * sr
     chunk_len = max(32, min(n, int(round(max(0.0625, float(loop_beats)) * beat_samples))))
-    grain = x[:, :chunk_len].copy()
+    roll_n = (
+        n
+        if roll_beats is None
+        else max(chunk_len, min(n, int(round(max(0.0625, float(roll_beats)) * beat_samples))))
+    )
+    fade = min(int(round(max(1.0, float(stutter_fade_ms)) * 1e-3 * sr)), chunk_len // 4)
 
-    f = min(int(round(max(1.0, float(stutter_fade_ms)) * 1e-3 * sr)), chunk_len // 4)
-    if f > 1:
-        ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, f, dtype=np.float32)))
-        grain[:, :f] *= ramp[None, :]
-        grain[:, -f:] *= ramp[::-1][None, :]
-
-    out = np.zeros_like(x)
-    pos = 0
-    while pos < n:
-        take = min(chunk_len, n - pos)
-        out[:, pos : pos + take] = grain[:, :take]
-        pos += take
-
+    rolled = _tile_power_complementary(x[:, :chunk_len], roll_n, fade)
     if hpf_start_hz is not None and hpf_end_hz is not None:
-        out = effect_filter_sweep(out, sr, mode="hp", start_hz=float(hpf_start_hz), end_hz=float(hpf_end_hz), q=1.4)
+        rolled = effect_filter_sweep(
+            rolled, sr, mode="hp", start_hz=float(hpf_start_hz), end_hz=float(hpf_end_hz), q=1.4,
+        )
+
+    if roll_n >= n:
+        return rolled[:, :n].astype(np.float32)
+
+    out = x.copy()
+    out[:, :roll_n] = rolled
+    xf = min(int(round(0.008 * sr)), roll_n // 4, (n - roll_n) // 2)
+    if xf > 1:
+        w = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
+        out[:, roll_n - xf : roll_n] = rolled[:, -xf:] * (1.0 - w) + x[:, roll_n - xf : roll_n] * w
     return out.astype(np.float32)
 
 
@@ -750,12 +898,13 @@ def effect_sub_drop(
     end_hz: float = 34.0,
     level: float = 0.42,
     decay_beats: float = 2.5,
+    wet_only: bool = False,
 ) -> np.ndarray:
     """Impacto 808 Sub-Bass Drop: boom sub-grave descendente sincronizado ao downbeat."""
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 32:
-        return x.copy()
+        return np.zeros_like(x) if wet_only else x.copy()
 
     beat_sec = 60.0 / max(20.0, float(bpm))
     drop_len = min(n, max(64, int(round(max(0.5, float(decay_beats)) * beat_sec * sr))))
@@ -780,6 +929,12 @@ def effect_sub_drop(
     ref_rms = max(0.10, float(np.sqrt(np.mean(x.astype(np.float64) ** 2))))
     sub_f32 = (sub * ref_rms * float(np.clip(level, 0.05, 1.2))).astype(np.float32)
 
+    if wet_only:
+        wet_out = np.zeros_like(x)
+        wet_out[0, :drop_len] = sub_f32
+        wet_out[1, :drop_len] = sub_f32
+        return wet_out
+
     out = x.copy()
     # Leve ducking no ataque (primeiros 80 ms) para headroom limpo
     duck_n = min(int(0.08 * sr), drop_len)
@@ -801,10 +956,10 @@ def render_loop_clip(
     """Constrói um clipe de loop contínuo sem cliques a partir de `slice_audio` seguindo `LoopSpec`.
 
     Modos suportados:
-    - `repeat`: repetição limpa com crossfade de costura Hann de ~8 ms
+    - `repeat`: repetição limpa com overlap-add circular potência-complementar (DAFx-16)
     - `ramp_hpf`: repetições com abertura progressiva de filtro HPF
     - `ramp_lpf`: repetições com fechamento/abertura progressiva de filtro LPF
-    - `roll_halving`: dobra a velocidade do loop a cada estágio (L -> L/2 -> L/4 -> L/8)
+    - `roll_halving`: subdivisão binária estrita em potências de 2 (`/2`) + sweep HPF
     - `echo_fade`: repetições alimentando eco ping-pong na segunda metade
     """
     src = ensure_stereo(slice_audio)
@@ -817,42 +972,74 @@ def render_loop_clip(
     fade = min(int(round(0.008 * sr)), max(4, m // 12))
 
     def _tile(grain: np.ndarray, length: int) -> np.ndarray:
-        g = grain.copy()
-        gl = g.shape[1]
-        if gl < 8:
-            return np.zeros((2, length), dtype=np.float32)
-        f = min(fade, gl // 4)
-        buf = np.zeros((2, length), dtype=np.float32)
-        # Overlap-add na emenda entre repetições com período exato `gl` (sem deriva rítmica!)
-        pos = 0
-        first = True
-        while pos < length:
-            take = min(gl, length - pos)
-            seg = g[:, :take].copy()
-            if not first and f > 1 and take >= f:
-                w = (0.5 - 0.5 * np.cos(np.pi * np.linspace(0.0, 1.0, f, dtype=np.float32)))[None, :]
-                buf[:, pos : pos + f] = buf[:, pos : pos + f] * (1.0 - w) + seg[:, :f] * w
-                if take > f:
-                    buf[:, pos + f : pos + take] = seg[:, f:take]
-            else:
-                buf[:, pos : pos + take] = seg
-            pos += gl
-            first = False
-        return buf
+        return _tile_power_complementary(grain, length, fade)
 
     if spec.mode == "roll_halving":
-        # 3 estágios: 1x -> 1/2 -> 1/4 do loop original
-        stages = [1.0, 0.5, 0.25]
-        st_len = total // len(stages)
-        chunks: list[np.ndarray] = []
-        for idx, frac in enumerate(stages):
-            cur_len = total - idx * st_len if idx == len(stages) - 1 else st_len
-            g_len = max(32, int(round(m * frac)))
-            chunks.append(_tile(src[:, :g_len], cur_len))
-        out = np.concatenate(chunks, axis=1)
-        hpf_s = float(spec.params.get("hpf_start_hz", 140.0))
-        hpf_e = float(spec.params.get("hpf_end_hz", 2400.0))
-        return effect_filter_sweep(out, sr, mode="hp", start_hz=hpf_s, end_hz=hpf_e, q=1.45)
+        beat_samples = (60.0 / max(20.0, float(bpm))) * float(sr)
+        total_beats = float(total) / max(1.0, beat_samples)
+        slice_beats = float(m) / max(1.0, beat_samples)
+        allowed_p2 = (0.125, 0.25, 0.5, 1.0, 2.0, 4.0)  # 2^k, k in {-3,-2,-1,0,1,2}
+
+        def _clamp_grain_p2(target_b: float) -> float:
+            usable = [b for b in allowed_p2 if b <= slice_beats * 1.02]
+            if not usable:
+                return allowed_p2[0]
+            eligible = [b for b in usable if b <= target_b * 1.02]
+            return eligible[-1] if eligible else usable[0]
+
+        p2_span = 2.0 ** math.floor(math.log2(max(0.5, total_beats)))
+        lead_beats = max(0.0, total_beats - p2_span)
+        stage_specs: list[tuple[float, float]] = []
+        base_g = _clamp_grain_p2(min(slice_beats, p2_span * 0.5))
+
+        if lead_beats >= 0.125:
+            rem = lead_beats
+            for b in (16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125):
+                if rem >= b - 1e-4:
+                    stage_specs.append((b, min(base_g, _clamp_grain_p2(b))))
+                    rem -= b
+            if rem >= 1e-3:
+                stage_specs.append((rem, min(base_g, _clamp_grain_p2(rem))))
+
+        halving_fracs = (0.5, 0.25, 0.125, 0.125)
+        for idx, frac in enumerate(halving_fracs):
+            st_beats = p2_span * frac
+            g_beats = _clamp_grain_p2(base_g / float(2 ** idx))
+            stage_specs.append((st_beats, g_beats))
+
+        raw_beats = np.cumsum([0.0] + [sb for sb, _ in stage_specs])
+        if raw_beats[-1] > 0:
+            raw_beats *= total_beats / raw_beats[-1]
+        edges = [int(round(b * beat_samples)) for b in raw_beats]
+        edges[0] = 0
+        edges[-1] = total
+
+        out_roll = np.zeros((2, total), dtype=np.float32)
+        for idx, (_, g_beats) in enumerate(stage_specs):
+            s0, s1 = edges[idx], edges[idx + 1]
+            cur_len = s1 - s0
+            if cur_len <= 0:
+                continue
+            g_len = min(m, max(32, int(round(g_beats * beat_samples))))
+            chunk = _tile(src[:, :g_len], cur_len)
+            if idx > 0 and s0 > 0:
+                f_join = min(int(round(0.004 * sr)), cur_len // 4, s0 // 4)
+                if f_join > 1:
+                    prev_tail = out_roll[:, s0 - f_join : s0]
+                    next_head = chunk[:, :f_join]
+                    den = float(np.sqrt(np.sum(prev_tail**2) * np.sum(next_head**2)))
+                    r_j = float(np.clip(np.sum(prev_tail * next_head) / den, -0.99, 1.0)) if den > 1e-12 else 1.0
+                    w0 = np.linspace(0.0, 1.0, f_join, dtype=np.float64)
+                    wi0 = 1.0 - w0
+                    norm = np.sqrt(w0 * w0 + 2.0 * r_j * w0 * wi0 + wi0 * wi0 + 1e-12)
+                    wj = (w0 / norm).astype(np.float32)[None, :]
+                    wij = (wi0 / norm).astype(np.float32)[None, :]
+                    chunk[:, :f_join] = prev_tail * wij + next_head * wj
+            out_roll[:, s0:s1] = chunk
+
+        hpf_s = float(spec.params.get("hpf_start_hz", 120.0))
+        hpf_e = float(spec.params.get("hpf_end_hz", 2200.0))
+        return effect_filter_sweep(out_roll, sr, mode="hp", start_hz=hpf_s, end_hz=hpf_e, q=1.45)
 
     out = _tile(src, total)
     if spec.mode == "ramp_hpf":
@@ -881,9 +1068,16 @@ def render_loop_clip(
     return out.astype(np.float32)
 
 
-def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) -> np.ndarray:
+def apply_effect_clip(
+    audio: np.ndarray,
+    sr: int,
+    bpm: float,
+    spec: EffectSpec,
+    wet_only: bool = False,
+) -> np.ndarray:
     """Aplica um `EffectSpec` a um trecho de áudio já recortado para a janela do efeito."""
     p: dict[str, Any] = spec.params
+    is_wet_only = bool(p.get("wet_only", wet_only))
     if spec.kind == "filter_sweep":
         return effect_filter_sweep(
             audio, sr,
@@ -902,8 +1096,12 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             wet_mix=float(p.get("wet_mix", 0.75)),
             dry_fade_start=float(p.get("dry_fade_start", 0.35)),
             tail_beats=float(p.get("tail_beats", 0.0)),
+            wet_only=is_wet_only,
         )
     if spec.kind == "reverb_wash":
+        tail_sec = float(p.get("tail_seconds", 0.0))
+        if tail_sec <= 0.0 and "tail_beats" in p:
+            tail_sec = max(0.0, float(p["tail_beats"]) * (60.0 / max(20.0, float(bpm))))
         return effect_reverb_wash(
             audio, sr,
             room_size=float(p.get("room_size", 0.85)),
@@ -911,7 +1109,8 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             wet_start=float(p.get("wet_start", 0.05)),
             wet_end=float(p.get("wet_end", 0.80)),
             dry_end=float(p.get("dry_end", 0.25)),
-            tail_seconds=float(p.get("tail_seconds", 0.0)),
+            tail_seconds=tail_sec,
+            wet_only=is_wet_only,
         )
     if spec.kind == "beat_repeat":
         return effect_beat_repeat(
@@ -934,6 +1133,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             max_ms=float(p.get("max_ms", 5.5)),
             feedback=float(p.get("feedback", 0.45)),
             mix=float(p.get("mix", 0.5)),
+            isolate_low=bool(p.get("isolate_low", True)),
         )
     if spec.kind == "eq_kill":
         return effect_eq_kill(
@@ -957,6 +1157,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             attack_ms=float(p.get("attack_ms", 4.0)),
             release_ms=float(p.get("release_ms", 12.0)),
             pattern=p.get("pattern"),
+            isolate_low=bool(p.get("isolate_low", True)),
         )
     if spec.kind == "phaser":
         return effect_phaser(
@@ -967,6 +1168,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             stages=int(p.get("stages", 6)),
             feedback=float(p.get("feedback", 0.45)),
             mix=float(p.get("mix", 0.55)),
+            isolate_low=bool(p.get("isolate_low", True)),
         )
     if spec.kind == "noise_riser":
         return effect_noise_riser(
@@ -988,6 +1190,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             pitch_ratio=float(p.get("pitch_ratio", 1.06)),
             dry_fade_start=float(p.get("dry_fade_start", 0.50)),
             tail_beats=float(p.get("tail_beats", 2.0)),
+            wet_only=is_wet_only,
         )
     if spec.kind == "bitcrush":
         return effect_bitcrush(
@@ -996,6 +1199,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             downsample=int(p.get("downsample", 6)),
             mix=float(p.get("mix", 0.75)),
             ramp=bool(p.get("ramp", True)),
+            isolate_low=bool(p.get("isolate_low", True)),
         )
     if spec.kind == "slip_roll":
         return effect_slip_roll(
@@ -1004,6 +1208,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             hpf_start_hz=p.get("hpf_start_hz", 120.0),
             hpf_end_hz=p.get("hpf_end_hz", 1800.0),
             stutter_fade_ms=float(p.get("stutter_fade_ms", 4.0)),
+            roll_beats=p.get("roll_beats"),
         )
     if spec.kind == "sub_drop":
         return effect_sub_drop(
@@ -1012,6 +1217,7 @@ def apply_effect_clip(audio: np.ndarray, sr: int, bpm: float, spec: EffectSpec) 
             end_hz=float(p.get("end_hz", 34.0)),
             level=float(p.get("level", 0.42)),
             decay_beats=float(p.get("decay_beats", 2.5)),
+            wet_only=is_wet_only,
         )
     raise ValueError(f"efeito não suportado: {spec.kind!r}")
 

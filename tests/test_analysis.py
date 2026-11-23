@@ -7,13 +7,17 @@ from pathlib import Path
 import numpy as np
 
 from automix.analysis import (
+    detect_all_drops,
     detect_events,
     estimate_key_from_chroma,
     find_cue_candidates,
+    find_loop_candidates,
     foote_novelty,
     segment_structure,
     self_similarity_matrix,
     separate_stems_dsp,
+    strong_weak_beat_alignment_score,
+    vocal_boundary_cleanliness,
 )
 from automix.domain import BeatGrid, BeatSpectralProfile, MusicalKey
 
@@ -189,3 +193,145 @@ def test_refine_beat_grid_anchors_phase_on_real_kicks() -> None:
     err_ms = (np.asarray(refined.times) - truth) * 1000.0
     assert abs(float(np.median(err_ms))) < 4.0, f"fase residual {np.median(err_ms):.2f} ms"
     assert float(np.max(np.abs(err_ms - np.median(err_ms)))) < 2.0
+
+
+def test_full_track_drops_and_gestalt_risers() -> None:
+    n = 128
+    rms = np.full(n, 0.16, dtype=np.float32)
+    low_db = np.full(n, -24.0, dtype=np.float32)
+    mid_db = np.full(n, -16.0, dtype=np.float32)
+    high_db = np.full(n, -20.0, dtype=np.float32)
+    peak = np.ones(n, dtype=np.float32)
+    cent = np.full(n, 1500.0, dtype=np.float32)
+    flat = np.full(n, 0.10, dtype=np.float32)
+
+    # Drop 1 em 32 (25%) e Drop 2 em 96 (75% > 55%!) com riser Gestalt de 12 batidas [84..96)
+    rms[32:56] = 0.56
+    low_db[32:56] = -7.0
+    peak[32] = 2.4
+
+    rms[84:96] = np.linspace(0.18, 0.30, 12)
+    cent[84:96] = np.linspace(1800.0, 3400.0, 12)
+    flat[84:96] = np.linspace(0.15, 0.45, 12)
+    peak[84:96] = np.linspace(1.15, 1.80, 12)
+    low_db[84:96] = -28.0  # thinning de grave pré-impacto
+
+    rms[96:120] = 0.60
+    low_db[96:120] = -6.0
+    peak[96] = 2.8
+
+    chroma = np.full((12, n), 0.1, dtype=np.float32)
+    chroma[[9, 0, 4], :] = 0.9
+    mfcc = np.zeros((13, n), dtype=np.float32)
+    mfcc[0, 32:56] = 2.5
+    mfcc[0, 96:120] = 3.0
+
+    prof = BeatSpectralProfile(
+        rms=rms, low_db=low_db, mid_db=mid_db, high_db=high_db,
+        peak=peak, centroid=cent, flatness=flat,
+        percussive_ratio=np.full(n, 0.55, dtype=np.float32),
+        vocal_activity=np.zeros(n, dtype=np.float32),
+        chroma=chroma, mfcc=mfcc,
+    )
+    grid = BeatGrid.regular(bpm=128.0, count=n)
+    drops = detect_all_drops(prof, grid)
+    assert any(abs(d - 32) <= 2 for d in drops)
+    assert any(abs(d - 96) <= 2 for d in drops)
+
+    # Mesmo quando o ÚNICO drop fica após 55% da faixa, `detect_events` encontra!
+    rms_late = np.full(n, 0.15, dtype=np.float32)
+    low_late = np.full(n, -24.0, dtype=np.float32)
+    rms_late[96:120] = 0.62
+    low_late[96:120] = -6.0
+    prof_late = BeatSpectralProfile(
+        rms=rms_late, low_db=low_late, mid_db=mid_db, high_db=high_db,
+        peak=peak, centroid=cent, flatness=flat,
+        percussive_ratio=prof.percussive_ratio, vocal_activity=prof.vocal_activity,
+        chroma=chroma, mfcc=mfcc,
+    )
+    _, risers_late, main_drop = detect_events(prof_late)
+    assert main_drop is not None and main_drop >= int(n * 0.55) and abs(main_drop - 96) <= 2
+    assert any(r[1] == 96 and 8 <= (r[1] - r[0]) <= 16 for r in risers_late)
+
+
+def test_geometric_ssm_segmentation_phrase_snapping_and_loop_candidates() -> None:
+    n = 128
+    grid = BeatGrid.regular(bpm=124.0, count=n)
+    rms = np.full(n, 0.25, dtype=np.float32)
+    rms[:32] = 0.14
+    rms[32:48] = np.linspace(0.24, 0.44, 16)
+    rms[48:96] = 0.62
+    rms[96:] = 0.22
+
+    low_db = np.where(rms > 0.45, -7.0, -22.0).astype(np.float32)
+    mfcc = np.zeros((13, n), dtype=np.float32)
+    mfcc[0, :32] = -3.0
+    mfcc[1, :32] = 2.0
+    mfcc[0, 32:48] = 0.5
+    mfcc[1, 32:48] = -2.0
+    mfcc[0, 48:96] = 3.5
+    mfcc[1, 48:96] = 1.5
+    mfcc[0, 96:] = -2.5
+    mfcc[1, 96:] = 2.0
+
+    # Groove repetitivo de 16 batidas, hook vocal em [66..78) com bordas 64 e 79 limpas
+    chroma = np.zeros((12, n), dtype=np.float32)
+    for b in range(n):
+        pc = (b // 4) % 4
+        chroma[(pc * 3) % 12, b] = 1.0
+        chroma[(pc * 3 + 7) % 12, b] = 0.7
+
+    voc = np.zeros(n, dtype=np.float32)
+    voc[50:60] = 0.80
+    voc[66:78] = 0.78
+
+    prof = BeatSpectralProfile(
+        rms=rms, low_db=low_db, mid_db=np.full(n, -14.0, dtype=np.float32),
+        high_db=np.full(n, -18.0, dtype=np.float32),
+        peak=np.ones(n, dtype=np.float32), centroid=np.full(n, 1700.0, dtype=np.float32),
+        flatness=np.full(n, 0.12, dtype=np.float32),
+        percussive_ratio=np.full(n, 0.60, dtype=np.float32),
+        vocal_activity=voc, chroma=chroma, mfcc=mfcc,
+    )
+
+    secs = segment_structure(prof, grid, drop_beat=48)
+    assert any(s.label == "drop" and s.start_beat == 48 for s in secs)
+    assert any(s.label == "buildup" for s in secs)
+    assert any(s.start_beat in (32, 96) for s in secs)
+
+    loops = find_loop_candidates(prof, secs, grid)
+    assert len(loops) > 0
+    assert all(lc.length_beats in (4, 8, 16, 32) for lc in loops)
+    assert any(lc.length_beats >= 16 for lc in loops)
+    kinds = {lc.kind for lc in loops}
+    assert {"instrumental_groove", "buildup_groove", "vocal_hook"} <= kinds
+    # Guarda de fronteira vocal: nenhum loop corta vocal > 0.35 nas bordas!
+    for lc in loops:
+        assert float(prof.vocal_activity[lc.start_beat]) <= 0.35
+        assert float(prof.vocal_activity[lc.start_beat + lc.length_beats - 1]) <= 0.35
+
+
+def test_strong_weak_beat_alignment_and_vocal_boundary_cleanliness() -> None:
+    n = 32
+    low_a = np.array([-6.0 if i % 2 == 0 else -22.0 for i in range(n)], dtype=np.float32)
+    low_b = np.array([-6.0 if i % 2 == 0 else -22.0 for i in range(n)], dtype=np.float32)
+    mid = np.full(n, -16.0, dtype=np.float32)
+    voc = np.zeros(n, dtype=np.float32)
+    voc[10:22] = 0.85
+
+    def _p(low: np.ndarray, v: np.ndarray) -> BeatSpectralProfile:
+        return BeatSpectralProfile(
+            rms=np.full(n, 0.4, dtype=np.float32), low_db=low, mid_db=mid, high_db=mid,
+            peak=np.ones(n, dtype=np.float32), centroid=np.full(n, 1600.0, dtype=np.float32),
+            flatness=np.full(n, 0.1, dtype=np.float32), percussive_ratio=np.full(n, 0.6, dtype=np.float32),
+            vocal_activity=v, chroma=np.ones((12, n), dtype=np.float32), mfcc=np.zeros((13, n), dtype=np.float32),
+        )
+
+    pa, pb = _p(low_a, voc), _p(low_b, np.zeros(n, dtype=np.float32))
+    aligned = strong_weak_beat_alignment_score(pa, pb, cue_out_a=16, cue_in_b=0, n_beats=16)
+    clashing = strong_weak_beat_alignment_score(pa, pb, cue_out_a=16, cue_in_b=1, n_beats=16)
+    assert aligned > 0.95
+    assert clashing < 0.10
+
+    assert vocal_boundary_cleanliness(pa, start_beat=8, length_beats=16) == 1.0  # bordas 8 e 23 limpas!
+    assert vocal_boundary_cleanliness(pa, start_beat=12, length_beats=8) < 0.30  # corta [10..22) no meio!

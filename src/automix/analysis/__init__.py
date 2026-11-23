@@ -11,6 +11,7 @@ from .features import (
 from .stems import Stems, separate_stems, separate_stems_dsp
 from .structure import (
     checkerboard_kernel,
+    detect_all_drops,
     detect_events,
     find_cue_candidates,
     find_highlights,
@@ -18,6 +19,8 @@ from .structure import (
     foote_novelty,
     segment_structure,
     self_similarity_matrix,
+    strong_weak_beat_alignment_score,
+    vocal_boundary_cleanliness,
 )
 
 __all__ = [
@@ -26,6 +29,7 @@ __all__ = [
     "checkerboard_kernel",
     "comb_phase_offset",
     "compute_timbre_embedding",
+    "detect_all_drops",
     "detect_beats_and_downbeats",
     "detect_events",
     "estimate_key_from_chroma",
@@ -41,4 +45,6 @@ __all__ = [
     "self_similarity_matrix",
     "separate_stems",
     "separate_stems_dsp",
+    "strong_weak_beat_alignment_score",
+    "vocal_boundary_cleanliness",
 ]

@@ -6,27 +6,42 @@ e o painel de diagnóstico instantâneo na GUI.
 
 from __future__ import annotations
 
+import copy
 import math
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
-from ..analysis import load_audio
+from ..analysis import load_audio, vocal_boundary_cleanliness
 from ..domain import (
     AutomationCurves,
     BeatGrid,
+    EffectSpec,
+    LoopSpec,
     MixPlan,
     MusicalKey,
     TempoRamp,
     TrackAnalysis,
     TrackEntry,
+    TransitionSpec,
     harmonic_compatibility,
 )
-from ..dsp import design_lr4_3band, measure_lufs, measure_true_peak_db, normalize_loudness, split_3band
+from ..dsp import (
+    design_lr4_3band,
+    measure_lufs,
+    measure_momentary_lufs_curve,
+    measure_short_term_lufs_curve,
+    measure_true_peak_db,
+    normalize_loudness,
+    split_3band,
+)
 from ..io import load_analysis
-from ..ml import build_transition_context, evaluate_curves
+from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp
+from ..planner.cue_selector import find_best_loop_out
 from ..planner.sequencer import bpm_compatibility, effective_bpm_ratio, target_energy_curve
 from ..render import (
     TimelinePart,
@@ -35,8 +50,53 @@ from ..render import (
     prepare_deck,
     render_solo_part,
     render_transition,
+    resolve_tempo_scale,
 )
 from .models import AudioTransitionAudit, AuditIssue, MixAudit, TrackAudit, TransitionAudit
+
+DROP_CUT_STYLES: tuple[str, ...] = (
+    "drop_swap",
+    "riser_drop_swap",
+    "vinyl_brake_cut",
+    "backspin_cut",
+    "echo_out",
+)
+
+DEFENSIVE_STYLES: tuple[str, ...] = (
+    "echo_out",
+    "vinyl_brake_cut",
+    "backspin_cut",
+    "filter_sweep",
+    "drop_swap",
+    "riser_drop_swap",
+    "loop_out_blend",
+    "drum_swap",
+)
+
+
+@dataclass(frozen=True)
+class PostRenderFailure:
+    """Falha acústica determinística detectada pós-render (`DJustify` 2026)."""
+
+    code: str
+    message: str
+    severity: str = "warning"
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+def _shannon_entropy_norm(labels: Sequence[str]) -> float:
+    """Entropia de Shannon normalizada [0.0, 1.0] sobre uma sequência de rótulos."""
+    n = len(labels)
+    if n <= 1:
+        return 1.0
+    counts: dict[str, int] = {}
+    for lbl in labels:
+        counts[lbl] = counts.get(lbl, 0) + 1
+    if len(counts) <= 1:
+        return 0.0
+    h = -sum((c / n) * math.log2(c / n) for c in counts.values())
+    h_max = math.log2(n)
+    return float(np.clip(h / h_max, 0.0, 1.0))
 
 
 def _resolve_path(path_str: str, base_dir: Path | None) -> Path:
@@ -358,6 +418,7 @@ def audit_mix_plan(
         max_sim_bass = float(np.max((ga * el_a) * (gb * el_b)))
 
         # Avaliação DDSP real nos espectros das faixas se análises estiverem carregadas
+        b_scale = resolve_tempo_scale(ea.bpm, eb.bpm)
         if ana_a is not None and ana_b is not None:
             ctx = build_transition_context(
                 ana_a.profile,
@@ -369,6 +430,10 @@ def audit_mix_plan(
                 bpm_b=eb.bpm,
                 camelot_score=hm_cur.score,
                 n_points=len(curves.u),
+                loop_a=tr.loop_a,
+                loop_b=tr.loop_b,
+                stem_mode=tr.stem_mode,
+                b_scale=b_scale,
             )
             terms = evaluate_curves(ctx, curves, style=tr.style)
             base_terms = evaluate_curves(ctx, AutomationCurves.equal_power(len(curves.u)), style=tr.style)
@@ -507,8 +572,8 @@ def audit_mix_plan(
                 ),
                 suggestion=(
                     "Encurte para 8 batidas e use 'echo_out', 'filter_sweep', 'drop_swap', "
-                    "'vinyl_brake_cut', 'backspin_cut' ou 'riser_drop_swap', "
-                    f"ou considere reordenar o setlist.{pitch_hint}"
+                    "'vinyl_brake_cut', 'backspin_cut', 'riser_drop_swap', 'loop_out_blend' "
+                    f"ou stem_mode='drum_swap', ou considere reordenar o setlist.{pitch_hint}"
                 ),
             ))
 
@@ -535,7 +600,8 @@ def audit_mix_plan(
                 ),
                 suggestion=(
                     "Reduza duração para 8 batidas com 'echo_out', 'vinyl_brake_cut', 'filter_sweep', "
-                    "'backspin_cut', 'drop_swap' ou 'riser_drop_swap', ou reordene o set."
+                    "'backspin_cut', 'drop_swap', 'riser_drop_swap', 'loop_out_blend' ou 'drum_swap', "
+                    "ou reordene o set."
                 ),
             ))
 
@@ -550,7 +616,7 @@ def audit_mix_plan(
                 ),
                 suggestion="Troque estilo ou re-otimize DDSP com mais passos (ex.: 160-200).",
             ))
-        elif ddsp_loud > 0.16:
+        elif ddsp_loud > (0.28 if tr.style in DROP_CUT_STYLES else 0.16):
             issues.append(AuditIssue(
                 severity="warning",
                 target=target_tag,
@@ -627,19 +693,20 @@ def audit_mix_plan(
         # Combina harmonia (25), BPM/rampa (15), bass cleanliness (20), vocal cleanliness (15),
         # loudness/DDSP quality (20), FX/bounds hygiene (5)
         harm_part = 25.0 * float(np.clip(hm_cur.score, 0.0, 1.0))
-        # Se a transição tem estilo defensivo/curto para choque harmônico, recupera parte do score
-        defensive_styles = (
-            "echo_out", "vinyl_brake_cut", "backspin_cut", "filter_sweep", "drop_swap", "riser_drop_swap",
-        )
-        if hm_cur.score < 0.65 and tr.beats <= 8 and tr.style in defensive_styles:
+        # Estilo defensivo/curto (incluindo loop_out_blend/drum_swap) recupera parte do score em choque harmônico
+        defensive_styles = DEFENSIVE_STYLES
+        is_defensive = (tr.style in defensive_styles) or (tr.use_stems and tr.stem_mode == "drum_swap")
+        if hm_cur.score < 0.65 and is_defensive and (
+            tr.beats <= 8
+            or tr.style == "loop_out_blend"
+            or (tr.use_stems and tr.stem_mode == "drum_swap")
+        ):
             harm_part = min(23.0, harm_part + 6.5)
 
         bpm_part = 15.0 * bpm_compat
         if bpm_diff_pct > 0.8 and tr.tempo_ramp == "constant":
             bpm_part *= 0.65
-        elif bpm_diff_pct > 8.0 and tr.beats <= 8 and tr.style in (
-            "echo_out", "vinyl_brake_cut", "backspin_cut", "drop_swap", "riser_drop_swap",
-        ):
+        elif bpm_diff_pct > 8.0 and tr.beats <= 8 and is_defensive:
             bpm_part = min(14.0, bpm_part + 4.0)
 
         bass_part = 20.0 * float(np.clip(1.0 - ddsp_bass / 0.22, 0.0, 1.0))
@@ -740,18 +807,31 @@ def audit_mix_plan(
     else:
         arc_adherence = 1.0
 
-    # Variedade estilística (apenas informativo se 3+ transições seguidas forem idênticas)
+    # Variedade estilística e estrutural via entropia de Shannon normalizada (estilos & arquétipos)
     if len(plan.transitions) >= 3:
         styles = [t.style for t in plan.transitions]
-        if len(set(styles)) == 1:
+        archetypes = [f"{ta.section_a_out}->{ta.section_b_in}" for ta in transition_audits]
+        h_styles = _shannon_entropy_norm(styles)
+        h_arch = _shannon_entropy_norm(archetypes)
+        h_combined = 0.70 * h_styles + 0.30 * h_arch
+        low_diversity = (
+            len(set(styles)) == 1
+            or (len(styles) >= 4 and (h_styles < 0.45 or h_combined < 0.48))
+            or (len(styles) == 3 and h_styles < 0.40)
+        )
+        if low_diversity:
             issues.append(AuditIssue(
                 severity="info",
                 target="setlist",
                 code="REPETITIVE_STYLES",
-                message=f"Todas as {len(styles)} transições usam o mesmo estilo ('{styles[0]}').",
+                message=(
+                    f"Baixa variedade estilística/estrutural nas {len(styles)} transições "
+                    f"(entropia de estilos={h_styles:.2f}, combinada={h_combined:.2f}, únicos={len(set(styles))})."
+                ),
                 suggestion=(
                     "Se fizer sentido musical, varie estilos (ex.: filter_sweep, echo_out, eq_blend, "
-                    "loop_out_blend, riser_drop_swap) para dar dinâmica de DJ ao vivo."
+                    "loop_out_blend, riser_drop_swap, drop_swap) e use stem_mode='drum_swap' para "
+                    "dar dinâmica de DJ ao vivo."
                 ),
             ))
 
@@ -811,6 +891,390 @@ def _rms_db(x: np.ndarray) -> float:
     return float(20.0 * math.log10(max(val, 1e-6)))
 
 
+def detect_post_stop_leakage(audio_after_stop: np.ndarray, threshold_db: float = -60.0) -> tuple[bool, float]:
+    """Verifica se há vazamento residual de áudio após o ponto de parada (`vinyl_brake`/`backspin`)."""
+    db = _rms_db(audio_after_stop)
+    return db > threshold_db, round(db, 2)
+
+
+def _interpolated_lufs_diffs(
+    curve_tr: np.ndarray,
+    ref_a: float,
+    ref_b: float,
+) -> np.ndarray:
+    if len(curve_tr) == 0:
+        return np.zeros(1, dtype=np.float64)
+    if len(curve_tr) == 1:
+        ref = 0.5 * (ref_a + ref_b)
+        return np.array([float(curve_tr[0]) - ref], dtype=np.float64)
+    u = np.linspace(0.0, 1.0, len(curve_tr), dtype=np.float64)
+    ref = (1.0 - u) * float(ref_a) + u * float(ref_b)
+    return curve_tr.astype(np.float64) - ref
+
+
+def check_post_render_failures(
+    plan: MixPlan,
+    transition_index: int,
+    analyses: dict[str, TrackAnalysis] | None = None,
+    base_dir: Path | None = None,
+    *,
+    tr_core: np.ndarray | None = None,
+    sr: int | None = None,
+    low_band_surge_db: float = 0.0,
+    isolated_a_post_stop: np.ndarray | None = None,
+    deck_b_post_stop: np.ndarray | None = None,
+    stop_sample: int | None = None,
+) -> list[PostRenderFailure]:
+    """Verificador determinístico pós-render (`DJustify` 2026) para falhas acústicas críticas:
+    (a) vazamento pós-freio/backspin, (b) truncamento vocal na borda de loop,
+    (c) choque vocal simultâneo sustentado (> 2.0 s), (d) acúmulo excessivo de sub-grave.
+    """
+    tr = plan.transitions[transition_index]
+    ea = plan.tracks[transition_index]
+    eb = plan.tracks[transition_index + 1]
+    ana_a = _lookup_analysis(ea, analyses, base_dir=base_dir)
+    ana_b = _lookup_analysis(eb, analyses, base_dir=base_dir)
+    eff_sr = sr or plan.master.sample_rate
+    failures: list[PostRenderFailure] = []
+
+    # (a) Vazamento pós-stop em vinyl_brake_cut / backspin_cut
+    if tr.style in ("vinyl_brake_cut", "backspin_cut"):
+        expected_fx = "vinyl_brake" if tr.style == "vinyl_brake_cut" else "backspin"
+        if tr.fx_out is None or tr.fx_out.kind != expected_fx:
+            failures.append(PostRenderFailure(
+                code="POST_STOP_LEAKAGE",
+                severity="critical",
+                message=(
+                    f"Estilo '{tr.style}' na transição #{transition_index} sem fx_out='{expected_fx}': "
+                    "áudio seco de A vaza após o corte."
+                ),
+                details={"expected_fx": expected_fx},
+            ))
+        elif isolated_a_post_stop is not None:
+            leaked, leak_db = detect_post_stop_leakage(isolated_a_post_stop, threshold_db=-60.0)
+            if leaked:
+                failures.append(PostRenderFailure(
+                    code="POST_STOP_LEAKAGE",
+                    severity="critical",
+                    message=(
+                        f"Vazamento de Deck A pós-stop detectado ({leak_db:.1f} dBFS > -60 dBFS) "
+                        f"em '{tr.style}'."
+                    ),
+                    details={"leak_db": leak_db},
+                ))
+        elif (
+            tr_core is not None
+            and stop_sample is not None
+            and stop_sample < tr_core.shape[1]
+            and deck_b_post_stop is not None
+            and _rms_db(deck_b_post_stop) < -65.0
+        ):
+            leaked, leak_db = detect_post_stop_leakage(tr_core[:, stop_sample:], threshold_db=-60.0)
+            if leaked:
+                failures.append(PostRenderFailure(
+                    code="POST_STOP_LEAKAGE",
+                    severity="critical",
+                    message=(
+                        f"Vazamento pós-stop detectado no áudio renderizado ({leak_db:.1f} dBFS) "
+                        f"após fim de '{tr.fx_out.kind}'."
+                    ),
+                    details={"leak_db": leak_db},
+                ))
+
+    # (b) Truncamento de frase/sílaba vocal nas bordas de loop_a / loop_b
+    for role, lp, ana in (("loop_a", tr.loop_a, ana_a), ("loop_b", tr.loop_b, ana_b)):
+        if lp is None or ana is None or len(ana.profile) == 0:
+            continue
+        s_b = max(0, min(len(ana.profile) - 1, int(round(lp.at_beat))))
+        l_b = max(1, min(len(ana.profile) - s_b, int(round(lp.length_beats))))
+        vbc = vocal_boundary_cleanliness(ana.profile, s_b, l_b)
+        v_start = float(ana.profile.vocal_activity[s_b])
+        v_end = float(ana.profile.vocal_activity[s_b + l_b - 1])
+        if vbc < 0.50 or max(v_start, v_end) > 0.35:
+            failures.append(PostRenderFailure(
+                code="VOCAL_LOOP_TRUNCATION",
+                severity="warning",
+                message=(
+                    f"Truncamento vocal na borda de {role} [{s_b}..{s_b + l_b}] "
+                    f"(cleanliness={vbc:.2f}, bordas={v_start:.2f}/{v_end:.2f})."
+                ),
+                details={"role": role, "vbc": round(vbc, 3), "at_beat": s_b, "length_beats": l_b},
+            ))
+
+    # (c) Choque dual-vocal sustentado (> 2.0 s)
+    if ana_a is not None and ana_b is not None:
+        pa = ana_a.profile.slice_beats(ea.cue_out - tr.beats, ea.cue_out)
+        pb = ana_b.profile.slice_beats(eb.cue_in, eb.cue_in + tr.beats)
+        curves = tr.curves or AutomationCurves.equal_power(33)
+        u_grid = np.asarray(curves.u, dtype=np.float64)
+        u_beats = np.linspace(0.0, 1.0, tr.beats, dtype=np.float64)
+        ga_eff = np.interp(u_beats, u_grid, np.asarray(curves.gain_a) * np.asarray(curves.eq_a_mid))
+        gb_eff = np.interp(u_beats, u_grid, np.asarray(curves.gain_b) * np.asarray(curves.eq_b_mid))
+        va = pa.vocal_activity.astype(np.float64) * ga_eff
+        vb = pb.vocal_activity.astype(np.float64) * gb_eff
+        if tr.use_stems and tr.stem_mode == "vocal_duck_a":
+            va = va * 0.15
+        elif tr.use_stems and tr.stem_mode == "vocal_bridge_a":
+            vb = np.where(u_beats < 0.78, vb * 0.20, vb)
+            va = np.where(u_beats >= 0.65, va * 0.15, va)
+        avg_bpm = 0.5 * (ea.bpm + eb.bpm)
+        beat_sec = (
+            (tr_core.shape[1] / float(eff_sr)) / float(max(1, tr.beats))
+            if tr_core is not None and tr_core.shape[1] > 0
+            else (60.0 / max(40.0, avg_bpm))
+        )
+        clash_beats = int(np.sum((va > 0.30) & (vb > 0.30)))
+        clash_sec = float(clash_beats) * beat_sec
+        if clash_sec > 2.0:
+            failures.append(PostRenderFailure(
+                code="DUAL_VOCAL_CLASH",
+                severity="critical" if clash_sec > 4.0 else "warning",
+                message=(
+                    f"Choque dual-vocal sustentado por {clash_sec:.2f}s (> 2.0s) "
+                    f"na transição #{transition_index}."
+                ),
+                details={"clash_seconds": round(clash_sec, 2)},
+            ))
+
+    # (d) Acúmulo excessivo de sub-grave
+    if low_band_surge_db > 2.2:
+        failures.append(PostRenderFailure(
+            code="EXCESSIVE_SUB_BASS_SURGE",
+            severity="warning",
+            message=f"Reforço físico excessivo de sub-graves (+{low_band_surge_db:.1f} dB <250Hz).",
+            details={"low_band_surge_db": round(float(low_band_surge_db), 2)},
+        ))
+
+    return failures
+
+
+def verify_post_render_transition(
+    plan: MixPlan,
+    transition_index: int,
+    analyses: dict[str, TrackAnalysis] | None = None,
+    base_dir: Path | None = None,
+    stem_cache_dir: Path | None = None,
+    *,
+    render_audio: bool = True,
+) -> tuple[AudioTransitionAudit | None, list[PostRenderFailure]]:
+    """Executa auditoria pós-render completa e retorna `(audio_audit, post_render_failures)`."""
+    if render_audio:
+        aud = audit_rendered_transition(
+            plan, transition_index, analyses=analyses, base_dir=base_dir, stem_cache_dir=stem_cache_dir,
+        )
+        failures = check_post_render_failures(
+            plan,
+            transition_index,
+            analyses=analyses,
+            base_dir=base_dir,
+            low_band_surge_db=aud.low_band_surge_db,
+        )
+        return aud, failures
+    failures = check_post_render_failures(
+        plan, transition_index, analyses=analyses, base_dir=base_dir, low_band_surge_db=0.0,
+    )
+    return None, failures
+
+
+def repair_transition_post_render(
+    plan: MixPlan,
+    transition_index: int,
+    analyses: dict[str, TrackAnalysis] | None = None,
+    base_dir: Path | None = None,
+    *,
+    failures: Sequence[PostRenderFailure] | None = None,
+    ddsp_steps: int = 80,
+) -> tuple[MixPlan, list[str]]:
+    """Aplica reparo determinístico para falhas detectadas pós-render (`DJustify` 2026)."""
+    if failures is None:
+        failures = check_post_render_failures(plan, transition_index, analyses=analyses, base_dir=base_dir)
+    if not failures:
+        return plan, []
+
+    repaired = copy.deepcopy(plan)
+    tr = repaired.transitions[transition_index]
+    ea = repaired.tracks[transition_index]
+    eb = repaired.tracks[transition_index + 1]
+    ana_a = _lookup_analysis(ea, analyses, base_dir=base_dir)
+    ana_b = _lookup_analysis(eb, analyses, base_dir=base_dir)
+
+    new_style = tr.style
+    new_use_stems = tr.use_stems
+    new_stem_mode = tr.stem_mode
+    new_fx_out = tr.fx_out
+    new_loop_a = tr.loop_a
+    new_loop_b = tr.loop_b
+    new_curves = tr.curves
+    actions: list[str] = []
+    need_reopt = False
+    codes = {f.code for f in failures}
+
+    # (a) Reparo de vazamento pós-stop: força fx_out de parada e zera gain_a pós-stop
+    if "POST_STOP_LEAKAGE" in codes and tr.style in ("vinyl_brake_cut", "backspin_cut"):
+        stop_len = min(2.0, max(1.0, tr.beats * 0.25))
+        kind = "vinyl_brake" if tr.style == "vinyl_brake_cut" else "backspin"
+        params = {"curve_power": 2.2} if kind == "vinyl_brake" else {"speed_end": 5.5, "curve_power": 2.2}
+        new_fx_out = EffectSpec(
+            kind=kind,  # type: ignore[arg-type]
+            at_beat=float(max(0.0, tr.beats * 0.5 - stop_len)),
+            duration_beats=float(stop_len),
+            params=params,
+        )
+        actions.append(f"Configurado fx_out='{kind}' com corte limpo")
+        need_reopt = True
+
+    # (b) Reparo de truncamento vocal nas bordas de loop: desloca loop/cue para compasso livre de vocal
+    if "VOCAL_LOOP_TRUNCATION" in codes:
+        if new_loop_a is not None and ana_a is not None:
+            l_len = max(4, int(round(new_loop_a.length_beats)))
+            bpb_a = max(1, ana_a.grid.beats_per_bar)
+            best_b: int | None = None
+            best_vbc = 0.0
+            lo_b = max(ea.cue_in, ea.cue_out - tr.beats - bpb_a * 4)
+            hi_b = max(ea.cue_in, ea.cue_out - l_len)
+            for b in range(lo_b, hi_b + 1, bpb_a):
+                if b < ea.cue_in or b + l_len > ea.cue_out:
+                    continue
+                vbc = vocal_boundary_cleanliness(ana_a.profile, b, l_len)
+                v_mean = float(np.mean(ana_a.profile.vocal_activity[b : b + l_len]))
+                if vbc >= 0.55 and v_mean < 0.30 and vbc > best_vbc:
+                    best_vbc = vbc
+                    best_b = b
+            if best_b is not None:
+                new_loop_a = LoopSpec(
+                    at_beat=float(best_b),
+                    length_beats=float(l_len),
+                    repeats=new_loop_a.repeats,
+                    mode=new_loop_a.mode,
+                    role="loop_out",
+                    params=dict(new_loop_a.params),
+                )
+                actions.append(f"Deslocado loop_a para batida {best_b} livre de vocal (vbc={best_vbc:.2f})")
+            else:
+                fallback_a = find_best_loop_out(ana_a, ea.cue_out, tr.beats, creativity=repaired.master.creativity)
+                if fallback_a is not None and vocal_boundary_cleanliness(
+                    ana_a.profile, int(round(fallback_a.at_beat)), int(round(fallback_a.length_beats)),
+                ) >= 0.55:
+                    new_loop_a = fallback_a
+                    actions.append(f"Substituído loop_a por candidato limpo em {int(round(fallback_a.at_beat))}")
+                else:
+                    new_loop_a = None
+                    if new_style == "loop_out_blend" and new_loop_b is None:
+                        new_style = "bass_swap"
+                    actions.append("Removido loop_a por corte vocal na borda")
+            need_reopt = True
+
+        if new_loop_b is not None and ana_b is not None:
+            l_len_b = max(4, int(round(new_loop_b.length_beats)))
+            bpb_b = max(1, ana_b.grid.beats_per_bar)
+            best_b_in: int | None = None
+            best_vbc_b = 0.0
+            max_cue_in_shift = min(eb.cue_out - tr.beats - 4, eb.cue_in + bpb_b * 4)
+            for b in range(eb.cue_in, max(eb.cue_in, max_cue_in_shift) + 1, bpb_b):
+                if b + l_len_b > len(ana_b.profile):
+                    continue
+                vbc_b = vocal_boundary_cleanliness(ana_b.profile, b, l_len_b)
+                if vbc_b >= 0.55 and vbc_b > best_vbc_b:
+                    best_vbc_b = vbc_b
+                    best_b_in = b
+            if best_b_in is not None and best_b_in != int(round(new_loop_b.at_beat)):
+                repaired.tracks[transition_index + 1] = TrackEntry(
+                    id=eb.id, file=eb.file, bpm=eb.bpm, key=eb.key, lufs=eb.lufs,
+                    cue_in=best_b_in, cue_out=eb.cue_out, analysis=eb.analysis,
+                    pitch_shift_semitones=eb.pitch_shift_semitones, gain_db=eb.gain_db,
+                    fx=eb.fx, loops=eb.loops, cuts=eb.cuts,
+                )
+                eb = repaired.tracks[transition_index + 1]
+                new_loop_b = LoopSpec(
+                    at_beat=float(best_b_in),
+                    length_beats=float(l_len_b),
+                    repeats=new_loop_b.repeats,
+                    mode=new_loop_b.mode,
+                    role="loop_in",
+                    params=dict(new_loop_b.params),
+                )
+                actions.append(f"Deslocado cue_in/loop_b para batida {best_b_in} livre de vocal")
+            else:
+                new_loop_b = None
+                if new_style == "loop_out_blend" and new_loop_a is None:
+                    new_style = "bass_swap"
+                actions.append("Removido loop_b para evitar truncamento vocal")
+            need_reopt = True
+
+    # (c) Reparo de choque dual-vocal (> 2.0 s): habilita stem vocal_duck_a
+    if "DUAL_VOCAL_CLASH" in codes:
+        new_use_stems = True
+        new_stem_mode = "vocal_duck_a"
+        actions.append("Ativado stem_mode='vocal_duck_a' para eliminar choque vocal > 2.0 s")
+        need_reopt = True
+
+    # (d) Reparo de excesso de sub-grave: muda eq_blend -> bass_swap e re-otimiza DDSP
+    if "EXCESSIVE_SUB_BASS_SURGE" in codes:
+        if new_style == "eq_blend":
+            new_style = "bass_swap"
+        actions.append("Re-otimizado DDSP com troca limpa de sub-graves")
+        need_reopt = True
+
+    if need_reopt and ana_a is not None and ana_b is not None:
+        ka = MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones)
+        kb = MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones)
+        hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
+        b_scale = resolve_tempo_scale(ea.bpm, eb.bpm)
+        new_curves, _ = optimize_transition_ddsp(
+            ana_a.profile,
+            ana_b.profile,
+            cue_out_a=ea.cue_out,
+            cue_in_b=eb.cue_in,
+            n_beats=tr.beats,
+            style=new_style,
+            bpm_a=ea.bpm,
+            bpm_b=eb.bpm,
+            camelot_score=hm.score,
+            steps=max(40, ddsp_steps),
+            loop_a=new_loop_a,
+            loop_b=new_loop_b,
+            stem_mode=new_stem_mode,
+            b_scale=b_scale,
+        )
+        if "POST_STOP_LEAKAGE" in codes and new_fx_out is not None and new_curves is not None:
+            stop_u = (new_fx_out.at_beat + new_fx_out.duration_beats) / max(1.0, float(tr.beats))
+            u_arr = np.asarray(new_curves.u)
+            ga_arr = np.where(u_arr >= stop_u, 0.0, np.asarray(new_curves.gain_a))
+            new_curves = AutomationCurves(
+                u=new_curves.u,
+                gain_a=tuple(float(x) for x in ga_arr),
+                gain_b=new_curves.gain_b,
+                eq_a_low=new_curves.eq_a_low,
+                eq_a_mid=new_curves.eq_a_mid,
+                eq_a_high=new_curves.eq_a_high,
+                eq_b_low=new_curves.eq_b_low,
+                eq_b_mid=new_curves.eq_b_mid,
+                eq_b_high=new_curves.eq_b_high,
+                filter_a_knob=new_curves.filter_a_knob,
+                filter_b_knob=new_curves.filter_b_knob,
+                fx_a_wet=new_curves.fx_a_wet,
+                fx_b_wet=new_curves.fx_b_wet,
+            )
+
+    repaired.transitions[transition_index] = TransitionSpec(
+        from_id=tr.from_id,
+        to_id=tr.to_id,
+        style=new_style,
+        beats=tr.beats,
+        tempo_ramp=tr.tempo_ramp,
+        use_stems=new_use_stems,
+        stem_mode=new_stem_mode,  # type: ignore[arg-type]
+        fx_out=new_fx_out,
+        fx_in=tr.fx_in,
+        loop_a=new_loop_a,
+        loop_b=new_loop_b,
+        curves=new_curves,
+        metrics=dict(tr.metrics),
+    )
+    repaired.validate()
+    return repaired, actions
+
+
 def audit_rendered_transition(
     plan: MixPlan,
     transition_index: int,
@@ -818,7 +1282,7 @@ def audit_rendered_transition(
     base_dir: Path | None = None,
     stem_cache_dir: Path | None = None,
 ) -> AudioTransitionAudit:
-    """Renderiza fisicamente uma transição no motor DSP e mede estabilidade real de loudness, grave, kick e emendas."""
+    """Renderiza a transição no motor DSP e mede LUFS Momentary/Short-Term, grave, kick e falhas."""
     if not (0 <= transition_index < len(plan.transitions)):
         raise IndexError(f"índice de transição inválido: {transition_index}")
 
@@ -900,7 +1364,23 @@ def audit_rendered_transition(
     lufs_after = measure_lufs(after_audio, sr)
     tp_db = measure_true_peak_db(full, sr)
 
-    # Analisa 4 quartos da transição vs interpolação linear de RMS A->B
+    # Curvas EBU Tech 3341 Momentary (400 ms) e Short-Term (3.0 s)
+    mom_before = measure_momentary_lufs_curve(before_audio, sr, hop_s=0.05)
+    mom_tr = measure_momentary_lufs_curve(tr_core, sr, hop_s=0.05)
+    mom_after = measure_momentary_lufs_curve(after_audio, sr, hop_s=0.05)
+    st_before = measure_short_term_lufs_curve(before_audio, sr, hop_s=0.1)
+    st_tr = measure_short_term_lufs_curve(tr_core, sr, hop_s=0.1)
+    st_after = measure_short_term_lufs_curve(after_audio, sr, hop_s=0.1)
+
+    mom_ref_a = float(np.median(mom_before)) if len(mom_before) else lufs_before
+    mom_ref_b = float(np.median(mom_after)) if len(mom_after) else lufs_after
+    st_ref_a = float(np.median(st_before)) if len(st_before) else lufs_before
+    st_ref_b = float(np.median(st_after)) if len(st_after) else lufs_after
+
+    mom_diffs = _interpolated_lufs_diffs(mom_tr, mom_ref_a, mom_ref_b)
+    st_diffs = _interpolated_lufs_diffs(st_tr, st_ref_a, st_ref_b)
+
+    # Quarter RMS fallback / surge measurement
     rms_a = _rms_db(before_audio)
     rms_b = _rms_db(after_audio)
     q_len = max(1, tr_core.shape[1] // 4)
@@ -910,7 +1390,12 @@ def audit_rendered_transition(
         u = (q + 0.5) / 4.0
         ref_db = (1.0 - u) * rms_a + u * rms_b
         diffs.append(_rms_db(seg) - ref_db)
-    loudness_dip_db = round(min(0.0, min(diffs)), 2)
+
+    mom_dip = min(0.0, float(np.min(mom_diffs)))
+    st_dip = min(0.0, float(np.min(st_diffs))) if tr_core.shape[1] >= int(2.8 * sr) else min(0.0, min(diffs))
+    is_drop_cut = tr.style in DROP_CUT_STYLES
+
+    loudness_dip_db = round(mom_dip if is_drop_cut else st_dip, 2)
     loudness_surge_db = round(max(0.0, max(diffs)), 2)
 
     # Mede pico de energia de sub-grave (<250 Hz) na virada vs máximo dos solos A/B
@@ -926,18 +1411,50 @@ def audit_rendered_transition(
     low_band_surge_db = round(max(low_q_peaks) - ref_low_db, 2)
 
     warnings: list[str] = []
-    if loudness_dip_db < -2.8:
-        warnings.append(f"Queda audível de volume ({loudness_dip_db:.1f} dB) no meio da virada.")
+    if is_drop_cut:
+        # Tolera respiro pré-drop (Momentary até -9.0 dB) sem falso alarme; só alerta em buraco extremo
+        if mom_dip < -9.0:
+            warnings.append(f"Queda Momentary extrema ({mom_dip:.1f} dB < -9.0 dB) em transição de corte/drop.")
+        elif st_dip < -6.0:
+            warnings.append(f"Queda Short-Term sustentada excessiva ({st_dip:.1f} dB) na virada.")
+    else:
+        if st_dip < -3.5:
+            warnings.append(f"Queda audível sustentada de volume (Short-Term {st_dip:.1f} dB) no meio da virada.")
+
     if loudness_surge_db > 2.5:
         warnings.append(f"Acúmulo excessivo de volume (+{loudness_surge_db:.1f} dB) durante o overlap.")
-    if low_band_surge_db > 2.2:
-        warnings.append(f"Reforço físico de graves (+{low_band_surge_db:.1f} dB <250Hz) indica choque de kick/sub.")
     if tp_db > -0.2:
         warnings.append(f"Pico próximo de clipping antes do limiter master ({tp_db:+.1f} dBTP).")
     if rtr.a_seam_coherence < 0.72 or rtr.b_seam_coherence < 0.72:
         warnings.append(
             f"Coerência de emenda reduzida (A={rtr.a_seam_coherence:.2f}, B={rtr.b_seam_coherence:.2f})."
         )
+
+    stop_sample = None
+    deck_b_post = None
+    if tr.fx_out is not None and tr.fx_out.kind in ("vinyl_brake", "backspin"):
+        stop_sample = min(
+            tr_core.shape[1],
+            int(round(rtr.ramp.time(tr.fx_out.at_beat + tr.fx_out.duration_beats) * sr)) + int(round(0.015 * sr)),
+        )
+        b_i0 = max(0, int(round(grid_b.time(eb.cue_in) * sr)))
+        b_i1 = min(deck_b.shape[1], b_i0 + max(0, tr_core.shape[1] - stop_sample))
+        if b_i1 > b_i0:
+            deck_b_post = deck_b[:, b_i0:b_i1]
+
+    post_failures = check_post_render_failures(
+        plan,
+        transition_index,
+        analyses=analyses,
+        base_dir=base_dir,
+        tr_core=tr_core,
+        sr=sr,
+        low_band_surge_db=low_band_surge_db,
+        deck_b_post_stop=deck_b_post,
+        stop_sample=stop_sample,
+    )
+    for pf in post_failures:
+        warnings.append(pf.message)
 
     return AudioTransitionAudit(
         transition_index=transition_index,

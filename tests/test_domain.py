@@ -12,6 +12,7 @@ from automix.domain import (
     AutomationCurves,
     BeatCut,
     BeatGrid,
+    BeatSpectralProfile,
     EffectSpec,
     LoopSpec,
     MasterConfig,
@@ -21,7 +22,9 @@ from automix.domain import (
     TrackEntry,
     TransitionSpec,
     chroma_to_tonnetz,
+    erb_roughness_proxy,
     harmonic_compatibility,
+    tiv_beatwise_similarity,
     tonnetz_distance,
 )
 from automix.io import load_mixplan, save_mixplan
@@ -221,3 +224,68 @@ def test_beatgrid_regularized_removes_tracker_jitter_and_outliers() -> None:
     t = np.array([0.05, 0.6, 3.3, 40.0])
     assert np.allclose(exact.times_array(exact.beats_array(t)), t, atol=1e-9)
     assert exact.shifted(0.02).time(5) == pytest.approx(exact.time(5) + 0.02)
+
+
+def test_tiv_beatwise_similarity_and_erb_roughness() -> None:
+    c_maj = np.zeros((12, 6), dtype=np.float64)
+    c_maj[[0, 4, 7], :] = 1.0
+    a_min = np.zeros((12, 6), dtype=np.float64)
+    a_min[[9, 0, 4], :] = 1.0
+    c_sharp_maj = np.zeros((12, 6), dtype=np.float64)
+    c_sharp_maj[[1, 5, 8], :] = 1.0
+    f_sharp_maj = np.zeros((12, 6), dtype=np.float64)
+    f_sharp_maj[[6, 10, 1], :] = 1.0
+
+    sim_same = tiv_beatwise_similarity(c_maj, 2.5 * c_maj)
+    sim_rel = tiv_beatwise_similarity(c_maj, a_min)
+    sim_tritone = tiv_beatwise_similarity(c_maj, f_sharp_maj)
+    assert sim_same.shape == (6,)
+    assert np.allclose(sim_same, 1.0, atol=1e-9)
+    assert np.all((sim_rel > sim_tritone) & (sim_rel <= 1.0) & (sim_tritone >= 0.0))
+
+    # ERB roughness (Gebhardt et al. DAFx-15): uníssono=0, meio-tom alto, tríade igual << choque cromático
+    c_note = np.zeros((12, 4), dtype=np.float64)
+    c_note[0, :] = 1.0
+    cs_note = np.zeros((12, 4), dtype=np.float64)
+    cs_note[1, :] = 1.0
+    assert np.allclose(erb_roughness_proxy(c_note, c_note), 0.0, atol=1e-9)
+    r_semi = erb_roughness_proxy(c_note, cs_note)
+    assert np.all((r_semi > 0.85) & (r_semi <= 1.0))
+
+    r_cons = erb_roughness_proxy(c_maj, c_maj)
+    r_clash = erb_roughness_proxy(c_maj, c_sharp_maj)
+    assert np.all(r_cons < 0.05)
+    assert np.all(r_clash > 5.0 * r_cons)
+
+    # Silêncio tratado sem NaN
+    zeros = np.zeros((12, 4), dtype=np.float64)
+    assert np.allclose(erb_roughness_proxy(zeros, c_note), 0.0)
+    assert np.allclose(tiv_beatwise_similarity(zeros, zeros), 1.0)
+
+
+def test_beat_profile_integrated_power_ref_and_roundtrip() -> None:
+    n = 32
+    low_db = np.full(n, -24.0, dtype=np.float32)
+    low_db[:16] = -6.0
+    prof = BeatSpectralProfile(
+        rms=np.full(n, 0.3, dtype=np.float32),
+        low_db=low_db,
+        mid_db=np.full(n, -14.0, dtype=np.float32),
+        high_db=np.full(n, -18.0, dtype=np.float32),
+        peak=np.ones(n, dtype=np.float32),
+        centroid=np.full(n, 1600.0, dtype=np.float32),
+        flatness=np.full(n, 0.1, dtype=np.float32),
+        percussive_ratio=np.full(n, 0.5, dtype=np.float32),
+        vocal_activity=np.zeros(n, dtype=np.float32),
+        chroma=np.ones((12, n), dtype=np.float32),
+        mfcc=np.zeros((13, n), dtype=np.float32),
+    )
+    lp, mp, hp = prof.band_linear_power()
+    assert lp.shape == (n,) and mp.shape == (n,) and hp.shape == (n,)
+    assert lp[0] > 10.0 * lp[-1]
+    ref = prof.integrated_power_ref()
+    outro_pow = float(np.mean((lp + mp + hp)[16:]))
+    assert ref > 2.0 * outro_pow
+    # to_dict / from_dict retrocompatível
+    rebuilt = BeatSpectralProfile.from_dict(prof.to_dict())
+    assert math.isclose(rebuilt.integrated_power_ref(), ref, rel_tol=1e-3)

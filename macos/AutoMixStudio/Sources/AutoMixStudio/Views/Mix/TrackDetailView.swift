@@ -114,7 +114,7 @@ public struct TrackDetailView: View {
                     CamelotBadgeView(musicalKey: entry.key, subtitle: summary?.keyName)
                     BadgePill(String(format: "%.1f BPM", entry.bpm), color: .studioFG)
                     Text(String(format: "%.1f LUFS", entry.lufs))
-                        .studioMono(size: 11.5)
+                        .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioMuted)
                     if let drop = entry.drop {
                         BadgePill("Drop B\(drop)", color: .studioCue, icon: "flame.fill")
@@ -122,13 +122,13 @@ public struct TrackDetailView: View {
                 }
 
                 Text(entry.name)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.title3.weight(.semibold))
                     .foregroundStyle(Color.studioFG)
                     .lineLimit(2)
 
                 let keyDesc = (summary?.keyName).flatMap { $0.isEmpty ? nil : "\($0) · " } ?? ""
                 Text("\(keyDesc)toca \(MusicMetadata.formatTime(entry.playableSec)) de \(MusicMetadata.formatTime(entry.durationSec))")
-                    .studioMono(size: 11.5)
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
 
@@ -141,7 +141,7 @@ public struct TrackDetailView: View {
                     } label: {
                         Label("Deck A", systemImage: "record.circle")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                    .buttonStyle(.bordered)
                     .help("Carregar faixa no Deck A da Mesa de DJ")
 
                     Button {
@@ -149,7 +149,7 @@ public struct TrackDetailView: View {
                     } label: {
                         Label("Deck B", systemImage: "record.circle")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                    .buttonStyle(.bordered)
                     .help("Carregar faixa no Deck B da Mesa de DJ")
                 }
 
@@ -162,7 +162,7 @@ public struct TrackDetailView: View {
                 } label: {
                     Label(isPlayingThis ? "Pausar" : "Ouvir da entrada", systemImage: isPlayingThis ? "pause.fill" : "play.fill")
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
+                .buttonStyle(.borderedProminent)
                 .disabled(summary == nil)
             }
         }
@@ -177,7 +177,7 @@ public struct TrackDetailView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("Clique em qualquer ponto da forma de onda para ouvir no Player.")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .foregroundStyle(Color.studioMuted)
 
                 Spacer()
@@ -187,10 +187,10 @@ public struct TrackDetailView: View {
                         if let meta = MusicMetadata.sectionMeta[label] {
                             HStack(spacing: 4) {
                                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(Color(hex: meta.color))
+                                    .fill(meta.swiftUIColor)
                                     .frame(width: 7, height: 7)
                                 Text(meta.label)
-                                    .studioMono(size: 9.5)
+                                    .studioNumericFont(.caption2)
                                     .foregroundStyle(Color.studioSubtle)
                             }
                         }
@@ -226,18 +226,18 @@ public struct TrackDetailView: View {
                     }
                 )
             } else {
-                HStack {
+                HStack(spacing: 8) {
                     Spacer()
                     if summary != nil {
                         ProgressView()
                             .controlSize(.small)
                         Text("Carregando forma de onda RGB…")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Color.studioSubtle)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.studioWellMuted)
                     } else {
                         Text("Esta música não está na biblioteca.")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Color.studioSubtle)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.studioWellMuted)
                     }
                     Spacer()
                 }
@@ -286,43 +286,40 @@ public struct TrackDetailView: View {
                 )
             }
 
-            Divider().background(Color.studioLine)
+            Divider()
 
             // Pitch Shift (-6..+6 st) & Gain (-12..+6 dB)
             HStack(alignment: .top, spacing: 24) {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Ajuste de tom (Semitons)")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color.studioMuted)
                         Spacer()
                         Text(entry.pitchShiftSemitones == 0 ? "Original (0 st)" : "\(entry.pitchShiftSemitones > 0 ? "+" : "")\(entry.pitchShiftSemitones) st")
-                            .studioMono(size: 11.5, weight: .semibold)
+                            .studioNumericFont(.subheadline, weight: .semibold)
                             .foregroundStyle(entry.pitchShiftSemitones == 0 ? Color.studioFG : Color.studioCue)
                     }
 
-                    HStack(spacing: 6) {
-                        Button("−1") {
-                            let next = max(-6, entry.pitchShiftSemitones - 1)
-                            Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(pitchShiftSemitones: next)) }
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
-                        .disabled(entry.pitchShiftSemitones <= -6)
-
-                        ForEach([-2, -1, 0, 1, 2], id: \.self) { st in
-                            let active = entry.pitchShiftSemitones == st
-                            Button(st == 0 ? "0" : (st > 0 ? "+\(st)" : "\(st)")) {
-                                Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(pitchShiftSemitones: st)) }
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            ForEach([-2, -1, 0, 1, 2], id: \.self) { st in
+                                let active = entry.pitchShiftSemitones == st
+                                Toggle(
+                                    st == 0 ? "0" : (st > 0 ? "+\(st)" : "\(st)"),
+                                    isOn: Binding(
+                                        get: { active },
+                                        set: { isOn in
+                                            if isOn && !active {
+                                                Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(pitchShiftSemitones: st)) }
+                                            }
+                                        }
+                                    )
+                                )
+                                .toggleStyle(.button)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(StudioButtonStyle(variant: active ? .primary : .secondary, size: .sm))
                         }
-
-                        Button("+1") {
-                            let next = min(6, entry.pitchShiftSemitones + 1)
-                            Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(pitchShiftSemitones: next)) }
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
-                        .disabled(entry.pitchShiftSemitones >= 6)
 
                         Stepper(
                             "",
@@ -342,14 +339,14 @@ public struct TrackDetailView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Ganho da faixa (dB)")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color.studioMuted)
                         Spacer()
                         Text(String(format: "%+.1f dB", draftGainDb))
-                            .studioMono(size: 11.5, weight: .semibold)
+                            .studioNumericFont(.subheadline, weight: .semibold)
                             .foregroundStyle(abs(draftGainDb) < 0.05 ? Color.studioFG : Color.studioAccent)
                     }
 
@@ -367,7 +364,8 @@ public struct TrackDetailView: View {
                             draftGainDb = 0.0
                             Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(gainDb: 0.0)) }
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .disabled(abs(entry.gainDb) < 0.05)
                     }
                 }
@@ -375,12 +373,12 @@ public struct TrackDetailView: View {
             }
 
             if !highlights.isEmpty {
-                Divider().background(Color.studioLine)
+                Divider()
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label("Seleção rápida de trecho (Highlights detectados)", systemImage: "sparkles")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color.studioMuted)
                         Spacer()
                         Button("Usar música inteira") {
@@ -388,7 +386,8 @@ public struct TrackDetailView: View {
                                 await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(cueIn: 0, cueOut: lastBeat))
                             }
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
                     }
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], spacing: 8) {
@@ -403,16 +402,17 @@ public struct TrackDetailView: View {
                                 } label: {
                                     HStack(spacing: 6) {
                                         Text(Self.highlightLabels[hl.label] ?? hl.label)
-                                            .font(.system(size: 12, weight: .medium))
+                                            .font(.subheadline.weight(.medium))
                                             .foregroundStyle(Color.studioFG)
                                         Text("B\(hl.startBeat)→B\(hl.endBeat)")
-                                            .studioMono(size: 10.5)
+                                            .studioNumericFont(.caption)
                                             .foregroundStyle(Color.studioSubtle)
                                         Text("\(Int((hl.score * 100).rounded()))%")
-                                            .studioMono(size: 10, weight: .semibold)
+                                            .studioNumericFont(.caption2, weight: .semibold)
                                             .foregroundStyle(Color.studioAccent)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
 
@@ -421,12 +421,11 @@ public struct TrackDetailView: View {
                                         let sec = beatToSec(Double(hl.startBeat), wf: waveform, bpm: entry.bpm)
                                         store.playTrack(summary, at: sec)
                                     } label: {
-                                        Image(systemName: "play.fill")
-                                            .font(.system(size: 10))
+                                        Image(systemName: "play.circle")
                                             .foregroundStyle(Color.studioAccent)
-                                            .frame(width: 24, height: 24)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.borderless)
+                                    .controlSize(.small)
                                     .help("Ouvir início deste highlight")
                                 }
                             }
@@ -434,7 +433,7 @@ public struct TrackDetailView: View {
                             .padding(.vertical, 7)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(active ? Color.studioAccentSoft : Color.studioWell.opacity(0.85))
+                                    .fill(active ? Color.studioAccentSoft : Color.studioRaised)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -456,17 +455,17 @@ public struct TrackDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Loops & Repetições nesta música", systemImage: "repeat")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 Text("\(entry.loops.count) agendado(s)")
-                    .studioMono(size: 11)
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
 
             if entry.loops.isEmpty {
                 Text("Nenhum loop solo agendado. Escolha um groove detectado ou adicione abaixo.")
-                    .font(.system(size: 12))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], alignment: .leading, spacing: 8) {
@@ -476,11 +475,11 @@ public struct TrackDetailView: View {
                                 .fill(Color.studioAccent)
                                 .frame(width: 6, height: 6)
                             Text(MusicMetadata.loopModeLabels[lp.mode] ?? lp.mode.rawValue)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(Color.studioFG)
                                 .lineLimit(1)
                             Text("B\(Int(lp.atBeat)) · \(Int(lp.lengthBeats))b ×\(lp.repeats)")
-                                .studioMono(size: 11)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioMuted)
                             Spacer()
                             if let summary {
@@ -489,10 +488,10 @@ public struct TrackDetailView: View {
                                     store.playTrack(summary, at: sec)
                                 } label: {
                                     Image(systemName: "play.fill")
-                                        .font(.system(size: 10))
                                         .foregroundStyle(Color.studioAccent)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
                                 .help("Ouvir trecho do loop")
                             }
                             Button {
@@ -501,15 +500,15 @@ public struct TrackDetailView: View {
                                 Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(loops: next)) }
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(Color.studioSubtle)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
                             .help("Remover loop")
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .studioWell(cornerRadius: 8, borderColor: Color.studioAccent.opacity(0.28))
+                        .studioCard(cornerRadius: 8, borderColor: Color.studioAccent.opacity(0.32))
                     }
                 }
             }
@@ -517,12 +516,12 @@ public struct TrackDetailView: View {
             if !loopCandidates.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Grooves detectados (clique para aplicar ou pré-ouvir):")
-                        .font(.system(size: 11.5))
+                        .font(.caption)
                         .foregroundStyle(Color.studioSubtle)
 
-                    HStack(spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], alignment: .leading, spacing: 6) {
                         ForEach(Array(loopCandidates.prefix(4).enumerated()), id: \.offset) { _, cand in
-                            HStack(spacing: 4) {
+                            HStack(spacing: 6) {
                                 Button {
                                     let newLoop = LoopSpec(
                                         atBeat: Double(cand.startBeat),
@@ -536,8 +535,10 @@ public struct TrackDetailView: View {
                                     }
                                 } label: {
                                     Text("+ \(Self.loopCandidateLabels[cand.kind] ?? cand.kind.rawValue) (B\(cand.startBeat), \(cand.lengthBeats)b)")
-                                        .font(.system(size: 11))
+                                        .font(.caption)
                                         .foregroundStyle(Color.studioMuted)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                                 .buttonStyle(.plain)
 
@@ -547,35 +548,34 @@ public struct TrackDetailView: View {
                                         store.playTrack(summary, at: sec)
                                     } label: {
                                         Image(systemName: "play.circle")
-                                            .font(.system(size: 11))
                                             .foregroundStyle(Color.studioAccent)
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(.borderless)
+                                    .controlSize(.small)
                                     .help("Pré-ouvir groove em B\(cand.startBeat)")
                                 }
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
-                            .studioWell(cornerRadius: 6)
+                            .studioCard(cornerRadius: 6)
                         }
                     }
                 }
             }
 
-            Divider().background(Color.studioLine)
+            Divider()
 
             // Adicionar Loop manual
             HStack(alignment: .bottom, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Batida início")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                     HStack(spacing: 4) {
                         TextField("", value: $newLoopStart, format: .number)
-                            .textFieldStyle(.plain)
-                            .studioMono(size: 12)
-                            .frame(width: 60)
-                            .studioFieldChrome()
+                            .textFieldStyle(.roundedBorder)
+                            .studioNumericFont(.callout)
+                            .frame(width: 68)
                         Stepper("", value: $newLoopStart, in: entry.cueIn...max(entry.cueIn, entry.cueOut - 4), step: 4)
                             .labelsHidden()
                     }
@@ -583,7 +583,7 @@ public struct TrackDetailView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Tamanho")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                     Picker("", selection: $newLoopLen) {
                         ForEach([1, 2, 4, 8, 16], id: \.self) { n in
@@ -591,12 +591,12 @@ public struct TrackDetailView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(width: 112)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Repetições")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                     Picker("", selection: $newLoopRepeats) {
                         ForEach([2, 3, 4, 6, 8], id: \.self) { r in
@@ -604,12 +604,12 @@ public struct TrackDetailView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 72)
+                    .frame(width: 74)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Modo")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                     Picker("", selection: $newLoopMode) {
                         ForEach(LoopMode.allCases) { m in
@@ -635,7 +635,7 @@ public struct TrackDetailView: View {
                         await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(loops: entry.loops + [spec]))
                     }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                .buttonStyle(.bordered)
             }
         }
         .padding(16)
@@ -651,17 +651,17 @@ public struct TrackDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Cortes Internos (pular trechos parados)", systemImage: "scissors")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 Text("\(entry.cuts.count) corte(s)")
-                    .studioMono(size: 11)
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
 
             if entry.cuts.isEmpty {
                 Text("Nenhum corte interno. Pule breakdowns ou pontes longas alinhando exatamente no compasso.")
-                    .font(.system(size: 12))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], alignment: .leading, spacing: 8) {
@@ -671,14 +671,14 @@ public struct TrackDetailView: View {
                                 .fill(Color.studioDeckB)
                                 .frame(width: 6, height: 6)
                             Text("B\(cut.startBeat) → B\(cut.endBeat)")
-                                .studioMono(size: 11.5, weight: .semibold)
+                                .studioNumericFont(.caption, weight: .semibold)
                                 .foregroundStyle(Color.studioFG)
                             Text("(\(cut.endBeat - cut.startBeat)b)")
-                                .studioMono(size: 11)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioSubtle)
                             if let reason = cut.reason, !reason.isEmpty {
                                 Text("· \(reason)")
-                                    .font(.system(size: 11))
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                                     .lineLimit(1)
                             }
@@ -689,32 +689,31 @@ public struct TrackDetailView: View {
                                 Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(cuts: next)) }
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(Color.studioSubtle)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
                             .help("Remover corte")
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .studioWell(cornerRadius: 8, borderColor: Color.studioDeckB.opacity(0.30))
+                        .studioCard(cornerRadius: 8, borderColor: Color.studioDeckB.opacity(0.32))
                     }
                 }
             }
 
-            Divider().background(Color.studioLine)
+            Divider()
 
             HStack(alignment: .bottom, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Pular da batida")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                     HStack(spacing: 4) {
                         TextField("", value: $newCutFrom, format: .number)
-                            .textFieldStyle(.plain)
-                            .studioMono(size: 12)
-                            .frame(width: 64)
-                            .studioFieldChrome()
+                            .textFieldStyle(.roundedBorder)
+                            .studioNumericFont(.callout)
+                            .frame(width: 68)
                         Stepper("", value: $newCutFrom, in: (entry.cueIn + 4)...max(entry.cueIn + 4, entry.cueOut - 8), step: 4)
                             .labelsHidden()
                     }
@@ -722,14 +721,13 @@ public struct TrackDetailView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Até a batida")
-                        .font(.system(size: 11))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                     HStack(spacing: 4) {
                         TextField("", value: $newCutTo, format: .number)
-                            .textFieldStyle(.plain)
-                            .studioMono(size: 12)
-                            .frame(width: 64)
-                            .studioFieldChrome()
+                            .textFieldStyle(.roundedBorder)
+                            .studioNumericFont(.callout)
+                            .frame(width: 68)
                         Stepper("", value: $newCutTo, in: (newCutFrom + 4)...max(newCutFrom + 4, entry.cueOut - 4), step: 4)
                             .labelsHidden()
                     }
@@ -743,7 +741,7 @@ public struct TrackDetailView: View {
                     let next = (entry.cuts + [cut]).sorted { $0.startBeat < $1.startBeat }
                     Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(cuts: next)) }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .md))
+                .buttonStyle(.bordered)
                 .disabled(!canAddCut)
             }
         }
@@ -758,7 +756,7 @@ public struct TrackDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Efeitos nesta música", systemImage: "wand.and.stars")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
 
                 Spacer()
@@ -769,29 +767,30 @@ public struct TrackDetailView: View {
                     } label: {
                         Label("Abrir FX Lab", systemImage: "wand.and.stars")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
 
             if entry.fx.isEmpty {
                 Text("Nenhum efeito agendado nesta faixa.")
-                    .font(.system(size: 12))
+                    .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 8)], alignment: .leading, spacing: 8) {
                     ForEach(Array(entry.fx.enumerated()), id: \.offset) { idx, fx in
                         let meta = MusicMetadata.effectMeta[fx.kind]
-                        let dotColor = Color(hex: meta?.color ?? "#A78BFA")
+                        let dotColor = meta?.swiftUIColor ?? .studioFX
                         HStack(spacing: 6) {
                             Circle()
                                 .fill(dotColor)
                                 .frame(width: 7, height: 7)
                             Text(meta?.title ?? fx.kind.rawValue)
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.subheadline.weight(.medium))
                                 .foregroundStyle(Color.studioFG)
                                 .lineLimit(1)
                             Text("B\(Int(fx.atBeat)) · \(Int(fx.durationBeats))b")
-                                .studioMono(size: 11)
+                                .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioMuted)
                             Spacer()
                             Button {
@@ -800,15 +799,15 @@ public struct TrackDetailView: View {
                                 Task { await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(fx: next)) }
                             } label: {
                                 Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
                                     .foregroundStyle(Color.studioSubtle)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
                             .help("Remover efeito")
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .studioWell(cornerRadius: 8)
+                        .studioCard(cornerRadius: 8)
                     }
                 }
             }
@@ -867,11 +866,11 @@ private struct CueNudgeControl: View {
                     .fill(accent)
                     .frame(width: 7, height: 7)
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
                 Spacer()
                 Text("\(MusicMetadata.formatTime(seconds)) · B\(beat)")
-                    .studioMono(size: 12, weight: .semibold)
+                    .studioNumericFont(.subheadline, weight: .semibold)
                     .foregroundStyle(Color.studioFG)
             }
 
@@ -882,7 +881,8 @@ private struct CueNudgeControl: View {
                     Button(delta > 0 ? "+\(delta)" : "\(delta)") {
                         onSelectBeat(target)
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(disabled)
                 }
             }
@@ -891,15 +891,24 @@ private struct CueNudgeControl: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         Text("Sugestões:")
-                            .font(.system(size: 10.5))
+                            .font(.caption)
                             .foregroundStyle(Color.studioSubtle)
                         ForEach(candidates.prefix(6), id: \.self) { cand in
                             let valid = cand >= minBeat && cand <= maxBeat
                             let active = cand == beat
-                            Button("B\(cand)") {
-                                onSelectBeat(cand)
-                            }
-                            .buttonStyle(StudioButtonStyle(variant: active ? .primary : .ghost, size: .sm))
+                            Toggle(
+                                "B\(cand)",
+                                isOn: Binding(
+                                    get: { active },
+                                    set: { isOn in
+                                        if isOn && !active {
+                                            onSelectBeat(cand)
+                                        }
+                                    }
+                                )
+                            )
+                            .toggleStyle(.button)
+                            .controlSize(.small)
                             .disabled(!valid)
                         }
                     }
@@ -908,6 +917,6 @@ private struct CueNudgeControl: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
-        .studioWell(cornerRadius: 10)
+        .studioCard(cornerRadius: 10)
     }
 }

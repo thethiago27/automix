@@ -86,20 +86,33 @@ public struct ReviewSheetView: View {
             .map(AuditTranslator.toPlainIssue)
     }
 
+    private var reviewListSelection: Binding<String?> {
+        Binding(
+            get: { selectedReviewId },
+            set: { next in
+                guard let next, next != selectedReviewId else { return }
+                Task { await loadReviewDetail(next) }
+            }
+        )
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             headerView
 
+            Divider()
+
             if modalTab == .review {
                 reviewTabContent
+                Divider()
                 reviewFooter
             } else {
                 outputsTabContent
+                Divider()
                 outputsFooter
             }
         }
         .frame(width: 820, height: 700)
-        .preferredColorScheme(.dark)
         .task {
             modelId = defaultModel
             await refreshAudit()
@@ -111,124 +124,110 @@ public struct ReviewSheetView: View {
 
     private var headerView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Image(systemName: "checkmark.shield.fill")
                             .foregroundStyle(Color.studioFX)
                         Text("Revisar mix com IA")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.title2.weight(.semibold))
                             .foregroundStyle(Color.studioFG)
                     }
                     Text("Um modelo de linguagem ouve, confere e corrige o mix: pontos de entrada e saída, graves, vozes e estilos.")
-                        .font(.system(size: 12.5))
+                        .font(.subheadline)
                         .foregroundStyle(Color.studioMuted)
                 }
 
                 Spacer()
 
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(Color.studioMuted)
-                }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                statusBadge
             }
 
-            HStack(spacing: 8) {
-                tabButton(title: "Revisar", tab: .review, badge: nil)
-                tabButton(
-                    title: "Outputs salvos",
-                    tab: .outputs,
-                    badge: savedReviews.isEmpty ? nil : "\(savedReviews.count)"
-                )
-                Spacer()
+            Picker("Modo", selection: $modalTab) {
+                Text("Revisão").tag(ModalTab.review)
+                Text(savedReviews.isEmpty ? "Outputs salvos" : "Outputs salvos (\(savedReviews.count))")
+                    .tag(ModalTab.outputs)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 320)
+            .onChange(of: modalTab) { _, next in
+                if next == .outputs && savedReviews.isEmpty {
+                    Task { await refreshSavedReviews() }
+                }
             }
         }
-        .padding(18)
-        .background(Color.studioPanel)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(Color.studioLine).frame(height: 1)
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 12)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if store.pendingReview != nil {
+            BadgePill("Revisão pendente", color: .studioWarn, icon: "exclamationmark.triangle.fill")
+        } else if let job = store.activeJob, job.isActive, (job.kind == "review" || job.kind == "auto_plan") {
+            BadgePill("Revisando \(Int((job.progress * 100).rounded()))%", color: .studioFX, icon: "sparkles")
+        } else if let audit = store.audit {
+            BadgePill("Nota \(Int(audit.overallScore.rounded()))", color: openIssues.isEmpty ? .studioOK : .studioAccent)
+        } else if isConfigured {
+            BadgePill("Pronto", color: .studioOK, icon: "checkmark.circle.fill")
+        } else {
+            BadgePill("Chave pendente", color: .studioWarn, icon: "key.fill")
         }
     }
 
-    private func tabButton(title: String, tab: ModalTab, badge: String?) -> some View {
-        let active = modalTab == tab
-        return Button {
-            modalTab = tab
-            if tab == .outputs && savedReviews.isEmpty {
-                Task { await refreshSavedReviews() }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                if tab == .outputs {
-                    Image(systemName: "doc.text")
-                        .font(.system(size: 11))
-                }
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                if let badge {
-                    BadgePill(badge, color: .studioAccent)
-                }
-            }
-            .foregroundStyle(active ? Color.studioFG : Color.studioMuted)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(active ? Color.studioRaised : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(active ? Color.studioLineStrong : Color.clear, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Aba Revisar
+    // MARK: - Aba Revisão
 
     private var reviewTabContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if let job = store.activeJob, job.isActive, (job.kind == "review" || job.kind == "auto_plan") {
+        Form {
+            if let job = store.activeJob, job.isActive, (job.kind == "review" || job.kind == "auto_plan") {
+                Section("Progresso da revisão") {
                     liveReviewProgressCard(job)
                 }
+            }
 
-                if let pending = store.pendingReview {
+            if let pending = store.pendingReview {
+                Section("Conflito pendente") {
                     pendingReviewCard(pending)
                 }
+            }
 
+            Section("Situação atual") {
                 currentAuditSection
+            }
 
+            Section("Configuração da IA") {
                 configurationSection
+            }
 
-                if let lastReview = store.lastReview {
+            if let lastReview = store.lastReview {
+                Section("Última revisão") {
                     lastReviewSection(lastReview)
                 }
             }
-            .padding(20)
         }
-        .background(Color.studioBase)
+        .formStyle(.grouped)
+        .studioScrollEdgeEffect()
     }
 
     private func liveReviewProgressCard(_ job: JobStatus) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                ProgressView()
+                    .controlSize(.small)
                 Text(job.message.isEmpty ? "Revisão com IA em andamento…" : job.message)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
                 Spacer()
                 Text("\(Int((job.progress * 100).rounded()))%")
-                    .studioMono(size: 12, weight: .bold)
+                    .studioNumericFont(.callout, weight: .semibold)
                     .foregroundStyle(Color.studioAccent)
                 Button("Cancelar") {
                     Task { await store.cancelActiveJob() }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(job.cancelRequested == true)
             }
 
@@ -240,7 +239,7 @@ public struct ReviewSheetView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(job.logs.suffix(20).enumerated()), id: \.offset) { _, line in
                             Text(line)
-                                .studioMono(size: 10.5)
+                                .studioNumericFont(.caption2)
                                 .foregroundStyle(Color.studioMuted)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -248,11 +247,17 @@ public struct ReviewSheetView: View {
                 }
                 .frame(maxHeight: 96)
                 .padding(8)
-                .studioWell()
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.studioEditorBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.studioLine, lineWidth: 1)
+                )
             }
         }
-        .padding(14)
-        .studioCard(cornerRadius: 10, borderColor: Color.studioFX.opacity(0.45))
+        .padding(.vertical, 4)
     }
 
     private func pendingReviewCard(_ pending: PendingReviewData) -> some View {
@@ -261,36 +266,36 @@ public struct ReviewSheetView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(Color.studioWarn)
                 Text("Revisão guardada sem aplicar")
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.headline)
                     .foregroundStyle(Color.studioFG)
             }
 
             Text(
                 "A IA terminou depois que o mix mudou, então nada foi sobrescrito. A revisão levaria a nota de \(Int(pending.review.scoreBefore.rounded())) para \(Int(pending.review.scoreAfter.rounded()))."
             )
-            .font(.system(size: 12.5))
+            .font(.callout)
             .foregroundStyle(Color.studioMuted)
 
             if !pending.userChanges.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("O que mudou no mix depois que a revisão começou:")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.studioMuted)
                     ForEach(pending.userChanges, id: \.self) { item in
                         Text("• \(item)")
-                            .font(.system(size: 11.5))
+                            .font(.caption)
                             .foregroundStyle(Color.studioFG)
                     }
                 }
             } else {
                 Text("O mix voltou a ficar igual ao que a IA revisou: dá para usar a revisão sem perder nada.")
-                    .font(.system(size: 11.5))
+                    .font(.caption)
                     .foregroundStyle(Color.studioMuted)
             }
 
             if !pending.review.summary.isEmpty {
                 Text(pending.review.summary)
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(Color.studioMuted)
             }
 
@@ -299,17 +304,17 @@ public struct ReviewSheetView: View {
                     Text(
                         "O que a revisão da IA alteraria (\(pending.review.changes.count) \(pending.review.changes.count == 1 ? "mudança" : "mudanças")):"
                     )
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.studioMuted)
 
                     ForEach(pending.review.changes) { ch in
                         VStack(alignment: .leading, spacing: 1) {
                             Text("\(ch.step). \(ch.summary)")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.callout.weight(.medium))
                                 .foregroundStyle(Color.studioFG)
                             if !ch.reason.isEmpty {
                                 Text(ch.reason)
-                                    .font(.system(size: 11))
+                                    .font(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                             }
                         }
@@ -329,7 +334,7 @@ public struct ReviewSheetView: View {
                         await store.applyPendingReview(overwrite: !pending.userChanges.isEmpty)
                     }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .primary, size: .sm))
+                .buttonStyle(.borderedProminent)
                 .disabled(store.isBusy || pendingAction != nil)
 
                 Button("Manter o mix como está") {
@@ -339,7 +344,7 @@ public struct ReviewSheetView: View {
                         await store.discardPendingReview()
                     }
                 }
-                .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                .buttonStyle(.bordered)
                 .disabled(pendingAction != nil)
 
                 if let reviewId = pending.review.reviewId {
@@ -348,535 +353,478 @@ public struct ReviewSheetView: View {
                     } label: {
                         Label("Ver output completo", systemImage: "doc.text")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                    .buttonStyle(.borderless)
                 }
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.studioWarn.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.studioWarn.opacity(0.40), lineWidth: 1))
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.studioWarn.opacity(0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.studioWarn.opacity(0.40), lineWidth: 1)
+        )
     }
 
+    @ViewBuilder
     private var currentAuditSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                HStack(spacing: 6) {
-                    Text("Situação atual")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.studioFG)
-                    if let audit = store.audit {
-                        Text("· nota \(Int(audit.overallScore.rounded()))")
-                            .studioMono(size: 12.5)
-                            .foregroundStyle(Color.studioMuted)
-                    }
-                }
-                Spacer()
-                Button {
-                    Task { await refreshAudit() }
-                } label: {
-                    Label("Atualizar", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
-                .disabled(loadingAudit)
+        HStack {
+            if let audit = store.audit {
+                Text("Nota atual: \(Int(audit.overallScore.rounded()))")
+                    .studioNumericFont(.callout, weight: .semibold)
+                    .foregroundStyle(Color.studioFG)
+            } else {
+                Text("Conferência automática")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(Color.studioMuted)
             }
 
-            if store.audit != nil {
-                if openIssues.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(Color.studioOK)
-                        Text("Nenhum problema encontrado. A IA ainda pode refinar detalhes.")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(Color.studioOK)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.studioOK.opacity(0.08)))
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.studioOK.opacity(0.25), lineWidth: 1))
-                } else {
-                    VStack(spacing: 8) {
-                        ForEach(openIssues) { issue in
-                            ReviewIssueRowView(issue: issue)
-                        }
-                    }
-                }
-            } else {
-                Text(loadingAudit ? "Conferindo o mix…" : "Conferência automática indisponível neste servidor.")
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Color.studioSubtle)
+            Spacer()
+
+            Button {
+                Task { await refreshAudit() }
+            } label: {
+                Label("Atualizar", systemImage: "arrow.clockwise")
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(loadingAudit)
+        }
+
+        if store.audit != nil {
+            if openIssues.isEmpty {
+                Label(
+                    "Nenhum problema encontrado. A IA ainda pode refinar detalhes.",
+                    systemImage: "checkmark.circle.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(Color.studioOK)
+            } else {
+                ForEach(openIssues) { issue in
+                    ReviewIssueRowView(issue: issue)
+                }
+            }
+        } else {
+            Text(loadingAudit ? "Conferindo o mix…" : "Conferência automática indisponível neste servidor.")
+                .font(.callout)
+                .foregroundStyle(Color.studioSubtle)
         }
     }
 
+    @ViewBuilder
     private var configurationSection: some View {
         let envVar = llmHealth?.envVar ?? "AI_GATEWAY_API_KEY"
 
-        return VStack(alignment: .leading, spacing: 14) {
-            // Chave Vercel AI Gateway
-            if llmHealth?.configured == true {
-                HStack(spacing: 10) {
-                    Image(systemName: "key.fill")
-                        .foregroundStyle(Color.studioOK)
+        if llmHealth?.configured == true {
+            HStack(spacing: 10) {
+                Image(systemName: "key.fill")
+                    .foregroundStyle(Color.studioOK)
 
-                    Text(keySourceDescription(envVar: envVar))
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.studioMuted)
-                        .lineLimit(1)
+                Text(keySourceDescription(envVar: envVar))
+                    .font(.callout)
+                    .foregroundStyle(Color.studioMuted)
+                    .lineLimit(1)
 
-                    Spacer()
+                Spacer()
 
-                    Button(showKeyInput ? "Cancelar" : "Trocar chave") {
-                        showKeyInput.toggle()
-                        keyError = nil
-                    }
-                    .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
-
-                    if llmHealth?.hasSavedKey == true {
-                        Button("Remover chave salva") {
-                            Task { await deleteSavedKey() }
-                        }
-                        .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
-                        .disabled(removingKey)
-                    }
+                Button(showKeyInput ? "Cancelar" : "Trocar chave") {
+                    showKeyInput.toggle()
+                    keyError = nil
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .studioWell(cornerRadius: 8)
-            } else {
-                HStack(spacing: 8) {
-                    Image(systemName: "key.fill")
-                        .foregroundStyle(Color.studioWarn)
-                    Text("Falta a chave \(envVar). Cole abaixo e salve no aplicativo ou defina no terminal.")
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(Color.studioWarn)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if llmHealth?.hasSavedKey == true {
+                    Button("Remover chave salva", role: .destructive) {
+                        Task { await deleteSavedKey() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(removingKey)
                 }
             }
+        } else {
+            Label(
+                "Falta a chave \(envVar). Cole abaixo e salve no aplicativo ou defina no terminal.",
+                systemImage: "key.fill"
+            )
+            .font(.callout)
+            .foregroundStyle(Color.studioWarn)
+        }
 
-            if llmHealth?.configured != true || showKeyInput {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Chave \(envVar)")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color.studioMuted)
-
+        if llmHealth?.configured != true || showKeyInput {
+            VStack(alignment: .leading, spacing: 8) {
+                LabeledContent("Chave \(envVar)") {
                     HStack(spacing: 8) {
-                        SecureField("vck_…", text: $apiKey)
-                            .textFieldStyle(.plain)
-                            .studioMono(size: 12)
-                            .studioFieldChrome()
+                        SecureField("Chave \(envVar)", text: $apiKey, prompt: Text("vck_…"))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .studioNumericFont(.callout)
 
                         Button("Salvar chave") {
                             Task { await saveGatewayKey() }
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                        .buttonStyle(.bordered)
                         .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
                     }
+                }
 
-                    Toggle("Salvar chave no aplicativo para próximas sessões", isOn: $saveKey)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 12))
+                Toggle("Salvar chave no aplicativo para próximas sessões", isOn: $saveKey)
+                    .toggleStyle(.checkbox)
+
+                if let keyError {
+                    Text(keyError)
+                        .font(.caption)
+                        .foregroundStyle(Color.studioBad)
+                }
+            }
+        }
+
+        Picker("Modelo", selection: $modelId) {
+            ForEach(llmHealth?.suggestedModels ?? []) { m in
+                Text(m.label).tag(m.id)
+            }
+            Text("Outro (Anthropic ou Google Gemini)…").tag("__custom__")
+        }
+
+        if modelId != "__custom__",
+           let note = llmHealth?.suggestedModels.first(where: { $0.id == modelId })?.note {
+            Text(note)
+                .font(.caption)
+                .foregroundStyle(Color.studioMuted)
+        }
+
+        if modelId == "__custom__" {
+            VStack(alignment: .leading, spacing: 4) {
+                TextField(
+                    "Modelo personalizado",
+                    text: $customModel,
+                    prompt: Text("ex.: anthropic/claude-sonnet-5.5 ou google/gemini-4-neon")
+                )
+                .textFieldStyle(.roundedBorder)
+                .studioNumericFont(.callout)
+
+                if customModelInvalid {
+                    Text("Apenas modelos Anthropic (anthropic/…) ou Google Gemini (google/gemini-…) são permitidos.")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioWarn)
+                }
+            }
+        }
+
+        LabeledContent("Pedido (opcional)") {
+            TextField(
+                "Pedido",
+                text: $instructions,
+                prompt: Text("Ex.: transições mais longas e suaves, sem freio de vinil"),
+                axis: .vertical
+            )
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .lineLimit(2...4)
+        }
+
+        DisclosureGroup("Opções avançadas", isExpanded: $showAdvanced) {
+            Toggle(isOn: $allowAudioAudit) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Conferir o áudio real")
+                    Text("Renderiza e mede volume, bumbo e graves de cada transição.")
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
-
-                    if let keyError {
-                        Text(keyError)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color.studioBad)
-                    }
                 }
-                .padding(12)
-                .studioCard(cornerRadius: 8)
             }
+            .toggleStyle(.switch)
 
-            // Seletor de Modelo
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Modelo")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
+            Toggle("Pode mudar a ordem das músicas", isOn: $allowReorder)
+                .toggleStyle(.switch)
 
-                Picker("Modelo", selection: $modelId) {
-                    ForEach(llmHealth?.suggestedModels ?? []) { m in
-                        Text(m.label).tag(m.id)
-                    }
-                    Text("Outro (Anthropic ou Google Gemini)…").tag("__custom__")
+            Toggle(isOn: $includeDiagImg) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enviar imagem do espectro")
+                    Text("A IA também analisa o relatório visual.")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
                 }
-                .labelsHidden()
+            }
+            .toggleStyle(.switch)
 
-                if modelId != "__custom__",
-                   let note = llmHealth?.suggestedModels.first(where: { $0.id == modelId })?.note {
-                    Text(note)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(Color.studioSubtle)
-                }
-
-                if modelId == "__custom__" {
-                    TextField("ex.: anthropic/claude-sonnet-5.5 ou google/gemini-4-neon", text: $customModel)
-                        .textFieldStyle(.plain)
-                        .studioMono(size: 12)
-                        .studioFieldChrome()
-
-                    if customModelInvalid {
-                        Text("Apenas modelos Anthropic (anthropic/…) ou Google Gemini (google/gemini-…) são permitidos.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color.studioWarn)
-                    }
+            Stepper(value: $maxTurns, in: 3...16, step: 1) {
+                HStack {
+                    Text("Máximo de rodadas")
+                    Spacer()
+                    Text("\(maxTurns)")
+                        .studioNumericFont(.callout, weight: .medium)
+                        .foregroundStyle(Color.studioMuted)
                 }
             }
 
-            // Pedido / Instruções
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Pedido (opcional)")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.studioMuted)
-
-                TextEditor(text: $instructions)
-                    .font(.system(size: 12.5))
-                    .scrollContentBackground(.hidden)
-                    .frame(height: 54)
-                    .padding(6)
-                    .studioWell(cornerRadius: 8)
-                    .overlay(alignment: .topLeading) {
-                        if instructions.isEmpty {
-                            Text("Ex.: transições mais longas e suaves, sem freio de vinil")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(Color.studioSubtle)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 10)
-                                .allowsHitTesting(false)
-                        }
-                    }
-            }
-
-            // Opções avançadas
-            DisclosureGroup("Opções avançadas", isExpanded: $showAdvanced) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: $allowAudioAudit) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Conferir o áudio real")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text("Renderiza e mede volume, bumbo e graves de cada transição.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.studioSubtle)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    Toggle("Pode mudar a ordem das músicas", isOn: $allowReorder)
-                        .toggleStyle(.switch)
-                        .font(.system(size: 12.5, weight: .medium))
-
-                    Toggle(isOn: $includeDiagImg) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Enviar imagem do espectro")
-                                .font(.system(size: 12.5, weight: .medium))
-                            Text("A IA também analisa o relatório visual.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Color.studioSubtle)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Máximo de rodadas")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Color.studioMuted)
-                            Spacer()
-                            Text("\(maxTurns)")
-                                .studioMono(size: 12, weight: .semibold)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { Double(maxTurns) },
-                                set: { maxTurns = Int($0.rounded()) }
-                            ),
-                            in: 3...16,
-                            step: 1
-                        )
-                        .tint(Color.studioAccent)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("Passos DDSP nas otimizações")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(Color.studioMuted)
-                            Spacer()
-                            Text("\(ddspSteps)")
-                                .studioMono(size: 12, weight: .semibold)
-                        }
-                        Slider(
-                            value: Binding(
-                                get: { Double(ddspSteps) },
-                                set: { ddspSteps = Int($0.rounded()) }
-                            ),
-                            in: 40...240,
-                            step: 20
-                        )
-                        .tint(Color.studioFX)
-                    }
+            Stepper(value: $ddspSteps, in: 40...240, step: 20) {
+                HStack {
+                    Text("Passos DDSP nas otimizações")
+                    Spacer()
+                    Text("\(ddspSteps) passos")
+                        .studioNumericFont(.callout, weight: .medium)
+                        .foregroundStyle(Color.studioMuted)
                 }
-                .padding(.top, 8)
             }
-            .padding(12)
-            .studioCard(cornerRadius: 10)
         }
     }
 
+    @ViewBuilder
     private func lastReviewSection(_ report: ReviewReportData) -> some View {
         let vInfo = Self.verdictStyle(report.verdict)
 
-        return VStack(alignment: .leading, spacing: 10) {
-            Divider().overlay(Color.studioLine)
+        HStack {
+            Text(vInfo.label)
+                .font(.headline)
+                .foregroundStyle(vInfo.color)
 
-            HStack {
-                HStack(spacing: 6) {
-                    Text("Última revisão:")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.studioFG)
-                    Text(vInfo.label)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(vInfo.color)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    Text("nota \(Int(report.scoreBefore.rounded()))")
-                        .studioMono(size: 12.5)
-                        .foregroundStyle(Color.studioMuted)
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color.studioMuted)
-                    Text("\(Int(report.scoreAfter.rounded()))")
-                        .studioMono(size: 12.5, weight: .bold)
-                        .foregroundStyle(Color.studioFG)
-                }
-            }
+            Spacer()
 
-            if !report.summary.isEmpty {
-                Text(report.summary)
-                    .font(.system(size: 12.5))
+            HStack(spacing: 6) {
+                Text("nota \(Int(report.scoreBefore.rounded()))")
+                    .studioNumericFont(.callout)
                     .foregroundStyle(Color.studioMuted)
+                Image(systemName: "arrow.right")
+                    .font(.caption)
+                    .foregroundStyle(Color.studioMuted)
+                Text("\(Int(report.scoreAfter.rounded()))")
+                    .studioNumericFont(.callout, weight: .bold)
+                    .foregroundStyle(Color.studioFG)
             }
+        }
 
-            if !report.changes.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("\(report.changes.count) \(report.changes.count == 1 ? "correção feita" : "correções feitas")")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.studioMuted)
-
-                    ForEach(report.changes) { ch in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(ch.step). \(ch.summary)")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Color.studioFG)
-                            if !ch.reason.isEmpty {
-                                Text(ch.reason)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Color.studioSubtle)
-                            }
-                        }
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .studioWell(cornerRadius: 6)
-                    }
-                }
-            }
-
-            if !report.remainingRecommendations.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Sugestões opcionais")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.studioMuted)
-                    ForEach(report.remainingRecommendations, id: \.self) { rec in
-                        Text("• \(rec)")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.studioMuted)
-                    }
-                }
-            }
-
-            if let savedCount = report.trainingExamplesSaved, savedCount > 0 {
-                Text(
-                    (savedCount == 1
-                        ? "1 transição aprovada foi guardada"
-                        : "\(savedCount) transições aprovadas foram guardadas")
-                        + " para treinar o modelo (aba Treinador IA)."
-                )
-                .font(.system(size: 11.5))
+        if !report.summary.isEmpty {
+            Text(report.summary)
+                .font(.callout)
                 .foregroundStyle(Color.studioMuted)
-            }
+        }
 
-            HStack {
-                Text(
-                    "\(report.modelId) · \(report.turnsUsed) \(report.turnsUsed == 1 ? "rodada" : "rodadas")"
-                        + (report.usage.totalTokens.map { " · \($0) tokens" } ?? "")
-                )
-                .studioMono(size: 11)
-                .foregroundStyle(Color.studioSubtle)
+        if !report.changes.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(report.changes.count) \(report.changes.count == 1 ? "correção feita" : "correções feitas")")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
 
-                Spacer()
-
-                if let reviewId = report.reviewId {
-                    Button {
-                        openSavedOutput(reviewId)
-                    } label: {
-                        Label("Ver output completo do LLM", systemImage: "doc.text")
+                ForEach(report.changes) { ch in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(ch.step). \(ch.summary)")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(Color.studioFG)
+                        if !ch.reason.isEmpty {
+                            Text(ch.reason)
+                                .font(.caption)
+                                .foregroundStyle(Color.studioSubtle)
+                        }
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .studioCard(cornerRadius: 6)
                 }
+            }
+        }
+
+        if !report.remainingRecommendations.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Sugestões opcionais")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.studioMuted)
+                ForEach(report.remainingRecommendations, id: \.self) { rec in
+                    Text("• \(rec)")
+                        .font(.callout)
+                        .foregroundStyle(Color.studioMuted)
+                }
+            }
+        }
+
+        if let savedCount = report.trainingExamplesSaved, savedCount > 0 {
+            Text(
+                (savedCount == 1
+                    ? "1 transição aprovada foi guardada"
+                    : "\(savedCount) transições aprovadas foram guardadas")
+                    + " para treinar o modelo (aba Treinador IA)."
+            )
+            .font(.caption)
+            .foregroundStyle(Color.studioMuted)
+        }
+
+        HStack {
+            Text(
+                "\(report.modelId) · \(report.turnsUsed) \(report.turnsUsed == 1 ? "rodada" : "rodadas")"
+                    + (report.usage.totalTokens.map { " · \($0) tokens" } ?? "")
+            )
+            .studioNumericFont(.caption)
+            .foregroundStyle(Color.studioSubtle)
+
+            Spacer()
+
+            if let reviewId = report.reviewId {
+                Button {
+                    openSavedOutput(reviewId)
+                } label: {
+                    Label("Ver output completo do LLM", systemImage: "doc.text")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
     }
 
     private var reviewFooter: some View {
         HStack {
+            if store.plan == nil {
+                Text("Crie um mix primeiro para revisar com IA.")
+                    .font(.callout)
+                    .foregroundStyle(Color.studioMuted)
+            } else if !isConfigured {
+                Text("Informe ou salve uma chave de API para continuar.")
+                    .font(.callout)
+                    .foregroundStyle(Color.studioWarn)
+            }
+
             Spacer()
+
             Button("Fechar") {
                 dismiss()
             }
-            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .md))
+            .buttonStyle(.bordered)
+            .keyboardShortcut(.cancelAction)
 
             Button {
                 runReview()
             } label: {
                 Label("Revisar agora", systemImage: "checkmark.shield")
             }
-            .buttonStyle(StudioButtonStyle(variant: .primary, size: .md))
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
             .disabled(!isConfigured || customModelInvalid || store.isBusy || store.plan == nil)
         }
-        .padding(16)
-        .background(Color.studioPanel)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.studioLine).frame(height: 1)
-        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
     }
 
     // MARK: - Aba Outputs Salvos
 
     private var outputsTabContent: some View {
-        HStack(spacing: 0) {
-            // Lista lateral
+        HSplitView {
+            // Lista lateral nativa
             VStack(spacing: 0) {
                 HStack {
-                    Text("HISTÓRICO (\(savedReviews.count))")
-                        .studioMono(size: 10.5, weight: .semibold)
+                    Text("Histórico (\(savedReviews.count))")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.studioMuted)
                     Spacer()
                     Button {
                         Task { await refreshSavedReviews() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color.studioMuted)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(loadingList)
                     .help("Atualizar outputs salvos")
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.studioWell.opacity(0.4))
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(Color.studioLine).frame(height: 1)
-                }
+                .padding(.vertical, 8)
 
-                ScrollView {
-                    if savedReviews.isEmpty {
-                        Text(loadingList ? "Carregando outputs…" : "Nenhuma revisão salva neste projeto ainda.")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.studioSubtle)
-                            .multilineTextAlignment(.center)
-                            .padding(20)
-                            .frame(maxWidth: .infinity)
+                Divider()
+
+                if savedReviews.isEmpty {
+                    if loadingList {
+                        ProgressView("Carregando outputs…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        VStack(spacing: 6) {
-                            ForEach(savedReviews) { item in
-                                savedReviewRow(item)
-                            }
-                        }
-                        .padding(8)
+                        ContentUnavailableView(
+                            "Nenhuma revisão salva",
+                            systemImage: "doc.text.magnifyingglass",
+                            description: Text("As revisões concluídas neste projeto aparecerão aqui.")
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                } else {
+                    List(savedReviews, selection: reviewListSelection) { item in
+                        savedReviewRow(item)
+                            .tag(item.reviewId)
+                    }
+                    .listStyle(.inset)
+                    .studioScrollEdgeEffect()
                 }
             }
-            .frame(width: 245)
-            .background(Color.studioBase)
-            .overlay(alignment: .trailing) {
-                Rectangle().fill(Color.studioLine).frame(width: 1)
-            }
+            .frame(minWidth: 225, idealWidth: 255, maxWidth: 320, maxHeight: .infinity)
 
             // Detalhe & Transcrição
-            ScrollView {
+            Group {
                 if loadingDetail {
                     ProgressView("Carregando transcrição completa…")
-                        .padding(40)
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let detail = selectedDetail {
-                    savedDetailView(detail)
-                        .padding(18)
+                    ScrollView {
+                        savedDetailView(detail)
+                            .padding(20)
+                    }
+                    .studioScrollEdgeEffect()
+                } else if savedReviews.isEmpty && !loadingList {
+                    ContentUnavailableView(
+                        "Nenhum output disponível",
+                        systemImage: "doc.plaintext",
+                        description: Text("Execute uma revisão com IA para inspecionar o raciocínio e as chamadas de ferramenta.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    VStack(spacing: 8) {
-                        Text("Selecione uma revisão para inspecionar o output completo do LLM.")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.studioMuted)
-                        if let reviewsDir {
-                            Text("Pasta: \(reviewsDir)")
-                                .studioMono(size: 11)
-                                .foregroundStyle(Color.studioSubtle)
-                                .textSelection(.enabled)
+                    ContentUnavailableView {
+                        Label("Selecione uma revisão", systemImage: "doc.text")
+                    } description: {
+                        VStack(spacing: 6) {
+                            Text("Escolha um item do histórico para inspecionar o output completo do LLM.")
+                            if let reviewsDir {
+                                Text("Pasta: \(reviewsDir)")
+                                    .studioNumericFont(.caption)
+                                    .foregroundStyle(Color.studioSubtle)
+                                    .textSelection(.enabled)
+                            }
                         }
                     }
-                    .padding(40)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .background(Color.studioBase)
+            .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func savedReviewRow(_ item: SavedReviewSummary) -> some View {
-        let active = item.reviewId == selectedReviewId
         let vInfo = Self.verdictStyle(item.verdict)
 
-        return Button {
-            Task { await loadReviewDetail(item.reviewId) }
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(vInfo.label)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(vInfo.color)
-                    Spacer()
-                    Text("\(Int(item.scoreBefore.rounded()))→\(Int(item.scoreAfter.rounded()))")
-                        .studioMono(size: 11, weight: .medium)
-                        .foregroundStyle(Color.studioFG)
-                }
-
-                Text(item.modelId)
-                    .studioMono(size: 10.5)
-                    .foregroundStyle(Color.studioMuted)
-                    .lineLimit(1)
-
-                HStack {
-                    Text(Self.formatDateTime(item.createdAt))
-                    Spacer()
-                    Text("\(item.changesCount) \(item.changesCount == 1 ? "ajuste" : "ajustes")")
-                }
-                .font(.system(size: 10))
-                .foregroundStyle(Color.studioSubtle)
-
-                if item.conflict {
-                    BadgePill("Pendente (conflito)", color: .studioWarn)
-                }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(vInfo.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(vInfo.color)
+                Spacer()
+                Text("\(Int(item.scoreBefore.rounded()))→\(Int(item.scoreAfter.rounded()))")
+                    .studioNumericFont(.caption, weight: .semibold)
             }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(active ? Color.studioRaised : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(active ? Color.studioAccent.opacity(0.5) : Color.studioLine.opacity(0.6), lineWidth: 1)
-            )
+
+            Text(item.modelId)
+                .studioNumericFont(.caption2)
+                .foregroundStyle(Color.studioMuted)
+                .lineLimit(1)
+
+            HStack {
+                Text(Self.formatDateTime(item.createdAt))
+                Spacer()
+                Text("\(item.changesCount) \(item.changesCount == 1 ? "ajuste" : "ajustes")")
+            }
+            .font(.caption2)
+            .foregroundStyle(Color.studioSubtle)
+
+            if item.conflict {
+                BadgePill("Pendente (conflito)", color: .studioWarn)
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
     }
 
     private func savedDetailView(_ detail: SavedReviewDetail) -> some View {
@@ -890,11 +838,11 @@ public struct ReviewSheetView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(vInfo.label)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.headline)
                             .foregroundStyle(vInfo.color)
 
                         Text(String(format: "nota %.1f → %.1f", detail.report.scoreBefore, detail.report.scoreAfter))
-                            .studioMono(size: 12)
+                            .studioNumericFont(.callout, weight: .medium)
                             .foregroundStyle(Color.studioFG)
 
                         if detail.conflict == true {
@@ -905,7 +853,7 @@ public struct ReviewSheetView: View {
                     Text(
                         "\(detail.report.modelId) · \(Self.formatDateTime(detail.createdAt)) · \(detail.report.turnsUsed) \(detail.report.turnsUsed == 1 ? "turno" : "turnos") · \(String(format: "%.2fs", detail.durationSeconds))"
                     )
-                    .studioMono(size: 11)
+                    .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioMuted)
 
                     if let total = detail.report.usage.totalTokens, total > 0 {
@@ -914,7 +862,7 @@ public struct ReviewSheetView: View {
                         Text(
                             "Tokens: \(detail.report.usage.inputTokens ?? 0) in / \(detail.report.usage.outputTokens ?? 0) out (\(total) total\(rTok)\(cTok))"
                         )
-                        .studioMono(size: 10.5)
+                        .studioNumericFont(.caption2)
                         .foregroundStyle(Color.studioSubtle)
                     }
                 }
@@ -930,7 +878,8 @@ public struct ReviewSheetView: View {
                             systemImage: copiedMode == "text" ? "checkmark" : "doc.on.doc"
                         )
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
                     Button {
                         copyJson(detail)
@@ -940,7 +889,8 @@ public struct ReviewSheetView: View {
                             systemImage: copiedMode == "json" ? "checkmark" : "curlybraces"
                         )
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .secondary, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
                     if let logPath = detail.report.savedLogPath {
                         Button {
@@ -948,15 +898,17 @@ public struct ReviewSheetView: View {
                         } label: {
                             Label("Finder", systemImage: "folder")
                         }
-                        .buttonStyle(StudioButtonStyle(variant: .ghost, size: .sm))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
 
-                    Button {
+                    Button(role: .destructive) {
                         Task { await deleteSavedReview(detail.reviewId) }
                     } label: {
                         Label("Excluir", systemImage: "trash")
                     }
-                    .buttonStyle(StudioButtonStyle(variant: .danger, size: .sm))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(deletingId == detail.reviewId)
                 }
             }
@@ -964,22 +916,22 @@ public struct ReviewSheetView: View {
             if let instr = detail.report.userInstructions, !instr.isEmpty {
                 HStack(spacing: 4) {
                     Text("Pedido do usuário:")
-                        .foregroundStyle(Color.studioSubtle)
+                        .foregroundStyle(Color.studioMuted)
                     Text(instr)
                         .foregroundStyle(Color.studioFG)
                 }
-                .font(.system(size: 12))
+                .font(.callout)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .studioWell(cornerRadius: 8)
+                .studioCard(cornerRadius: 8)
             }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("Resumo")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.studioMuted)
                 Text(detail.report.summary)
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(Color.studioFG)
                     .textSelection(.enabled)
             }
@@ -987,11 +939,11 @@ public struct ReviewSheetView: View {
             if !detail.report.highlights.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Destaques")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.studioMuted)
                     ForEach(detail.report.highlights, id: \.self) { h in
                         Text("• \(h)")
-                            .font(.system(size: 12))
+                            .font(.callout)
                             .foregroundStyle(Color.studioMuted)
                     }
                 }
@@ -1000,37 +952,37 @@ public struct ReviewSheetView: View {
             if !detail.report.changes.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Correções aplicadas (\(detail.report.changes.count))")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.studioMuted)
                     ForEach(detail.report.changes) { ch in
                         VStack(alignment: .leading, spacing: 3) {
                             HStack {
                                 Text(ch.summary)
-                                    .font(.system(size: 12.5, weight: .medium))
+                                    .font(.callout.weight(.medium))
                                     .foregroundStyle(Color.studioFG)
                                 Spacer()
                                 Text(String(format: "%.1f→%.1f", ch.scoreBefore, ch.scoreAfter))
-                                    .studioMono(size: 11)
+                                    .studioNumericFont(.caption)
                                     .foregroundStyle(Color.studioSubtle)
                             }
                             if !ch.reason.isEmpty {
                                 Text(ch.reason)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(Color.studioSubtle)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.studioMuted)
                             }
                         }
                         .padding(10)
-                        .studioWell(cornerRadius: 8)
+                        .studioCard(cornerRadius: 8)
                     }
                 }
             }
 
-            Divider().overlay(Color.studioLine)
+            Divider()
 
             // Transcrição completa do LLM
             VStack(alignment: .leading, spacing: 10) {
                 Text("Transcrição completa do LLM")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.studioMuted)
 
                 if !promptMsgs.isEmpty {
@@ -1043,12 +995,12 @@ public struct ReviewSheetView: View {
                         .padding(.top, 6)
                     }
                     .padding(10)
-                    .studioCard(cornerRadius: 8)
+                    .studioPanel(cornerRadius: 8)
                 }
 
                 if execMsgs.isEmpty {
                     Text("Nenhuma resposta registrada nesta execução.")
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(Color.studioSubtle)
                 } else {
                     ForEach(execMsgs) { msg in
@@ -1059,14 +1011,22 @@ public struct ReviewSheetView: View {
                 if !detail.progressLogs.isEmpty {
                     DisclosureGroup("Logs de execução (\(detail.progressLogs.count))") {
                         Text(detail.progressLogs.joined(separator: "\n"))
-                            .studioMono(size: 10.5)
-                            .foregroundStyle(Color.studioSubtle)
+                            .studioNumericFont(.caption2)
+                            .foregroundStyle(Color.studioMuted)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                             .padding(8)
-                            .studioWell()
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.studioEditorBackground)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.studioLine, lineWidth: 1)
+                            )
+                            .padding(.top, 4)
                     }
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(Color.studioMuted)
                 }
             }
@@ -1077,12 +1037,12 @@ public struct ReviewSheetView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("\(Self.roleLabel(msg.role)) · turno \(msg.turn) · fase \(msg.phase)")
-                    .studioMono(size: 10)
+                    .studioNumericFont(.caption2)
                     .foregroundStyle(Color.studioSubtle)
                 Spacer()
                 if let total = msg.usage?.totalTokens, total > 0 {
                     Text("\(msg.usage?.inputTokens ?? 0) in / \(msg.usage?.outputTokens ?? 0) out")
-                        .studioMono(size: 10)
+                        .studioNumericFont(.caption2)
                         .foregroundStyle(Color.studioSubtle)
                 }
             }
@@ -1092,7 +1052,7 @@ public struct ReviewSheetView: View {
             }
         }
         .padding(10)
-        .studioCard(
+        .studioPanel(
             cornerRadius: 8,
             borderColor: msg.role == .assistant ? Color.studioLineStrong : Color.studioLine
         )
@@ -1104,25 +1064,25 @@ public struct ReviewSheetView: View {
         case .text(let kind, let text):
             if kind == "reasoning" {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("RACIOCÍNIO (THINKING)")
-                        .studioMono(size: 9.5, weight: .bold)
+                    Label("Raciocínio", systemImage: "brain")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.studioFX)
                     Text(text)
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(Color.studioMuted)
                         .textSelection(.enabled)
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.studioFX.opacity(0.08)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.studioFX.opacity(0.28), lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.studioFX.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.studioFX.opacity(0.28), lineWidth: 1))
             } else {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("TEXTO EMITIDO")
-                        .studioMono(size: 9.5, weight: .semibold)
+                    Text("Resposta")
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.studioSubtle)
                     Text(text)
-                        .font(.system(size: 12.5))
+                        .font(.callout)
                         .foregroundStyle(Color.studioFG)
                         .textSelection(.enabled)
                 }
@@ -1131,51 +1091,73 @@ public struct ReviewSheetView: View {
         case .toolCall(_, _, let toolName, let toolArgs, let raw):
             VStack(alignment: .leading, spacing: 4) {
                 Text("→ \(toolName)")
-                    .studioMono(size: 11, weight: .semibold)
+                    .studioNumericFont(.caption, weight: .semibold)
                     .foregroundStyle(Color.studioAccent)
                 Text(raw ?? toolArgs.prettyJSONString())
-                    .studioMono(size: 10.5)
+                    .studioNumericFont(.caption2)
                     .foregroundStyle(Color.studioMuted)
                     .textSelection(.enabled)
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .studioWell(cornerRadius: 6)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.studioEditorBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.studioLine, lineWidth: 1)
+            )
 
         case .toolResult(_, _, let toolName, let isError, let result):
-            DisclosureGroup("← Resultado de \(toolName)\(isError ? " (ERRO)" : "")") {
+            DisclosureGroup("← Resultado de \(toolName)\(isError ? " (Erro)" : "")") {
                 Text(result.prettyJSONString())
-                    .studioMono(size: 10.5)
-                    .foregroundStyle(Color.studioSubtle)
+                    .studioNumericFont(.caption2)
+                    .foregroundStyle(Color.studioMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
                     .padding(.top, 4)
             }
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .studioNumericFont(.caption, weight: .medium)
             .foregroundStyle(isError ? Color.studioBad : Color.studioMuted)
             .padding(8)
-            .studioWell(cornerRadius: 6)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.studioEditorBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.studioLine, lineWidth: 1)
+            )
 
         case .file(let mediaType, let filename, let sizeBytes):
             Text("Anexo: \(filename ?? "arquivo") (\(mediaType), \(sizeBytes) bytes)")
-                .studioMono(size: 11)
+                .studioNumericFont(.caption)
                 .foregroundStyle(Color.studioAccent)
         }
     }
 
     private var outputsFooter: some View {
         HStack {
+            if let reviewsDir {
+                Text(reviewsDir)
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioSubtle)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+
             Spacer()
+
             Button("Fechar") {
                 dismiss()
             }
-            .buttonStyle(StudioButtonStyle(variant: .ghost, size: .md))
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.cancelAction)
         }
-        .padding(16)
-        .background(Color.studioPanel)
-        .overlay(alignment: .top) {
-            Rectangle().fill(Color.studioLine).frame(height: 1)
-        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
     }
 
     // MARK: - Actions & Helpers
@@ -1417,33 +1399,33 @@ private struct ReviewIssueRowView: View {
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(levelText): ")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(color)
-                    + Text(issue.title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(Color.studioFG)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    BadgePill(levelText, color: color)
+                    Text(issue.title)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(Color.studioFG)
+                }
 
                 if !issue.fix.isEmpty {
                     Text(issue.fix)
-                        .font(.system(size: 12))
+                        .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                 }
 
                 DisclosureGroup("Detalhe técnico", isExpanded: $showTech) {
                     Text(issue.technical)
-                        .studioMono(size: 11)
+                        .studioNumericFont(.caption2)
                         .foregroundStyle(Color.studioSubtle)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 11))
+                .font(.caption)
                 .foregroundStyle(Color.studioSubtle)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(0.07)))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(color.opacity(0.25), lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(color.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(color.opacity(0.25), lineWidth: 1))
     }
 }

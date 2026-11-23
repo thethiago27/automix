@@ -166,6 +166,24 @@ class BeatSpectralProfile:
             return np.zeros_like(self.rms)
         return np.clip(self.rms / scale, 0.0, 1.0)
 
+    def band_linear_power(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Potência linear por banda `(low, mid, high)` convertida de dBFS (`10**(db/10)`)."""
+        def _pow(db: np.ndarray) -> np.ndarray:
+            amp = 10.0 ** (np.clip(db, -65.0, 0.0) / 20.0)
+            return (amp * amp).astype(np.float32)
+
+        return _pow(self.low_db), _pow(self.mid_db), _pow(self.high_db)
+
+    def integrated_power_ref(self) -> float:
+        """Potência linear média integrada em toda a faixa para normalização que preserva contraste entre seções."""
+        if not len(self.rms):
+            return 1.0
+        low_p, mid_p, high_p = self.band_linear_power()
+        total_p = low_p + mid_p + high_p
+        active = total_p[total_p > 1e-8]
+        ref = float(np.mean(active)) if len(active) else float(np.mean(total_p))
+        return max(1e-7, ref)
+
     def slice_beats(self, start: int, end: int) -> BeatSpectralProfile:
         """Recorta o perfil entre [start, end) com padding por borda se exceder limites."""
         n = len(self)

@@ -50,28 +50,44 @@ def transition_edge_score(
     b: TrackAnalysis,
     allow_pitch_shift: bool = True,
 ) -> float:
-    """Qualidade global [0, 1] da transição direcionada A -> B."""
+    """Qualidade global [0, 1] da transição direcionada A -> B sem punir lifts positivos em drops."""
     s_bpm = bpm_compatibility(a.bpm, b.bpm)
     s_harm = harmonic_compatibility(a.key, b.key, allow_pitch_shift=allow_pitch_shift).score
     s_timbre = timbre_similarity(a.embedding, b.embedding)
-    # Continuidade de energia (evita saltos bruscos > 0.4 sem necessidade)
-    s_energy = max(0.0, 1.0 - abs(a.mean_energy - b.mean_energy) * 1.4)
+    e_jump = b.mean_energy - a.mean_energy
+    if e_jump >= 0.0:
+        # Lift energético positivo (ex.: entrada em drop) é desejável e não é penalizado
+        s_energy = max(0.75, 1.0 - max(0.0, e_jump - 0.45) * 0.5)
+    else:
+        # Pequenos respiros/contrastes entre faixas são musicais; colapso brusco recebe penalidade maior
+        s_energy = max(0.0, 1.0 - max(0.0, (-e_jump) - 0.18) * 1.4)
     return 0.36 * s_bpm + 0.36 * s_harm + 0.16 * s_timbre + 0.12 * s_energy
 
 
 def target_energy_curve(n: int, arc: EnergyArc) -> np.ndarray:
-    """Energia alvo [0, 1] para cada posição do setlist."""
+    """Energia alvo [0, 1] com ciclos macro de tensão/contraste por posição do setlist."""
     if n <= 1:
         return np.array([0.7], dtype=np.float64)
     u = np.linspace(0.0, 1.0, n, dtype=np.float64)
+    cycles = max(1.0, n / 4.0)
     if arc == "ascending":
-        return 0.30 + 0.65 * u
+        base = 0.30 + 0.65 * u
+        if n <= 4:
+            return base
+        wave = 0.07 * np.sin(2.0 * np.pi * cycles * u)
+        return np.clip(0.30 + 0.62 * u + wave, 0.20, 0.98)
     if arc == "club_peak":
-        return 0.78 + 0.18 * np.sin(np.pi * u)
+        wave = 0.16 * np.sin(2.0 * np.pi * cycles * u - 0.35) + 0.06 * np.sin(np.pi * u)
+        return np.clip(0.76 + wave, 0.45, 0.98)
     if arc == "chill":
-        return 0.35 + 0.15 * np.sin(np.pi * u)
-    # warmup_peak_cooldown: sobe até o clímax em ~70% e fecha suavemente
-    return 0.35 + 0.60 * np.exp(-((u - 0.68) ** 2) / (2.0 * 0.28 ** 2))
+        wave = 0.12 * np.sin(2.0 * np.pi * cycles * u) + 0.06 * np.sin(np.pi * u)
+        return np.clip(0.36 + wave, 0.20, 0.62)
+    # warmup_peak_cooldown: sobe até o clímax em ~68% com ondas de contraste em sets >= 5 faixas
+    base = 0.35 + 0.60 * np.exp(-((u - 0.68) ** 2) / (2.0 * 0.28 ** 2))
+    if n >= 5:
+        wave = 0.09 * np.sin(2.0 * np.pi * max(1.5, cycles) * u)
+        return np.clip(base + wave, 0.25, 0.98)
+    return base
 
 
 def _sequence_held_karp(

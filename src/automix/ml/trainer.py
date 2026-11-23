@@ -47,7 +47,7 @@ import torch.nn.functional as F
 from scipy.stats import beta as beta_dist
 
 from ..cancellation import CancelCheck, raise_if_cancelled
-from ..domain import TRANSITION_STYLES, TrackAnalysis, TransitionStyle, harmonic_compatibility
+from ..domain import TRANSITION_STYLES, CreativityLevel, TrackAnalysis, TransitionStyle, harmonic_compatibility
 from .ddsp_mixer import DifferentiableDJMixer, TransitionContext, build_transition_context
 from .losses import PsychoacousticMixLoss, style_weight_table
 from .policy_net import TransitionPolicyNet
@@ -120,16 +120,18 @@ def infer_acoustic_style_target(
     perc_avg: float,
     energy_jump: float,
     has_loop_out: bool = False,
+    *,
+    creativity: CreativityLevel = "club",
+    archetype: str = "outro_intro",
+    has_loop_in: bool = False,
+    has_stems: bool = False,
+    tiv_similarity: float = 0.7,
 ) -> TransitionStyle:
     """Rótulo acústico-musical de referência para supervisionar a cabeça de classificação de estilo.
 
-    - O andamento entra pelo custo de estiramento por faixa (`transition_stretch_cost`), não por um
-      limiar fixo de diferença de BPM.
-    - A tonalidade não escolhe a técnica: nenhuma fonte liga tom incompatível a filtro ou eco, e o peso
-      do tom é contestado (Kell & Tzanetakis 2013). Ela continua servindo para pitch-shift e para a ordem
-      das músicas no planner.
-    - Fora os casos especiais, o padrão de um blend beat-matched é `bass_swap` (Vande Veire & De Bie 2018,
-      §4.3). `eq_blend` (que o otimizador já faz com uma troca de graves suave) fica como variante.
+    Quebra o funil de `bass_swap` roteando arquétipos estruturais reais (Kim 2024), oportunidades
+    de loops (`loop_out_blend`), stems vocais (`stem_vocal_bridge`) e filtros/ecos (`filter_sweep` /
+    `echo_out`) sem limiares contraditórios, preservando 100% de compatibilidade posicional.
     """
     cost = transition_stretch_cost(bpm_a, bpm_b)
     if cost > STRETCH_COST_CUT:
@@ -140,12 +142,42 @@ def infer_acoustic_style_target(
         if cost > STRETCH_COST_BACKSPIN and energy_jump > 0.18:
             return "backspin_cut"
         return "echo_out" if vocal_overlap > 0.25 else "filter_sweep"
-    if vocal_overlap > 0.30:
-        return "loop_out_blend" if has_loop_out else "stem_vocal_bridge"
-    if energy_jump > 0.28 and perc_avg > 0.45:
-        return "riser_drop_swap"
-    if energy_jump > 0.20 and perc_avg > 0.45:
+
+    if archetype in ("drop_outro_x_buildup_drop", "drop_buildup", "buildup_drop"):
+        return "drop_swap" if (creativity == "subtle" and energy_jump < 0.08) else "riser_drop_swap"
+    if archetype == "drop_x_drop":
+        if creativity == "festival" and energy_jump > 0.12:
+            return "riser_drop_swap"
         return "drop_swap"
+    if archetype == "drop_x_intro_buildup" and energy_jump > 0.10 and perc_avg >= 0.40:
+        return "riser_drop_swap" if creativity == "festival" else "drop_swap"
+
+    if has_stems and (vocal_overlap > 0.12 or (tiv_similarity < 0.55 and creativity != "subtle")):
+        return "stem_vocal_bridge"
+    if vocal_overlap > 0.20:
+        if has_loop_out and creativity != "subtle":
+            return "loop_out_blend"
+        return "stem_vocal_bridge"
+
+    if creativity in ("club", "festival") and (
+        (has_loop_out and has_loop_in)
+        or (has_loop_out and (creativity == "festival" or perc_avg >= 0.38 or vocal_overlap > 0.10))
+        or (has_loop_in and creativity == "festival" and perc_avg >= 0.35)
+    ):
+        return "loop_out_blend"
+
+    if energy_jump > 0.20 and perc_avg > 0.40:
+        return "riser_drop_swap"
+    if energy_jump > 0.12 and perc_avg > 0.40:
+        return "drop_swap"
+
+    if creativity != "subtle" and tiv_similarity < 0.50:
+        return "echo_out" if vocal_overlap > 0.12 else "filter_sweep"
+    if creativity == "festival" and energy_jump < -0.15:
+        return "echo_out"
+    if creativity == "club" and abs(energy_jump) > 0.08 and perc_avg >= 0.35 and tiv_similarity < 0.65:
+        return "filter_sweep"
+
     return "bass_swap"
 
 
@@ -180,7 +212,7 @@ def rule_style_for_window(
     e_jump = (float(np.mean(eb_win)) if len(eb_win) else 0.0) - (float(np.mean(ea_win)) if len(ea_win) else 0.0)
 
     has_loop_out = False
-    if voc_ov > 0.30 and allow_loops:
+    if allow_loops:
         from ..planner.cue_selector import find_best_loop_out
 
         has_loop_out = find_best_loop_out(a, cue_out_a, n_beats) is not None

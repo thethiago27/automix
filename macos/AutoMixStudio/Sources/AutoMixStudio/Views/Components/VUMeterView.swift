@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Medidor VU estéreo L/R segmentado com cores verde / âmbar / coral e pico (peak hold).
+/// Medidor VU estéreo L/R segmentado de precisão para cavidade `studioWell`
+/// com faixas verde / âmbar / coral e retenção de pico (peak hold).
 public struct VUMeterView: View {
     private let left: Float
     private let right: Float
@@ -39,7 +40,8 @@ public struct VUMeterView: View {
                     let peakIdx = min(segmentCount - 1, Int(floor(ch.peak * Float(segmentCount))))
                     for i in 0..<segmentCount {
                         let threshold = (Float(i) + 0.5) / Float(segmentCount)
-                        let lit = ch.val >= threshold || (ch.peak > 0.05 && i == peakIdx)
+                        let isPeak = ch.peak > 0.05 && i == peakIdx
+                        let lit = ch.val >= threshold || isPeak
                         let rect = CGRect(
                             x: CGFloat(i) * (segW + gap),
                             y: ch.y,
@@ -48,7 +50,7 @@ public struct VUMeterView: View {
                         )
                         context.fill(
                             Path(roundedRect: rect, cornerRadius: 1.2),
-                            with: .color(segmentColor(index: i, lit: lit))
+                            with: .color(segmentColor(index: i, lit: lit, isPeak: isPeak))
                         )
                     }
                 }
@@ -64,7 +66,8 @@ public struct VUMeterView: View {
                     let peakIdx = min(segmentCount - 1, Int(floor(ch.peak * Float(segmentCount))))
                     for i in 0..<segmentCount {
                         let threshold = (Float(i) + 0.5) / Float(segmentCount)
-                        let lit = ch.val >= threshold || (ch.peak > 0.05 && i == peakIdx)
+                        let isPeak = ch.peak > 0.05 && i == peakIdx
+                        let lit = ch.val >= threshold || isPeak
                         let y = size.height - CGFloat(i + 1) * segH - CGFloat(i) * gap
                         let rect = CGRect(
                             x: ch.x,
@@ -74,7 +77,7 @@ public struct VUMeterView: View {
                         )
                         context.fill(
                             Path(roundedRect: rect, cornerRadius: 1.2),
-                            with: .color(segmentColor(index: i, lit: lit))
+                            with: .color(segmentColor(index: i, lit: lit, isPeak: isPeak))
                         )
                     }
                 }
@@ -99,11 +102,12 @@ public struct VUMeterView: View {
         .accessibilityValue("Esquerda \(Int(left * 100))%, Direita \(Int(right * 100))%")
     }
 
-    private func segmentColor(index: Int, lit: Bool) -> Color {
-        guard lit else { return Color.white.opacity(0.07) }
+    private func segmentColor(index: Int, lit: Bool, isPeak: Bool) -> Color {
+        guard lit else { return .studioWellTrack }
         let frac = Double(index + 1) / Double(segmentCount)
-        if frac > 0.84 { return .studioBad }
-        if frac > 0.65 { return .studioWarn }
-        return .studioOK
+        let alpha = isPeak ? 1.0 : 0.90
+        if frac > 0.84 { return Color.studioWellBad.opacity(alpha) }
+        if frac > 0.65 { return Color.studioWellWarn.opacity(alpha) }
+        return Color.studioWellOK.opacity(alpha)
     }
 }
