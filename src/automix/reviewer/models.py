@@ -162,6 +162,7 @@ class TrackAudit(pydantic.BaseModel):
     playable_beats: int
     playable_seconds: float
     drop: int | None = None
+    drops: list[int] = pydantic.Field(default_factory=list)
     risers: list[list[int]] = pydantic.Field(default_factory=list)
     sections: list[dict[str, Any]] = pydantic.Field(default_factory=list)
     cue_in_candidates: list[int] = pydantic.Field(default_factory=list)

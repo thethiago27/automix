@@ -13,6 +13,10 @@ public struct TrackDetailView: View {
     @State private var newCutFrom: Int = 32
     @State private var newCutTo: Int = 48
 
+    @State private var newFxKind: EffectKind = .filter_sweep
+    @State private var newFxStart: Int = 16
+    @State private var newFxDuration: Int = 4
+
     @State private var draftGainDb: Double = 0.0
     @State private var isEditingGain = false
 
@@ -118,7 +122,10 @@ public struct TrackDetailView: View {
                     Text(String(format: "%.1f LUFS", entry.lufs))
                         .studioNumericFont(.caption)
                         .foregroundStyle(Color.studioMuted)
-                    if let drop = entry.drop {
+                    if entry.drops.count > 1 {
+                        let dropsLabel = entry.drops.map { "B\($0)" }.joined(separator: " · ")
+                        BadgePill("Drops \(dropsLabel)", color: .studioCue, icon: "flame.fill")
+                    } else if let drop = entry.drop ?? entry.drops.first {
                         BadgePill("Drop B\(drop)", color: .studioCue, icon: "flame.fill")
                     }
                     if summary?.isAppleAnalysis == true {
@@ -215,6 +222,19 @@ public struct TrackDetailView: View {
                 let loopRanges: [(Double, Double)] = entry.loops.map { lp in
                     (beatToSec(lp.atBeat, wf: wf, bpm: entry.bpm), beatToSec(lp.atBeat + lp.lengthBeats, wf: wf, bpm: entry.bpm))
                 }
+                let fxRanges: [(Double, Double, String)] = entry.fx.map { fx in
+                    let meta = MusicMetadata.effectMeta[fx.kind]
+                    let shortTitle = (meta?.dj.isEmpty == false ? meta?.dj : meta?.title) ?? fx.kind.rawValue
+                    return (
+                        beatToSec(fx.atBeat, wf: wf, bpm: entry.bpm),
+                        beatToSec(fx.atBeat + fx.durationBeats, wf: wf, bpm: entry.bpm),
+                        shortTitle
+                    )
+                }
+                let cutRanges: [(Double, Double)] = entry.cuts.map { cut in
+                    (beatToSec(Double(cut.startBeat), wf: wf, bpm: entry.bpm), beatToSec(Double(cut.endBeat), wf: wf, bpm: entry.bpm))
+                }
+                let allDrops = wf.drops.isEmpty ? entry.drops : wf.drops
                 let downbeatSecs: [Double] = wf.downbeats.compactMap { bIdx in
                     guard wf.beats.indices.contains(bIdx) else { return nil }
                     return wf.beats[bIdx]
@@ -228,9 +248,12 @@ public struct TrackDetailView: View {
                     downbeats: downbeatSecs,
                     sections: wf.sections,
                     dropBeat: wf.drop ?? entry.drop,
+                    extraDropBeats: allDrops,
                     cueInSec: entry.cueInSec,
                     cueOutSec: entry.cueOutSec,
                     loopRanges: loopRanges,
+                    fxRanges: fxRanges,
+                    cutRanges: cutRanges,
                     height: 186,
                     onSeek: { sec in
                         if let summary {
@@ -803,6 +826,10 @@ public struct TrackDetailView: View {
 
                 Spacer()
 
+                Text("\(entry.fx.count) agendado(s)")
+                    .studioNumericFont(.caption)
+                    .foregroundStyle(Color.studioSubtle)
+
                 if let summary {
                     Button {
                         store.openFxForTrack(summary.trackId)
@@ -815,7 +842,7 @@ public struct TrackDetailView: View {
             }
 
             if entry.fx.isEmpty {
-                Text("Nenhum efeito agendado nesta faixa.")
+                Text("Nenhum efeito agendado nesta faixa. Adicione um efeito rápido abaixo ou abra o FX Lab.")
                     .font(.subheadline)
                     .foregroundStyle(Color.studioSubtle)
             } else {
@@ -835,6 +862,18 @@ public struct TrackDetailView: View {
                                 .studioNumericFont(.caption)
                                 .foregroundStyle(Color.studioMuted)
                             Spacer()
+                            if let summary {
+                                Button {
+                                    let sec = beatToSec(fx.atBeat, wf: waveform, bpm: entry.bpm)
+                                    store.playTrack(summary, at: sec)
+                                } label: {
+                                    Image(systemName: "play.fill")
+                                        .foregroundStyle(Color.studioFX)
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                                .help("Ouvir a partir da batida do efeito")
+                            }
                             Button {
                                 var next = entry.fx
                                 next.remove(at: idx)
@@ -852,6 +891,70 @@ public struct TrackDetailView: View {
                         .studioCard(cornerRadius: 8)
                     }
                 }
+            }
+
+            Divider()
+
+            // Adicionar efeito solo rápido
+            HStack(alignment: .bottom, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Efeito")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                    Picker("", selection: $newFxKind) {
+                        ForEach(MusicMetadata.soloSafeEffects) { kind in
+                            Text(MusicMetadata.effectMeta[kind]?.title ?? kind.rawValue).tag(kind)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(minWidth: 165)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Batida início")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                    HStack(spacing: 4) {
+                        TextField("", value: $newFxStart, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .studioNumericFont(.callout)
+                            .frame(width: 68)
+                        Stepper("", value: $newFxStart, in: entry.cueIn...max(entry.cueIn, entry.cueOut - 2), step: 4)
+                            .labelsHidden()
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Duração")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
+                    Picker("", selection: $newFxDuration) {
+                        ForEach([2, 4, 8, 16], id: \.self) { n in
+                            Text("\(n) batidas").tag(n)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 106)
+                }
+
+                Spacer()
+
+                Button("+ Efeito") {
+                    let maxStart = max(entry.cueIn, entry.cueOut - newFxDuration)
+                    let clampedBeat = max(entry.cueIn, min(maxStart, newFxStart))
+                    let defaults = MusicMetadata.effectMeta[newFxKind]?.defaults
+                    let spec = EffectSpec(
+                        kind: newFxKind,
+                        atBeat: Double(clampedBeat),
+                        durationBeats: Double(newFxDuration),
+                        params: defaults
+                    )
+                    let next = (entry.fx + [spec]).sorted { $0.atBeat < $1.atBeat }
+                    Task {
+                        await store.updatePlanTrack(index, patch: UpdatePlanTrackPatch(fx: next))
+                    }
+                }
+                .buttonStyle(.bordered)
             }
         }
         .padding(16)
@@ -874,6 +977,13 @@ public struct TrackDetailView: View {
     private func syncLocalDefaults(for entry: PlanTrackEntry) {
         newLoopStart = max(entry.cueIn + 8, min(max(entry.cueIn + 8, entry.cueOut - 8), entry.cueIn + 16))
         let mid = (entry.cueIn + entry.cueOut) / 2
+        let midSnapped = (mid / 4) * 4
+        if let soloDrop = entry.drops.first(where: { $0 >= entry.cueIn + 8 && $0 <= entry.cueOut - 4 }) ?? entry.drop,
+           soloDrop >= entry.cueIn + 8 && soloDrop <= entry.cueOut - 4 {
+            newFxStart = max(entry.cueIn + 4, soloDrop - 4)
+        } else {
+            newFxStart = max(entry.cueIn + 4, min(max(entry.cueIn + 4, entry.cueOut - 8), midSnapped))
+        }
         newCutFrom = max(entry.cueIn + 8, mid - 8)
         newCutTo = min(max(entry.cueIn + 12, entry.cueOut - 8), mid + 8)
         draftGainDb = entry.gainDb

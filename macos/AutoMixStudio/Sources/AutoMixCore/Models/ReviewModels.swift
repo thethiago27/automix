@@ -73,6 +73,7 @@ public struct TrackAuditData: Codable, Hashable, Sendable, Identifiable {
     public var playableBeats: Int
     public var playableSeconds: Double
     public var drop: Int?
+    public var drops: [Int]?
     public var fxInSoloBounds: Bool
 
     private enum CodingKeys: String, CodingKey {
@@ -102,6 +103,7 @@ public struct TrackAuditData: Codable, Hashable, Sendable, Identifiable {
         case playableBeats = "playable_beats"
         case playableSeconds = "playable_seconds"
         case drop
+        case drops
         case fxInSoloBounds = "fx_in_solo_bounds"
     }
 }

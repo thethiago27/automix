@@ -443,3 +443,55 @@ def test_multi_deck_stem_vocal_guard_and_staggered_drum_swap() -> None:
     assert drums_mid_rms > 1.5 * bass_mid_rms
     assert bass_mid_rms < 0.25 * bass_end_rms
     assert voc_mid_rms < 0.15 * float(np.sqrt(np.mean(sb_out.vocals[:, int(0.88 * n) :] ** 2)) + 1e-12)
+
+
+def test_solo_loop_expands_before_fx_preserving_riser_and_post_loop_sub_drop() -> None:
+    """Loops solo expandem primeiro: noise_riser sobe continuamente sobre o roll e sub_drop cai após o roll."""
+    from automix.dsp import design_lr4_3band
+    from automix.render import render_solo_part
+
+    sr = 44100
+    bpm = 120.0  # 1 batida = 0.5 s
+    grid = BeatGrid.regular(bpm=bpm, count=32)
+    n = int(16.0 * sr)
+    t = np.arange(n, dtype=np.float32) / sr
+    # Cama médio-aguda constante sem sub-grave (< 120 Hz zero) para medir riser e sub_drop com precisão
+    bed = (0.12 * np.sin(2.0 * np.pi * 660.0 * t)).astype(np.float32)
+    deck = np.stack([bed, bed], axis=0)
+
+    # Loop em [8..12] com repeats=2 adiciona +4 batidas (+2.0 s), transformando [0..20] em 24 batidas (12.0 s)
+    loops = (LoopSpec(at_beat=8.0, length_beats=4.0, repeats=2, mode="repeat", role="buildup_roll"),)
+    fx = (
+        # Noise riser com mix_dry=0 em [4..12] original -> deve cobrir [4..16] expandido (2.0 s .. 8.0 s)
+        EffectSpec(
+            kind="noise_riser",
+            at_beat=4.0,
+            duration_beats=8.0,
+            params={"mode": "up", "start_hz": 300.0, "end_hz": 7500.0, "level": 0.7, "mix_dry": 0.0},
+        ),
+        # Sub drop na batida 12 original (saída do loop) -> deve cair em 8.0 s (batida 16 expandida), não em 6.0 s!
+        EffectSpec(
+            kind="sub_drop",
+            at_beat=12.0,
+            duration_beats=2.0,
+            params={"start_hz": 90.0, "end_hz": 38.0, "level": 0.9, "decay_beats": 2.0},
+        ),
+    )
+
+    part = render_solo_part(deck, sr, grid, t0=0.0, t1=10.0, crossover=design_lr4_3band(sr), fx=fx, loops=loops)
+    out = part.audio
+    assert abs(out.shape[1] / sr - 12.0) < 0.05
+
+    # 1. Na 2ª metade do roll expandido (6.2..7.8 s), o riser está mais forte que na 1ª metade (4.2..5.8 s)
+    rms_loop_half1 = float(np.sqrt(np.mean(out[:, int(4.2 * sr) : int(5.8 * sr)] ** 2)))
+    rms_loop_half2 = float(np.sqrt(np.mean(out[:, int(6.2 * sr) : int(7.8 * sr)] ** 2)))
+    assert rms_loop_half2 > rms_loop_half1 * 1.35, (
+        f"riser foi repetido pelo loop em vez de subir continuamente ({rms_loop_half1:.4f} vs {rms_loop_half2:.4f})"
+    )
+
+    # 2. O sub-grave (< 120 Hz) do sub_drop dispara em 8.0..9.0 s (pós-loop), não em 6.0..7.0 s
+    sos_sub = signal.butter(4, 120.0 / (0.5 * sr), btype="lowpass", output="sos")
+    sub_band = signal.sosfiltfilt(sos_sub, out, axis=1)
+    sub_during_loop = float(np.sqrt(np.mean(sub_band[:, int(6.05 * sr) : int(7.5 * sr)] ** 2)))
+    sub_at_drop = float(np.sqrt(np.mean(sub_band[:, int(8.02 * sr) : int(8.9 * sr)] ** 2)))
+    assert sub_at_drop > 0.02 and sub_at_drop > sub_during_loop * 10.0

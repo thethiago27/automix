@@ -520,3 +520,26 @@ def test_loop_modes_loop_in_dual_loop_creativity_diversity_and_drum_swap(tmp_pat
     assert plan_flt.transitions[0].style == "filter_sweep"
     assert plan_flt.transitions[0].fx_out is not None
     assert plan_flt.transitions[0].fx_out.kind == "filter_sweep"
+
+
+def test_schedule_solo_fx_vocal_protection_and_secondary_drop() -> None:
+    """_schedule_solo_fx_and_loops protege vocais ativos contra stutter/roll e alcança o 2º drop na zona solo."""
+    from automix.planner.auto import _schedule_solo_fx_and_loops
+
+    base = _make_structured_long_track("solo_smart.wav", 124.0, "8A", 0.65, n_beats=224, drop_at=64, second_drop=144)
+    # 1. Zona solo [80..200] não contém drop_at=64, mas contém second_drop=144!
+    fx_sec, _ = _schedule_solo_fx_and_loops(
+        base, solo_start=80, solo_end=200, track_index=1, creativity="festival", add_fx=True, allow_loops=True,
+    )
+    assert any(f.kind == "sub_drop" and abs(f.at_beat - 144.0) < 1e-6 for f in fx_sec)
+
+    # 2. Com vocal forte na subida [60..64], faixas de índice 0 e 2 evitam beat_repeat / slip_roll
+    voc_heavy = base.profile.vocal_activity.copy()
+    voc_heavy[56:64] = 0.82
+    trk_voc = dataclasses.replace(base, profile=dataclasses.replace(base.profile, vocal_activity=voc_heavy))
+    for t_idx in (0, 2):
+        fx_v, _ = _schedule_solo_fx_and_loops(
+            trk_voc, solo_start=16, solo_end=112, track_index=t_idx, creativity="club", add_fx=True, allow_loops=False,
+        )
+        assert all(f.kind not in ("beat_repeat", "slip_roll") for f in fx_v)
+        assert any(f.kind in ("noise_riser", "filter_sweep") for f in fx_v)

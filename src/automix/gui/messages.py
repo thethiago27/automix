@@ -42,6 +42,7 @@ VERDICT_LABELS: dict[str, str] = {
 _REVIEW_TOOL_STEPS: dict[str, str] = {
     "get_mix_audit": "A IA está conferindo o mix inteiro…",
     "inspect_track_structure": "A IA está estudando a estrutura de uma música…",
+    "inspect_track_window": "A IA está analisando um trecho da música…",
     "inspect_transition_window": "A IA está estudando uma transição…",
     "update_transition": "A IA está ajustando uma transição…",
     "update_track_settings": "A IA está ajustando uma música…",

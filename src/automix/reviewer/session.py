@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from ..analysis import strong_weak_beat_alignment_score
+from ..analysis import strong_weak_beat_alignment_score, vocal_boundary_cleanliness
 from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
 from ..domain import (
     EFFECT_KINDS,
@@ -37,11 +37,14 @@ from ..domain import (
     tonnetz_distance,
 )
 from ..ml import evaluate_transition_curves, infer_acoustic_style_target, optimize_transition_ddsp
-from ..planner.cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair
+from ..planner.cue_selector import _track_drops, find_best_loop_in, find_best_loop_out, select_cue_pair
 from ..planner.sequencer import effective_bpm_distance
 from ..render import resolve_tempo_scale
 from .audit import (
+    SOLO_FORBIDDEN_FX_KINDS,
+    SOLO_LAYERABLE_FX_KINDS,
     _lookup_analysis,
+    _section_at_beat,
     audit_mix_plan,
     audit_rendered_transition,
     check_post_render_failures,
@@ -330,6 +333,7 @@ class ReviewSession:
         ana = self._analysis_for(entry)
         result = ta.model_dump()
         if ana is not None:
+            result["drops"] = _track_drops(ana)
             result["hits"] = list(ana.hits[:24])
             result["phrase_boundaries_8bar"] = list(ana.grid.phrase_boundaries(8))
             result["key_name"] = ana.key.name
@@ -338,6 +342,127 @@ class ReviewSession:
                 # Frases musicais reais detectadas pela Apple (batidas), melhores âncoras para cues
                 result["phrase_boundaries_apple"] = list(ana.phrase_boundaries)
         return result
+
+    def inspect_track_window(
+        self,
+        track_id: str,
+        *,
+        start_beat: int | None = None,
+        end_beat: int | None = None,
+    ) -> dict[str, Any]:
+        """Analisa compasso a compasso um trecho da faixa (padrão: zona solo), incluindo voz, grave, bateria e drops."""
+        try:
+            idx = self._find_track_index(track_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        ta = self.current_audit.tracks[idx]
+        entry = self.plan.tracks[idx]
+        ana = self._analysis_for(entry)
+        if ana is None or len(ana.profile) == 0:
+            return {
+                "ok": True,
+                "track_id": entry.id,
+                "solo_bounds": [ta.solo_start_beat, ta.solo_end_beat],
+                "track": ta.model_dump(),
+                "note": "Análise espectral detalhada indisponível para esta faixa.",
+            }
+
+        n_total = len(ana.profile)
+        b_start = ta.solo_start_beat if start_beat is None else int(start_beat)
+        b_end = ta.solo_end_beat if end_beat is None else int(end_beat)
+        if start_beat is None and end_beat is None and b_end <= b_start:
+            b_start = max(0, min(entry.cue_in, n_total - 1))
+            b_end = max(b_start + 1, min(entry.cue_out, n_total))
+
+        if b_start < 0 or b_end > n_total or b_end <= b_start:
+            return {
+                "ok": False,
+                "error": (
+                    f"janela [{b_start}..{b_end}] fora dos limites de {entry.id} "
+                    f"(0..{n_total}, solo=[{ta.solo_start_beat}..{ta.solo_end_beat}])"
+                ),
+            }
+
+        truncated = False
+        if end_beat is None and b_end - b_start > 128:
+            b_end = b_start + 128
+            truncated = True
+        elif b_end - b_start > 160:
+            return {
+                "ok": False,
+                "error": f"janela solicitada ({b_end - b_start} batidas) excede o máximo de 160 batidas por consulta.",
+            }
+
+        prof = ana.profile.slice_beats(b_start, b_end)
+        e_norm = ana.profile.energy_normalized()[b_start:b_end]
+        bpb = max(1, ana.grid.beats_per_bar)
+        has_lufs_st = len(ana.loudness_short_term) == n_total
+        span = b_end - b_start
+
+        bars: list[dict[str, Any]] = []
+        for rel0 in range(0, span, bpb):
+            rel1 = min(span, rel0 + bpb)
+            abs0 = b_start + rel0
+            abs1 = b_start + rel1
+            bar_item: dict[str, Any] = {
+                "bar": rel0 // bpb + 1,
+                "beats": f"{abs0}-{abs1}",
+                "section": _section_at_beat(ana, abs0),
+                "energy": round(float(np.mean(e_norm[rel0:rel1])), 2),
+                "low_db": round(float(np.mean(prof.low_db[rel0:rel1])), 1),
+                "vocal": round(float(np.mean(prof.vocal_activity[rel0:rel1])), 2),
+                "vocal_clean_bounds": round(
+                    float(vocal_boundary_cleanliness(ana.profile, abs0, max(1, abs1 - abs0))), 2,
+                ),
+                "perc": round(float(np.mean(prof.percussive_ratio[rel0:rel1])), 2),
+            }
+            if has_lufs_st:
+                bar_item["lufs_st"] = round(float(ana.local_lufs_at_range(abs0, abs1)), 1)
+            if ana.has_instrument_activity:
+                d_m = ana.instrument_mean("drum", abs0, abs1)
+                bs_m = ana.instrument_mean("bass", abs0, abs1)
+                if d_m is not None:
+                    bar_item["drum"] = round(float(d_m), 2)
+                if bs_m is not None:
+                    bar_item["bass"] = round(float(bs_m), 2)
+            p_m = ana.pace_intensity_at_range(abs0, abs1)
+            if p_m is not None:
+                bar_item["pace"] = round(float(p_m), 2)
+            bars.append(bar_item)
+
+        all_drops = _track_drops(ana)
+        phrases_src = ana.phrase_boundaries if ana.phrase_boundaries else ana.grid.phrase_boundaries(8)
+        return {
+            "ok": True,
+            "track_id": entry.id,
+            "solo_bounds": [ta.solo_start_beat, ta.solo_end_beat],
+            "window": {
+                "start_beat": b_start,
+                "end_beat": b_end,
+                "beats": span,
+                "truncated": truncated,
+            },
+            "events_in_window": {
+                "drops": [d for d in all_drops if b_start <= d <= b_end],
+                "risers": [[r0, r1] for r0, r1 in ana.risers if not (r1 <= b_start or r0 >= b_end)],
+                "hits": [h for h in ana.hits if b_start <= h <= b_end][:16],
+                "phrase_boundaries": [pb for pb in phrases_src if b_start <= pb <= b_end],
+                "active_solo_fx": [
+                    f.to_dict() for f in entry.fx
+                    if not (f.at_beat + f.duration_beats <= b_start or f.at_beat >= b_end)
+                ],
+                "active_solo_loops": [
+                    lp.to_dict() for lp in entry.loops
+                    if not (lp.at_beat + lp.length_beats <= b_start or lp.at_beat >= b_end)
+                ],
+                "active_cuts": [
+                    c.to_dict() for c in entry.cuts
+                    if not (c.end_beat <= b_start or c.start_beat >= b_end)
+                ],
+            },
+            "bars": bars,
+        }
 
     def inspect_transition_window(
         self,
@@ -719,10 +844,13 @@ class ReviewSession:
         pitch_shift_semitones: int | None = None,
         gain_db: float | None = None,
         solo_fx: list[dict[str, Any]] | None = None,
+        add_solo_fx: list[dict[str, Any]] | None = None,
         clear_solo_fx: bool = False,
         solo_loops: list[dict[str, Any]] | None = None,
+        add_solo_loops: list[dict[str, Any]] | None = None,
         clear_loops: bool = False,
         cuts: list[dict[str, Any]] | None = None,
+        add_cuts: list[dict[str, Any]] | None = None,
         clear_cuts: bool = False,
         reoptimize_adjacent: bool = True,
     ) -> dict[str, Any]:
@@ -774,60 +902,158 @@ class ReviewSession:
         solo_start = new_cue_in + tr_in_b
         solo_end = new_cue_out - tr_out_b
 
-        if clear_solo_fx:
-            new_fx: tuple[EffectSpec, ...] = ()
-        elif solo_fx is not None:
-            parsed: list[EffectSpec] = []
-            for raw_fx in solo_fx:
-                try:
-                    spec = _parse_effect(raw_fx, max_end=float(solo_end), min_start=float(solo_start))
-                except (ValueError, KeyError) as exc:
-                    return {
-                        "ok": False,
-                        "error": f"solo_fx inválido para {track_id} (zona solo [{solo_start}..{solo_end}]): {exc}",
-                    }
-                parsed.append(spec)
-            new_fx = tuple(parsed)
-        else:
-            new_fx = tuple(
-                f for f in old.fx
-                if f.at_beat >= solo_start - 0.5 and f.at_beat + f.duration_beats <= solo_end + 0.5
-            )
-
-        if clear_loops:
-            new_loops: tuple[LoopSpec, ...] = ()
-        elif solo_loops is not None:
-            parsed_lp: list[LoopSpec] = []
-            for raw_lp in solo_loops:
-                try:
-                    lp = LoopSpec.from_dict(raw_lp)
-                    if lp.at_beat < solo_start - 0.5 or lp.at_beat + lp.length_beats > solo_end + 0.5:
-                        raise ValueError(f"loop fora da zona solo [{solo_start}..{solo_end}]")
-                except (ValueError, KeyError) as exc:
-                    return {"ok": False, "error": f"solo_loops inválido para {track_id}: {exc}"}
-                parsed_lp.append(lp)
-            new_loops = tuple(parsed_lp)
-        else:
-            new_loops = tuple(
-                lp for lp in old.loops
-                if lp.at_beat >= solo_start - 0.5 and lp.at_beat + lp.length_beats <= solo_end + 0.5
-            )
-
+        # 1. Cortes internos (resolvidos primeiro para validar não-sobreposição de loops e FX com trechos cortados)
         if clear_cuts:
             new_cuts: tuple[BeatCut, ...] = ()
-        elif cuts is not None:
-            parsed_cuts: list[BeatCut] = []
-            for raw_c in cuts:
+        elif cuts is not None or add_cuts is not None:
+            merged_cuts: list[BeatCut] = (
+                []
+                if cuts is not None
+                else [c for c in old.cuts if c.start_beat >= solo_start and c.end_beat <= solo_end]
+            )
+            for raw_c in [*(cuts or []), *(add_cuts or [])]:
                 try:
                     bc = BeatCut.from_dict(raw_c)
                     if bc.start_beat < solo_start or bc.end_beat > solo_end:
                         raise ValueError(f"corte fora da zona solo [{solo_start}..{solo_end}]")
                 except (ValueError, KeyError) as exc:
                     return {"ok": False, "error": f"cuts inválido para {track_id}: {exc}"}
-                parsed_cuts.append(bc)
-            new_cuts = tuple(sorted(parsed_cuts, key=lambda c: c.start_beat))
+                if add_cuts is not None and cuts is None:
+                    merged_cuts = [
+                        prev for prev in merged_cuts
+                        if prev.end_beat <= bc.start_beat or prev.start_beat >= bc.end_beat
+                    ]
+                merged_cuts.append(bc)
+            new_cuts = tuple(sorted(merged_cuts, key=lambda c: c.start_beat))
         else:
             new_cuts = tuple(c for c in old.cuts if c.start_beat >= solo_start and c.end_beat <= solo_end)
+
+        def _overlaps_cut(b0: float, b1: float) -> BeatCut | None:
+            for c in new_cuts:
+                if not (b1 <= c.start_beat + 0.05 or b0 >= c.end_beat - 0.05):
+                    return c
+            return None
+
+        # 2. Loops solo
+        if clear_loops:
+            new_loops: tuple[LoopSpec, ...] = ()
+        elif solo_loops is not None or add_solo_loops is not None:
+            merged_lp: list[LoopSpec] = (
+                []
+                if solo_loops is not None
+                else [
+                    lp for lp in old.loops
+                    if lp.at_beat >= solo_start - 0.5
+                    and lp.at_beat + lp.length_beats <= solo_end + 0.5
+                    and _overlaps_cut(lp.at_beat, lp.at_beat + lp.length_beats) is None
+                ]
+            )
+            for raw_lp in [*(solo_loops or []), *(add_solo_loops or [])]:
+                try:
+                    lp = LoopSpec.from_dict(raw_lp)
+                    if lp.at_beat < solo_start - 0.5 or lp.at_beat + lp.length_beats > solo_end + 0.5:
+                        raise ValueError(f"loop fora da zona solo [{solo_start}..{solo_end}]")
+                    hit_cut = _overlaps_cut(lp.at_beat, lp.at_beat + lp.length_beats)
+                    if hit_cut is not None:
+                        raise ValueError(
+                            f"loop [{lp.at_beat:g}..{lp.at_beat + lp.length_beats:g}] cai sobre o corte "
+                            f"[{hit_cut.start_beat}..{hit_cut.end_beat}]"
+                        )
+                except (ValueError, KeyError) as exc:
+                    return {"ok": False, "error": f"solo_loops inválido para {track_id}: {exc}"}
+                if add_solo_loops is not None and solo_loops is None:
+                    merged_lp = [prev for prev in merged_lp if abs(prev.at_beat - lp.at_beat) >= 0.5]
+                lp_end = lp.at_beat + lp.length_beats
+                for prev in merged_lp:
+                    prev_end = prev.at_beat + prev.length_beats
+                    if not (lp.at_beat >= prev_end - 0.05 or lp_end <= prev.at_beat + 0.05):
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"solo_loops inválido para {track_id}: loop [{lp.at_beat:g}..{lp_end:g}] "
+                                f"sobrepõe loop existente [{prev.at_beat:g}..{prev_end:g}]"
+                            ),
+                        }
+                merged_lp.append(lp)
+            new_loops = tuple(sorted(merged_lp, key=lambda lp: lp.at_beat))
+        else:
+            new_loops = tuple(
+                lp for lp in old.loops
+                if lp.at_beat >= solo_start - 0.5
+                and lp.at_beat + lp.length_beats <= solo_end + 0.5
+                and _overlaps_cut(lp.at_beat, lp.at_beat + lp.length_beats) is None
+            )
+
+        # 3. Efeitos solo (bloqueia FX de saída/parada que matam o seco e colisões com cortes)
+        if clear_solo_fx:
+            new_fx: tuple[EffectSpec, ...] = ()
+        elif solo_fx is not None or add_solo_fx is not None:
+            merged_fx: list[EffectSpec] = (
+                []
+                if solo_fx is not None
+                else [
+                    f for f in old.fx
+                    if f.at_beat >= solo_start - 0.5
+                    and f.at_beat + f.duration_beats <= solo_end + 0.5
+                    and _overlaps_cut(f.at_beat, f.at_beat + f.duration_beats) is None
+                ]
+            )
+            allowed_solo_str = ", ".join(k for k in EFFECT_KINDS if k not in SOLO_FORBIDDEN_FX_KINDS)
+            for raw_fx in [*(solo_fx or []), *(add_solo_fx or [])]:
+                try:
+                    spec = _parse_effect(raw_fx, max_end=float(solo_end), min_start=float(solo_start))
+                    if spec.kind in SOLO_FORBIDDEN_FX_KINDS:
+                        raise ValueError(
+                            f"efeito '{spec.kind}' silencia o sinal seco e só deve ser usado em fx_out de transições "
+                            f"(efeitos válidos em solo_fx: {allowed_solo_str})"
+                        )
+                    hit_cut = _overlaps_cut(spec.at_beat, spec.at_beat + spec.duration_beats)
+                    if hit_cut is not None:
+                        raise ValueError(
+                            f"efeito '{spec.kind}' [{spec.at_beat:g}..{spec.at_beat + spec.duration_beats:g}] "
+                            f"cai sobre o corte interno [{hit_cut.start_beat}..{hit_cut.end_beat}]"
+                        )
+                except (ValueError, KeyError) as exc:
+                    return {
+                        "ok": False,
+                        "error": f"solo_fx inválido para {track_id} (zona solo [{solo_start}..{solo_end}]): {exc}",
+                    }
+                if add_solo_fx is not None and solo_fx is None:
+                    merged_fx = [
+                        prev for prev in merged_fx
+                        if not (
+                            abs(prev.at_beat - spec.at_beat) < 0.5
+                            and (
+                                prev.kind == spec.kind
+                                or (
+                                    prev.kind not in SOLO_LAYERABLE_FX_KINDS
+                                    and spec.kind not in SOLO_LAYERABLE_FX_KINDS
+                                )
+                            )
+                        )
+                    ]
+                spec_end = spec.at_beat + spec.duration_beats
+                for prev in merged_fx:
+                    prev_end = prev.at_beat + prev.duration_beats
+                    overlaps = not (spec.at_beat >= prev_end - 0.05 or spec_end <= prev.at_beat + 0.05)
+                    layerable = spec.kind in SOLO_LAYERABLE_FX_KINDS or prev.kind in SOLO_LAYERABLE_FX_KINDS
+                    if overlaps and not layerable:
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"solo_fx inválido para {track_id}: '{spec.kind}' [{spec.at_beat:g}..{spec_end:g}] "
+                                f"colide com '{prev.kind}' [{prev.at_beat:g}..{prev_end:g}]"
+                            ),
+                        }
+                merged_fx.append(spec)
+            new_fx = tuple(sorted(merged_fx, key=lambda f: f.at_beat))
+        else:
+            new_fx = tuple(
+                f for f in old.fx
+                if f.at_beat >= solo_start - 0.5
+                and f.at_beat + f.duration_beats <= solo_end + 0.5
+                and _overlaps_cut(f.at_beat, f.at_beat + f.duration_beats) is None
+            )
 
         try:
             candidate.tracks[idx] = TrackEntry(

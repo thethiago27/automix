@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..analysis import strong_weak_beat_alignment_score
+from ..analysis import strong_weak_beat_alignment_score, vocal_boundary_cleanliness
 from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import (
     AutomationCurves,
@@ -146,23 +146,42 @@ def _schedule_solo_fx_and_loops(
     allow_loops: bool,
     cuts: tuple[BeatCut, ...] = (),
 ) -> tuple[tuple[EffectSpec, ...], tuple[LoopSpec, ...]]:
-    """Agenda efeitos DJ e repetições musicais de bom gosto na parte solo da faixa.
+    """Agenda efeitos DJ e repetições musicais na zona solo guiados pela estrutura e presença acústica.
 
-    Equilibrado no modo `club`: varia entre `noise_riser`, `beat_repeat`, `slip_roll`, `filter_sweep`,
-    `sub_drop` no impacto do drop, `phaser`/`trans_gate` em breakdowns e loops criativos pontuais,
-    sem poluir todas as faixas ao mesmo tempo.
+    - Considera todos os drops da faixa (`_track_drops`) que caem dentro da zona solo;
+    - Evita picotar vocais ativos (`beat_repeat`, `slip_roll`, `trans_gate`, `roll_halving`) quando há voz
+      cantando na janela, preferindo varreduras contínuas (`noise_riser`, `filter_sweep`, `phaser`);
+    - Usa presença real de bateria/baixo da Apple (`drum_activity`/`bass_activity`) quando disponível.
     """
     fx: list[EffectSpec] = []
     loops: list[LoopSpec] = []
-    if solo_end - solo_start < 16:
+    n_prof = len(track.profile)
+    if solo_end - solo_start < 16 or n_prof == 0:
         return (), ()
 
-    # 1. Build-up antes do drop principal ou riser forte
+    solo_drops = [
+        d for d in _track_drops(track)
+        if solo_start + 4 <= d <= solo_end - 4 and not _in_cut(d, d + 2, cuts)
+    ]
+    primary_solo_drop: int | None = None
+    if solo_drops:
+        if track.drop in solo_drops:
+            primary_solo_drop = track.drop
+        else:
+            primary_solo_drop = max(
+                solo_drops,
+                key=lambda d: float(np.mean(track.profile.rms[d : min(n_prof, d + 8)])),
+            )
+
+    # 1. Build-up antes de um drop na zona solo ou riser forte
     chosen_riser: tuple[int, int] | None = None
+    matched_drop: int | None = primary_solo_drop
     for r0, h in track.risers:
         if r0 >= solo_start + 4 and h <= solo_end - 4 and not _in_cut(r0, h, cuts):
-            if track.drop is not None and abs(h - track.drop) <= 4:
+            near_drops = [d for d in solo_drops if abs(h - d) <= 4]
+            if near_drops:
                 chosen_riser = (r0, h)
+                matched_drop = min(near_drops, key=lambda d: abs(h - d))
                 break
             if chosen_riser is None:
                 chosen_riser = (r0, h)
@@ -170,8 +189,13 @@ def _schedule_solo_fx_and_loops(
     if chosen_riser is not None and add_fx:
         r0, h = chosen_riser
         dur = max(2, min(4, h - r0))
-        start_b = h - dur
-        perc = float(np.mean(track.profile.percussive_ratio[start_b:h]))
+        start_b = max(0, min(n_prof - 1, h - dur))
+        end_b = max(start_b + 1, min(n_prof, h))
+        perc = float(np.mean(track.profile.percussive_ratio[start_b:end_b]))
+        voc = float(np.mean(track.profile.vocal_activity[start_b:end_b]))
+        drum_mean = track.instrument_mean("drum", start_b, end_b)
+        drums_ok = (drum_mean is None and perc >= 0.34) or (drum_mean is not None and drum_mean >= 0.25)
+        stutter_safe = voc < 0.38 and drums_ok
 
         if creativity == "subtle":
             fx.append(EffectSpec(
@@ -181,28 +205,29 @@ def _schedule_solo_fx_and_loops(
                 params={"mode": "hp", "start_hz": 70.0, "end_hz": 1800.0, "q": 1.3},
             ))
         else:
-            # Alterna efeitos de build-up entre faixas para variedade orgânica de DJ ao vivo
+            # Escolhe entre os efeitos acusticamente compatíveis com a janela, variando entre faixas
             choice = track_index % 4
-            if choice == 0 and perc >= 0.36:
+            if choice == 0 and stutter_safe and perc >= 0.36:
                 fx.append(EffectSpec(
                     kind="beat_repeat",
                     at_beat=float(start_b),
                     duration_beats=float(dur),
                     params={"divisions": [0.5, 0.25, 0.125], "hpf_start_hz": 160.0, "hpf_end_hz": 2400.0},
                 ))
-            elif choice == 1:
-                fx.append(EffectSpec(
-                    kind="noise_riser",
-                    at_beat=float(max(solo_start + 2, h - min(8, max(4, h - solo_start - 2)))),
-                    duration_beats=float(min(8, max(4, h - solo_start - 2))),
-                    params={"mode": "up", "start_hz": 260.0, "end_hz": 7800.0, "q": 2.4, "level": 0.24},
-                ))
-            elif choice == 2 and perc >= 0.34:
+            elif choice == 2 and stutter_safe:
                 fx.append(EffectSpec(
                     kind="slip_roll",
                     at_beat=float(start_b),
                     duration_beats=float(dur),
                     params={"loop_beats": 0.5, "hpf_start_hz": 140.0, "hpf_end_hz": 2000.0},
+                ))
+            elif choice in (0, 1):
+                riser_dur = float(min(8, max(4, h - solo_start - 2)))
+                fx.append(EffectSpec(
+                    kind="noise_riser",
+                    at_beat=float(max(solo_start + 2, h - int(riser_dur))),
+                    duration_beats=riser_dur,
+                    params={"mode": "up", "start_hz": 260.0, "end_hz": 7800.0, "q": 2.4, "level": 0.24},
                 ))
             else:
                 fx.append(EffectSpec(
@@ -212,21 +237,23 @@ def _schedule_solo_fx_and_loops(
                     params={"mode": "hp", "start_hz": 65.0, "end_hz": 2100.0, "q": 1.45},
                 ))
 
-        # Impacto 808 Sub Drop no downbeat do drop (em festival ou faixas pares do club)
+        # Impacto 808 Sub Drop no downbeat do drop (em festival ou faixas ímpares do club, quando há grave real)
         if (
-            track.drop is not None
-            and solo_start + 4 <= track.drop <= solo_end - 4
-            and not _in_cut(track.drop, track.drop + 2, cuts)
+            matched_drop is not None
+            and solo_start + 4 <= matched_drop <= solo_end - 4
+            and not _in_cut(matched_drop, matched_drop + 2, cuts)
             and (creativity == "festival" or (creativity == "club" and track_index % 2 == 1))
         ):
-            fx.append(EffectSpec(
-                kind="sub_drop",
-                at_beat=float(track.drop),
-                duration_beats=2.0,
-                params={"start_hz": 90.0, "end_hz": 36.0, "level": 0.32, "decay_beats": 2.0},
-            ))
+            bass_after = track.instrument_mean("bass", matched_drop, matched_drop + 4)
+            if bass_after is None or bass_after >= 0.22:
+                fx.append(EffectSpec(
+                    kind="sub_drop",
+                    at_beat=float(matched_drop),
+                    duration_beats=2.0,
+                    params={"start_hz": 90.0, "end_hz": 36.0, "level": 0.32, "decay_beats": 2.0},
+                ))
 
-    # 2. Textura criativa em breakdown (Phaser ou Trance Gate) se houver breakdown limpo no solo
+    # 2. Textura criativa em breakdown (Phaser ou Trance Gate, evitando picotar vocal denso com gate)
     if add_fx and creativity != "subtle":
         for sec in track.sections:
             if sec.label != "breakdown" or sec.beats < 8:
@@ -238,19 +265,21 @@ def _schedule_solo_fx_and_loops(
             if any(not (b0 + 8 <= f.at_beat or b0 >= f.at_beat + f.duration_beats) for f in fx):
                 continue
             if creativity == "festival" or track_index % 2 == 0:
+                voc_bd = float(np.mean(track.profile.vocal_activity[b0 : min(n_prof, b0 + 8)]))
+                use_gate = creativity == "festival" and voc_bd < 0.42
                 fx.append(EffectSpec(
-                    kind="trans_gate" if creativity == "festival" else "phaser",
+                    kind="trans_gate" if use_gate else "phaser",
                     at_beat=float(b0),
                     duration_beats=8.0,
                     params=(
                         {"subdivision": 0.25, "duty": 0.45, "depth": 0.72, "pattern": [1, 0, 1, 1, 0, 1, 0, 1]}
-                        if creativity == "festival"
+                        if use_gate
                         else {"period_beats": 8.0, "feedback": 0.42, "mix": 0.48}
                     ),
                 ))
             break
 
-    # 3. Loop criativo solo (ex.: gancho pré-drop ou repetição de frase) — permite buildup_roll com noise_riser
+    # 3. Loop criativo solo (ex.: gancho pré-drop ou repetição de frase) com proteção de borda vocal
     if allow_loops and creativity != "subtle" and (solo_end - solo_start) >= 32:
         for lc in track.loop_candidates:
             if lc.kind not in ("buildup_groove", "vocal_hook"):
@@ -262,6 +291,13 @@ def _schedule_solo_fx_and_loops(
             is_odd_track = (track_index % 2) == 1
             if creativity != "festival" and is_odd_track and lc.score < 0.55 and lc.kind != "buildup_groove":
                 continue
+            lp_len_i = int(min(4, lc.length_beats))
+            vbc = vocal_boundary_cleanliness(track.profile, lc.start_beat, lp_len_i)
+            voc_lp = float(np.mean(track.profile.vocal_activity[lc.start_beat : min(n_prof, lc.start_beat + lp_len_i)]))
+            if lc.kind == "buildup_groove" and voc_lp >= 0.42:
+                continue
+            if vbc < 0.45:
+                continue
             lp_end = lc.start_beat + lc.length_beats
             # `buildup_roll` pode coexistir com `noise_riser`, mas evita conflito com outros Insert FX
             blocking_fx = [
@@ -270,10 +306,9 @@ def _schedule_solo_fx_and_loops(
             ]
             if any(not (lp_end <= f.at_beat or lc.start_beat >= f.at_beat + f.duration_beats) for f in blocking_fx):
                 continue
-            lp_len = float(min(4, lc.length_beats))
             loops.append(LoopSpec(
                 at_beat=float(lc.start_beat),
-                length_beats=lp_len,
+                length_beats=float(lp_len_i),
                 repeats=2,
                 mode="roll_halving" if lc.kind == "buildup_groove" else "repeat",
                 role="buildup_roll" if lc.kind == "buildup_groove" else "solo_hook",

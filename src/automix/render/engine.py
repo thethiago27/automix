@@ -313,18 +313,25 @@ def _apply_solo_loops_to_segment(
     offset_seconds: float,
     protect_lead: int = 0,
     protect_tail: int = 0,
-) -> np.ndarray:
-    """Expande loops solo (`LoopSpec`) dentro de um trecho renderizado, sem cliques e preservando lead/tail."""
+) -> tuple[np.ndarray, list[tuple[float, float, float, float, int]]]:
+    """Expande loops solo (`LoopSpec`) dentro de um trecho renderizado, sem cliques e preservando lead/tail.
+
+    Retorna `(áudio_expandido, loops_aplicados)` onde cada item de `loops_aplicados` é
+    `(at_beat, end_beat, t0_rel_s, t1_rel_s, extra_samples)` para remapear efeitos solo posteriores.
+    """
     if not loops:
-        return seg
+        return seg, []
     out = ensure_stereo(seg)
     ordered = sorted(loops, key=lambda lp: lp.at_beat)
     extra_shift = 0
     xfade = max(16, int(round(0.008 * sr)))
+    applied: list[tuple[float, float, float, float, int]] = []
 
     for lp in ordered:
-        t0 = grid.time(lp.at_beat) - offset_seconds
-        t1 = grid.time(lp.at_beat + lp.length_beats) - offset_seconds
+        b0 = float(lp.at_beat)
+        b1 = float(lp.at_beat + lp.length_beats)
+        t0 = grid.time(b0) - offset_seconds
+        t1 = grid.time(b1) - offset_seconds
         i0 = int(round(t0 * sr)) + extra_shift
         i1 = int(round(t1 * sr)) + extra_shift
         n = out.shape[1]
@@ -343,7 +350,78 @@ def _apply_solo_loops_to_segment(
             looped[:, -f:] = looped[:, -f:] * (1.0 - w) + slice_audio[:, -f:] * w
 
         out = np.concatenate([head, looped, tail], axis=1).astype(np.float32)
-        extra_shift += looped.shape[1] - (i1 - i0)
+        delta_samples = looped.shape[1] - (i1 - i0)
+        extra_shift += delta_samples
+        applied.append((b0, b1, t0, t1, delta_samples))
+
+    return out, applied
+
+
+def _apply_solo_effects_mapped(
+    audio: np.ndarray,
+    sr: int,
+    grid: BeatGrid,
+    effects: tuple[EffectSpec, ...] | list[EffectSpec],
+    offset_seconds: float,
+    applied_loops: list[tuple[float, float, float, float, int]],
+) -> np.ndarray:
+    """Aplica efeitos solo após a expansão dos loops, remapeando batidas com precisão de amostra.
+
+    - Um FX sobreposto à subida de um `buildup_roll` (ex.: `noise_riser` terminando em `b1`) estica-se
+      continuamente sobre todo o roll expandido, sem ser fatiado nem repetido pelo loop;
+    - Um FX que começa no fim do loop (`at_beat >= b1`, ex.: `sub_drop` no downbeat do drop) desloca-se
+      por `+extra_samples` e cai cravado na saída do roll.
+    """
+    if not applied_loops:
+        return apply_track_effects(audio, sr, grid, effects, offset_seconds=offset_seconds)
+
+    out = ensure_stereo(audio).copy()
+    n = out.shape[1]
+    xfade = max(16, int(round(0.010 * sr)))
+
+    for spec in effects:
+        b_start = float(spec.at_beat)
+        b_end = float(spec.at_beat + spec.duration_beats)
+        t0_rel = grid.time(b_start) - offset_seconds
+        t1_rel = grid.time(b_end) - offset_seconds
+
+        shift0 = 0.0
+        shift1 = 0.0
+        for lb0, lb1, lt0, lt1, extra_n in applied_loops:
+            span_s = max(1e-9, lt1 - lt0)
+            if b_start >= lb1 - 1e-6:
+                shift0 += float(extra_n)
+            elif b_start > lb0 + 1e-6:
+                shift0 += float(extra_n) * float(np.clip((t0_rel - lt0) / span_s, 0.0, 1.0))
+
+            if b_end >= lb1 - 1e-6:
+                shift1 += float(extra_n)
+            elif b_end > lb0 + 1e-6:
+                shift1 += float(extra_n) * float(np.clip((t1_rel - lt0) / span_s, 0.0, 1.0))
+
+        i0 = max(0, int(round(t0_rel * sr + shift0)))
+        i1 = min(n, int(round(t1_rel * sr + shift1)))
+        if i1 - i0 < 64:
+            continue
+
+        seg = out[:, i0:i1].copy()
+        processed = apply_effect_clip(seg, sr, grid.bpm, spec)
+        proc_len = processed.shape[1]
+        main_len = i1 - i0
+        main_part = processed[:, :main_len]
+
+        f = min(xfade, main_len // 4)
+        if f > 1:
+            w = np.linspace(0.0, 1.0, f, dtype=np.float32)
+            main_part[:, :f] = seg[:, :f] * (1.0 - w[None, :]) + main_part[:, :f] * w[None, :]
+            if proc_len == main_len:
+                main_part[:, -f:] = main_part[:, -f:] * (1.0 - w[None, :]) + seg[:, -f:] * w[None, :]
+
+        out[:, i0:i1] = main_part
+        if proc_len > main_len and i1 < n:
+            tail = processed[:, main_len:]
+            take = min(tail.shape[1], n - i1)
+            out[:, i1 : i1 + take] += tail[:, :take]
 
     return out
 
@@ -384,13 +462,15 @@ def _render_raw_solo_span(
     i1 = int(round(t1 * sr)) + tail
     seg = take_samples(deck, i0 - warm, max(0, i1 - i0) + warm)
     seg = apply_isolator_allpass(seg, crossover)[:, warm:]
-    if fx:
-        seg = apply_track_effects(seg, sr, grid, fx, offset_seconds=i0 / float(sr))
+    offset_s = i0 / float(sr)
+    applied_loops: list[tuple[float, float, float, float, int]] = []
     if loops:
-        seg = _apply_solo_loops_to_segment(
-            seg, sr, grid, loops, offset_seconds=i0 / float(sr),
+        seg, applied_loops = _apply_solo_loops_to_segment(
+            seg, sr, grid, loops, offset_seconds=offset_s,
             protect_lead=lead, protect_tail=tail,
         )
+    if fx:
+        seg = _apply_solo_effects_mapped(seg, sr, grid, fx, offset_seconds=offset_s, applied_loops=applied_loops)
     return seg
 
 

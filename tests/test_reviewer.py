@@ -29,6 +29,7 @@ from automix.domain import (
     LOOP_ROLES,
     TRANSITION_STYLES,
     AutomationCurves,
+    BeatCut,
     BeatGrid,
     BeatSpectralProfile,
     EffectSpec,
@@ -1360,3 +1361,186 @@ def test_lufs_momentary_vs_short_term_entropy_defensive_styles_and_post_render_r
     assert repaired_leak.transitions[0].fx_out.kind == "vinyl_brake"
     assert repaired_leak.transitions[0].curves is not None
     assert repaired_leak.transitions[0].curves.gain_a[-1] == 0.0
+
+
+def test_inspect_track_window_drops_incremental_solo_fx_and_guardrails() -> None:
+    """Valida inspect_track_window, múltiplos drops, add_solo_fx incremental e travas musicais no solo."""
+    n_beats = 176
+    grid = BeatGrid.regular(bpm=124.0, count=n_beats, beats_per_bar=4, first_downbeat=0)
+    key = MusicalKey.parse("8A")
+
+    rms = np.full(n_beats, 0.22, dtype=np.float32)
+    low_db = np.full(n_beats, -16.0, dtype=np.float32)
+    voc = np.full(n_beats, 0.06, dtype=np.float32)
+    perc = np.full(n_beats, 0.55, dtype=np.float32)
+    # Drop 1 em B48 e Drop 2 em B128; vocal ativo em [72..88]
+    rms[48:80] = 0.62
+    low_db[48:80] = -4.0
+    voc[72:88] = 0.78
+    rms[128:160] = 0.60
+    low_db[128:160] = -4.2
+
+    chroma = np.full((12, n_beats), 0.05, dtype=np.float32)
+    chroma[key.tonic, :] = 1.0
+    prof = BeatSpectralProfile(
+        rms=rms,
+        low_db=low_db,
+        mid_db=np.full(n_beats, -10.0, dtype=np.float32),
+        high_db=np.full(n_beats, -14.0, dtype=np.float32),
+        peak=np.full(n_beats, 0.7, dtype=np.float32),
+        centroid=np.full(n_beats, 1900.0, dtype=np.float32),
+        flatness=np.full(n_beats, 0.12, dtype=np.float32),
+        percussive_ratio=perc,
+        vocal_activity=voc,
+        chroma=chroma,
+        mfcc=np.zeros((13, n_beats), dtype=np.float32),
+    )
+    secs = (
+        Section(0, 32, "intro", 0.3),
+        Section(32, 48, "buildup", 0.5),
+        Section(48, 80, "drop", 0.9),
+        Section(80, 112, "breakdown", 0.35),
+        Section(112, 128, "buildup", 0.55),
+        Section(128, 160, "drop", 0.88),
+        Section(160, n_beats, "outro", 0.35),
+    )
+    ana1 = TrackAnalysis(
+        file="multi_drop_1.wav",
+        grid=grid,
+        duration=n_beats * 60.0 / 124.0,
+        key=key,
+        key_confidence=0.95,
+        lufs=-12.0,
+        true_peak_db=-0.8,
+        profile=prof,
+        drop=48,
+        risers=((32, 48), (112, 128)),
+        hits=(48, 128),
+        sections=secs,
+        analysis_backend="apple_music",
+        phrase_boundaries=(0, 32, 48, 80, 112, 128, 160),
+        pace_by_beat=tuple(31.0 if 48 <= b < 80 or 128 <= b < 160 else 10.0 for b in range(n_beats)),
+        drum_activity=tuple(0.85 if perc[b] > 0.4 else 0.1 for b in range(n_beats)),
+        bass_activity=tuple(0.90 if low_db[b] > -8.0 else 0.12 for b in range(n_beats)),
+        other_activity=tuple(0.5 for _ in range(n_beats)),
+        loudness_short_term=tuple(-9.5 if rms[b] > 0.5 else -16.0 for b in range(n_beats)),
+    )
+    ana2 = _make_synthetic_analysis("outro_2.wav", bpm=124.0, key_str="8A", n_beats=64)
+
+    plan = MixPlan(
+        tracks=[
+            TrackEntry(
+                id="t1", file=ana1.file, bpm=124.0, key="8A", lufs=-12.0, cue_in=0, cue_out=160,
+                fx=(EffectSpec(kind="filter_sweep", at_beat=44.0, duration_beats=4.0),),
+            ),
+            TrackEntry(id="t2", file=ana2.file, bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56),
+        ],
+        transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="bass_swap", beats=16,
+                curves=AutomationCurves.bass_swap_template(33),
+            ),
+        ],
+    )
+
+    sess = ReviewSession(plan, {"t1": ana1, "t2": ana2}, ddsp_steps=30, allow_audio_audit=False)
+    assert sess.initial_audit.tracks[0].drops == [48, 128]
+    st = sess.inspect_track_structure("t1")
+    assert st["drops"] == [48, 128]
+
+    # 1. inspect_track_window retorna compasso a compasso com Apple lanes, limpeza vocal e eventos
+    win = sess.inspect_track_window("t1", start_beat=64, end_beat=136)
+    assert win["ok"] is True
+    assert win["events_in_window"]["drops"] == [128]
+    assert [112, 128] in win["events_in_window"]["risers"]
+    assert len(win["bars"]) == (136 - 64) // 4
+    vocal_bar = next(b for b in win["bars"] if b["beats"] == "76-80")
+    assert vocal_bar["vocal"] > 0.70
+    assert "drum" in vocal_bar and "bass" in vocal_bar and "pace" in vocal_bar and "lufs_st" in vocal_bar
+
+    # 2. Bloqueia efeitos de saída/parada no meio da faixa (vinyl_brake, backspin, echo_out, spiral_echo)
+    for bad_kind in ("vinyl_brake", "backspin", "echo_out", "spiral_echo"):
+        bad_res = sess.update_track_settings(
+            "t1",
+            add_solo_fx=[{"kind": bad_kind, "at_beat": 96.0, "duration_beats": 4.0}],
+            reason="Teste FX proibido no solo",
+        )
+        assert bad_res["ok"] is False
+        assert bad_kind in bad_res["error"]
+
+    # 3. add_solo_fx incremental preserva FX existente em B44 e permite empilhar noise_riser com slip_roll
+    ok_inc1 = sess.update_track_settings(
+        "t1",
+        add_solo_fx=[{"kind": "slip_roll", "at_beat": 124.0, "duration_beats": 4.0}],
+        add_cuts=[{"start_beat": 96, "end_beat": 108, "reason": "encurtar breakdown"}],
+        reason="Adicionar slip_roll no 2º drop sem apagar o filtro do 1º drop",
+    )
+    assert ok_inc1["ok"] is True
+    assert [f.kind for f in sess.plan.tracks[0].fx] == ["filter_sweep", "slip_roll"]
+
+    ok_inc2 = sess.update_track_settings(
+        "t1",
+        add_solo_fx=[{"kind": "noise_riser", "at_beat": 120.0, "duration_beats": 8.0}],
+        reason="Empilhar noise_riser sobre slip_roll pré-drop",
+    )
+    assert ok_inc2["ok"] is True
+    assert len(sess.plan.tracks[0].fx) == 3
+
+    # 4. Rejeita FX que cai dentro de corte interno [96..108]
+    cut_clash = sess.update_track_settings(
+        "t1",
+        add_solo_fx=[{"kind": "phaser", "at_beat": 100.0, "duration_beats": 4.0}],
+        reason="Tentar FX em trecho cortado",
+    )
+    assert cut_clash["ok"] is False
+
+    # 5. Auditoria determinística detecta SOLO_STOP_FX, SOLO_FX_OVERLAP, SOLO_VOCAL_TRUNCATION e CUT_NOT_BAR_ALIGNED
+    flawed_solo_plan = MixPlan(
+        tracks=[
+            TrackEntry(
+                id="t1",
+                file=ana1.file,
+                bpm=124.0,
+                key="8A",
+                lufs=-12.0,
+                cue_in=0,
+                cue_out=160,
+                fx=(
+                    EffectSpec(kind="vinyl_brake", at_beat=20.0, duration_beats=2.0),
+                    EffectSpec(kind="beat_repeat", at_beat=76.0, duration_beats=4.0),  # vocal = 0.78!
+                    EffectSpec(kind="phaser", at_beat=100.0, duration_beats=4.0),       # dentro do corte!
+                ),
+                cuts=(BeatCut(start_beat=97, end_beat=108, reason="desalinhado"),),
+            ),
+            plan.tracks[1],
+        ],
+        transitions=plan.transitions,
+    )
+    aud_solo = audit_mix_plan(flawed_solo_plan, {"t1": ana1, "t2": ana2})
+    solo_codes = {i.code for i in aud_solo.issues if i.target == "track:t1"}
+    assert {"SOLO_STOP_FX", "SOLO_FX_OVERLAP", "SOLO_VOCAL_TRUNCATION", "CUT_NOT_BAR_ALIGNED"} <= solo_codes
+
+    # 6. Agente LLM consegue chamar inspect_track_window e add_solo_fx ponta a ponta
+    model, _ = _make_scripted_model([
+        _assistant_tool_msg([
+            ("inspect_track_window", {"track_id": "t1", "start_beat": 112, "end_beat": 136}),
+        ]),
+        _assistant_tool_msg([
+            ("update_track_settings", {
+                "track_id": "t1",
+                "add_solo_fx": [{"kind": "sub_drop", "at_beat": 128.0, "duration_beats": 2.0}],
+                "reason": "Impacto sub_drop no 2º drop solicitado pelo usuário",
+            }),
+            ("finalize_review", {"verdict": "improved", "summary": "Adicionado sub_drop no segundo drop."}),
+        ]),
+    ])
+    rev = review_mix_plan(
+        plan,
+        {"t1": ana1, "t2": ana2},
+        options=ReviewOptions(
+            ddsp_steps=20, max_turns=4, allow_audio_audit=False,
+            user_instructions="Adicione um sub_drop no segundo drop da primeira música.",
+        ),
+        model=model,
+    )
+    assert [(f.kind, f.at_beat) for f in rev.plan.tracks[0].fx] == [("filter_sweep", 44.0), ("sub_drop", 128.0)]

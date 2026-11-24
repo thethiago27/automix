@@ -63,6 +63,7 @@ from ..ml.style_learner import FEATURES_VERSION as STYLE_FEATURES_VERSION
 from ..ml.style_learner import N_FEATURES as STYLE_N_FEATURES
 from ..ml.style_learner import transition_features
 from ..planner import AutoMixPlanner, PlanOptions, find_best_loop_in, find_best_loop_out
+from ..planner.cue_selector import _track_drops
 from ..render import (
     TimelinePart,
     analyze_or_load,
@@ -381,6 +382,7 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             loop_candidates = [lc.to_dict() for lc in rec.analysis.loop_candidates[:6]]
             highlights = [hl.to_dict() for hl in rec.analysis.highlights[:4]]
             drop = rec.analysis.drop
+            drops = _track_drops(rec.analysis)
             energy = round(rec.analysis.mean_energy, 3)
             audio_url = _audio_url_for_track(rec.track_id)
             track_id = rec.track_id
@@ -395,6 +397,7 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             loop_candidates = []
             highlights = []
             drop = None
+            drops = []
             energy = 0.65
             audio_url = f"/api/audio/path?path={urllib.parse.quote(str(resolved))}"
             track_id = None
@@ -427,6 +430,7 @@ def _serialize_plan(state: StudioState) -> dict[str, Any] | None:
             "loop_candidates": loop_candidates,
             "highlights": highlights,
             "drop": drop,
+            "drops": drops,
             "mean_energy": energy,
         }
         track_entries.append(item)
@@ -1089,6 +1093,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "beats": [round(t, 4) for t in a.grid.times],
             "downbeats": list(a.grid.downbeats),
             "drop": a.drop,
+            "drops": _track_drops(a),
             "hits": list(a.hits),
             "risers": [list(r) for r in a.risers],
             "sections": [s.to_dict() for s in a.sections],

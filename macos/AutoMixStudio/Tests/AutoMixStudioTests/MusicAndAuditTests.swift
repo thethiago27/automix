@@ -120,7 +120,12 @@ final class MusicAndAuditTests: XCTestCase {
         XCTAssertEqual(MusicMetadata.formatTimePrecise(.nan), "0:00.0")
     }
 
-    func testAuditTranslatorAll19Codes() {
+    func testAuditTranslatorAll23CodesAndSoloSafeEffects() {
+        XCTAssertEqual(MusicMetadata.soloSafeEffects.count, 11)
+        for forbidden in [EffectKind.vinyl_brake, .backspin, .echo_out, .spiral_echo] {
+            XCTAssertFalse(MusicMetadata.soloSafeEffects.contains(forbidden))
+        }
+
         let expectedCodes = [
             "BASS_CLASH_HIGH",
             "BASS_CLASH_MODERATE",
@@ -141,8 +146,12 @@ final class MusicAndAuditTests: XCTestCase {
             "ENERGY_ARC_MISMATCH",
             "REPETITIVE_STYLES",
             "KEY_CHANGE_IN_TRANSITION",
+            "SOLO_STOP_FX",
+            "SOLO_FX_OVERLAP",
+            "SOLO_VOCAL_TRUNCATION",
+            "CUT_NOT_BAR_ALIGNED",
         ]
-        XCTAssertEqual(AuditTranslator.issueText.count, 19)
+        XCTAssertEqual(AuditTranslator.issueText.count, 23)
         for code in expectedCodes {
             let entry = AuditTranslator.issueText[code]
             XCTAssertNotNil(entry, "Missing AuditTranslator entry for \(code)")

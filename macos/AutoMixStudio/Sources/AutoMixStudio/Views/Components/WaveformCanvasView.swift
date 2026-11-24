@@ -11,11 +11,14 @@ public struct WaveformCanvasView: View {
     private let downbeats: [Double]
     private let sections: [SectionInfo]
     private let dropBeat: Int?
+    private let extraDropBeats: [Int]
     private let cueInSec: Double?
     private let cueOutSec: Double?
     private let highlightRange: ClosedRange<Double>?
     private let transitionSpans: [(Double, Double)]
     private let loopRanges: [(Double, Double)]
+    private let fxRanges: [(Double, Double, String)]
+    private let cutRanges: [(Double, Double)]
     private let height: CGFloat
     private let onSeek: ((Double) -> Void)?
 
@@ -29,11 +32,14 @@ public struct WaveformCanvasView: View {
         downbeats: [Double] = [],
         sections: [SectionInfo] = [],
         dropBeat: Int? = nil,
+        extraDropBeats: [Int] = [],
         cueInSec: Double? = nil,
         cueOutSec: Double? = nil,
         highlightRange: ClosedRange<Double>? = nil,
         transitionSpans: [(Double, Double)] = [],
         loopRanges: [(Double, Double)] = [],
+        fxRanges: [(Double, Double, String)] = [],
+        cutRanges: [(Double, Double)] = [],
         height: CGFloat = 76,
         onSeek: ((Double) -> Void)? = nil
     ) {
@@ -44,11 +50,14 @@ public struct WaveformCanvasView: View {
         self.downbeats = downbeats
         self.sections = sections
         self.dropBeat = dropBeat
+        self.extraDropBeats = extraDropBeats
         self.cueInSec = cueInSec
         self.cueOutSec = cueOutSec
         self.highlightRange = highlightRange
         self.transitionSpans = transitionSpans
         self.loopRanges = loopRanges
+        self.fxRanges = fxRanges
+        self.cutRanges = cutRanges
         self.height = height
         self.onSeek = onSeek
     }
@@ -221,7 +230,30 @@ public struct WaveformCanvasView: View {
                         )
                     }
 
-                    // 6. Regiões de Loop
+                    // 6. Regiões de Loop, Cortes Internos e Efeitos Solo
+                    for (start, end) in cutRanges where duration > 0 {
+                        let x0 = secToX(start)
+                        let x1 = secToX(end)
+                        let spanW = max(3, x1 - x0)
+                        let cutRect = CGRect(x: x0, y: waveTop, width: spanW, height: waveH)
+                        context.fill(Path(cutRect), with: .color(Color.black.opacity(0.44)))
+                        context.stroke(
+                            Path(cutRect.insetBy(dx: 0.5, dy: 0.5)),
+                            with: .color(Color.studioWellDeckB.opacity(0.72)),
+                            style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                        )
+                        if spanW > 38 && h >= 52 {
+                            let cutLabel = Text("CORTE")
+                                .font(.system(size: 8, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.studioWellDeckB)
+                            context.draw(
+                                context.resolve(cutLabel),
+                                at: CGPoint(x: cutRect.midX, y: waveTop + 9),
+                                anchor: .center
+                            )
+                        }
+                    }
+
                     for (start, end) in loopRanges where duration > 0 {
                         let x0 = secToX(start)
                         let x1 = secToX(end)
@@ -229,6 +261,32 @@ public struct WaveformCanvasView: View {
                         let loopRect = CGRect(x: x0, y: waveTop, width: spanW, height: waveH)
                         context.fill(Path(loopRect), with: .color(Color.studioWellAccent.opacity(0.18)))
                         context.stroke(Path(loopRect.insetBy(dx: 0.5, dy: 0.5)), with: .color(.studioWellAccent), lineWidth: 1.5)
+                    }
+
+                    for (start, end, label) in fxRanges where duration > 0 {
+                        let x0 = secToX(start)
+                        let x1 = secToX(end)
+                        let spanW = max(3, x1 - x0)
+                        let fxRect = CGRect(x: x0, y: waveTop, width: spanW, height: waveH)
+                        context.fill(Path(fxRect), with: .color(Color.studioWellFX.opacity(0.18)))
+                        context.fill(
+                            Path(CGRect(x: x0, y: waveTop, width: spanW, height: 2)),
+                            with: .color(Color.studioWellFX.opacity(0.9))
+                        )
+                        context.fill(
+                            Path(CGRect(x: x0, y: waveTop + waveH - 2, width: spanW, height: 2)),
+                            with: .color(Color.studioWellFX.opacity(0.9))
+                        )
+                        if spanW > 34 && h >= 52 && !label.isEmpty {
+                            let fxText = Text(label.uppercased())
+                                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.studioWellFX)
+                            context.draw(
+                                context.resolve(fxText),
+                                at: CGPoint(x: x0 + 4, y: waveTop + waveH - 8),
+                                anchor: .leading
+                            )
+                        }
                     }
 
                     // 7. Linha central
@@ -292,9 +350,14 @@ public struct WaveformCanvasView: View {
                         )
                     }
 
-                    // 9. Marcador de Drop
-                    if let dropBeat, duration > 0 {
-                        let dx = secToX(beatToSec(Double(dropBeat)))
+                    // 9. Marcadores de Drop (principal + drops secundários)
+                    var allDrops: [Int] = []
+                    if let dropBeat { allDrops.append(dropBeat) }
+                    for db in extraDropBeats where !allDrops.contains(db) {
+                        allDrops.append(db)
+                    }
+                    for db in allDrops where duration > 0 {
+                        let dx = secToX(beatToSec(Double(db)))
                         var dropLine = Path()
                         dropLine.move(to: CGPoint(x: dx, y: waveTop))
                         dropLine.addLine(to: CGPoint(x: dx, y: waveTop + waveH))

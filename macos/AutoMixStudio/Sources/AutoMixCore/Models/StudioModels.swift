@@ -716,6 +716,7 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
     public var beats: [Double]
     public var downbeats: [Int]
     public var drop: Int?
+    public var drops: [Int]
     public var hits: [Int]
     public var risers: [[Int]]
     public var sections: [SectionInfo]
@@ -766,6 +767,7 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         case beats
         case downbeats
         case drop
+        case drops
         case hits
         case risers
         case sections
@@ -795,6 +797,7 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         beats: [Double] = [],
         downbeats: [Int] = [],
         drop: Int? = nil,
+        drops: [Int] = [],
         hits: [Int] = [],
         risers: [[Int]] = [],
         sections: [SectionInfo] = [],
@@ -822,6 +825,7 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         self.beats = beats
         self.downbeats = downbeats
         self.drop = drop
+        self.drops = drops
         self.hits = hits
         self.risers = risers
         self.sections = sections
@@ -852,6 +856,7 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         beats = try c.decodeIfPresent([Double].self, forKey: .beats) ?? []
         downbeats = try c.decodeIfPresent([Int].self, forKey: .downbeats) ?? []
         drop = try c.decodeIfPresent(Int.self, forKey: .drop)
+        drops = try c.decodeIfPresent([Int].self, forKey: .drops) ?? []
         hits = try c.decodeIfPresent([Int].self, forKey: .hits) ?? []
         risers = try c.decodeIfPresent([[Int]].self, forKey: .risers) ?? []
         sections = try c.decodeIfPresent([SectionInfo].self, forKey: .sections) ?? []
@@ -1040,6 +1045,7 @@ public struct PlanTrackEntry: Codable, Hashable, Sendable, Identifiable {
     public var loopCandidates: [LoopCandidate]?
     public var highlights: [HighlightSegment]?
     public var drop: Int?
+    public var drops: [Int]
     public var meanEnergy: Double
 
     private enum CodingKeys: String, CodingKey {
@@ -1070,6 +1076,7 @@ public struct PlanTrackEntry: Codable, Hashable, Sendable, Identifiable {
         case loopCandidates = "loop_candidates"
         case highlights
         case drop
+        case drops
         case meanEnergy = "mean_energy"
     }
 
@@ -1102,6 +1109,7 @@ public struct PlanTrackEntry: Codable, Hashable, Sendable, Identifiable {
         loopCandidates = try c.decodeIfPresent([LoopCandidate].self, forKey: .loopCandidates)
         highlights = try c.decodeIfPresent([HighlightSegment].self, forKey: .highlights)
         drop = try c.decodeIfPresent(Int.self, forKey: .drop)
+        drops = try c.decodeIfPresent([Int].self, forKey: .drops) ?? []
         meanEnergy = try c.decodeIfPresent(Double.self, forKey: .meanEnergy) ?? 0.65
     }
 }

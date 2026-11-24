@@ -42,7 +42,7 @@ from ..dsp import (
 )
 from ..io import load_analysis
 from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp
-from ..planner.cue_selector import find_best_loop_out
+from ..planner.cue_selector import _track_drops, find_best_loop_out
 from ..planner.sequencer import bpm_compatibility, effective_bpm_distance, target_energy_curve, track_energy
 from ..render import (
     TimelinePart,
@@ -73,6 +73,11 @@ DEFENSIVE_STYLES: tuple[str, ...] = (
     "loop_out_blend",
     "drum_swap",
 )
+
+# Efeitos de saída/parada que levam o sinal seco a zero e não devem ser usados no meio (solo) da faixa
+SOLO_FORBIDDEN_FX_KINDS: frozenset[str] = frozenset({"vinyl_brake", "backspin", "echo_out", "spiral_echo"})
+# Efeitos solo que podem coexistir em camada com outros FX/loops sem embolar
+SOLO_LAYERABLE_FX_KINDS: frozenset[str] = frozenset({"noise_riser", "sub_drop"})
 
 
 @dataclass(frozen=True)
@@ -278,6 +283,7 @@ def audit_mix_plan(
             arc_e = float(track_energy(ana))  # = mean_energy sem `pace` da Apple (mesma conta do sequenciador)
             voc_d = float(ana.vocal_density)
             drop = ana.drop
+            drops = _track_drops(ana)
             risers = [list(r) for r in ana.risers]
             sections = _sections_with_stats(ana)
             c_in_cands = list(ana.cue_in_candidates[:6])
@@ -293,6 +299,7 @@ def audit_mix_plan(
             arc_e = mean_e
             voc_d = 0.0
             drop = None
+            drops = []
             risers = []
             sections = []
             c_in_cands = []
@@ -311,9 +318,9 @@ def audit_mix_plan(
         cue_in_sec = _section_at_beat(ana, entry.cue_in)
         cue_out_sec = _section_at_beat(ana, max(0, entry.cue_out - 1))
 
-        # Checa FX solo e loops solo dentro da zona solo
+        # Checa FX solo, loops solo e cortes internos dentro da zona solo
         fx_ok = True
-        for fx in entry.fx:
+        for fx_i, fx in enumerate(entry.fx):
             fx_end = fx.at_beat + fx.duration_beats
             if fx.at_beat < solo_start - 0.5 or fx_end > solo_end + 0.5:
                 fx_ok = False
@@ -327,7 +334,69 @@ def audit_mix_plan(
                     ),
                     suggestion="Reposicione ou remova o FX solo para ficar estritamente dentro da zona solo.",
                 ))
-        for lp in entry.loops:
+            if fx.kind in SOLO_FORBIDDEN_FX_KINDS:
+                issues.append(AuditIssue(
+                    severity="warning",
+                    target=f"track:{entry.id}",
+                    code="SOLO_STOP_FX",
+                    message=(
+                        f"FX solo '{fx.kind}' em {entry.id} (B{fx.at_beat:.0f}) silencia o sinal seco no fim "
+                        "e causa retomada abrupta no meio da música."
+                    ),
+                    suggestion=(
+                        "Substitua por um efeito contínuo de solo ('filter_sweep', 'noise_riser', 'reverb_wash', "
+                        "'slip_roll', 'phaser') e reserve efeitos de saída/parada para 'fx_out' nas transições."
+                    ),
+                ))
+            if any(not (fx_end <= c.start_beat + 0.05 or fx.at_beat >= c.end_beat - 0.05) for c in entry.cuts):
+                issues.append(AuditIssue(
+                    severity="warning",
+                    target=f"track:{entry.id}",
+                    code="SOLO_FX_OVERLAP",
+                    message=(
+                        f"FX solo '{fx.kind}' em {entry.id} [{fx.at_beat:.1f}..{fx_end:.1f}] "
+                        "cai sobre um corte interno pulado."
+                    ),
+                    suggestion="Mova o efeito para fora do intervalo cortado ou remova-o.",
+                ))
+            for prev_fx in entry.fx[:fx_i]:
+                prev_end = prev_fx.at_beat + prev_fx.duration_beats
+                overlaps_prev = not (fx.at_beat >= prev_end - 0.05 or fx_end <= prev_fx.at_beat + 0.05)
+                layerable = fx.kind in SOLO_LAYERABLE_FX_KINDS or prev_fx.kind in SOLO_LAYERABLE_FX_KINDS
+                if overlaps_prev and not layerable:
+                    issues.append(AuditIssue(
+                        severity="warning",
+                        target=f"track:{entry.id}",
+                        code="SOLO_FX_OVERLAP",
+                        message=(
+                            f"FX solo '{prev_fx.kind}' [{prev_fx.at_beat:.1f}..{prev_end:.1f}] e '{fx.kind}' "
+                            f"[{fx.at_beat:.1f}..{fx_end:.1f}] colidem em {entry.id}."
+                        ),
+                        suggestion=(
+                            "Separe os efeitos em compassos distintos ou combine apenas com 'noise_riser'/'sub_drop'."
+                        ),
+                    ))
+                    break
+            if ana is not None and len(ana.profile) > 0 and fx.kind in ("beat_repeat", "slip_roll"):
+                s0 = max(0, min(len(ana.profile) - 1, int(round(fx.at_beat))))
+                s1 = max(s0 + 1, min(len(ana.profile), int(round(fx_end))))
+                voc_fx = float(np.mean(ana.profile.vocal_activity[s0:s1]))
+                if voc_fx > 0.45:
+                    issues.append(AuditIssue(
+                        severity="warning",
+                        target=f"track:{entry.id}",
+                        code="SOLO_VOCAL_TRUNCATION",
+                        message=(
+                            f"FX '{fx.kind}' em {entry.id} [{fx.at_beat:.0f}..{fx_end:.0f}] atua sobre vocal ativo "
+                            f"(vocal_mean={voc_fx:.2f}), podendo picotar sílabas."
+                        ),
+                        suggestion=(
+                            "Use 'filter_sweep' ou 'noise_riser' sobre trechos cantados, ou mova o stutter/roll "
+                            "para um compasso instrumental (veja inspect_track_window)."
+                        ),
+                    ))
+
+        for lp_i, lp in enumerate(entry.loops):
             lp_end = lp.at_beat + lp.length_beats
             if lp.at_beat < solo_start - 0.5 or lp_end > solo_end + 0.5:
                 fx_ok = False
@@ -341,6 +410,100 @@ def audit_mix_plan(
                     ),
                     suggestion="Mova o loop para dentro da zona solo ou use loop_a/loop_b na transição.",
                 ))
+            if any(not (lp_end <= c.start_beat + 0.05 or lp.at_beat >= c.end_beat - 0.05) for c in entry.cuts):
+                issues.append(AuditIssue(
+                    severity="warning",
+                    target=f"track:{entry.id}",
+                    code="SOLO_FX_OVERLAP",
+                    message=(
+                        f"Loop solo em {entry.id} [{lp.at_beat:.1f}..{lp_end:.1f}] "
+                        "cai sobre um corte interno pulado."
+                    ),
+                    suggestion="Mova o loop para fora do trecho cortado ou remova-o.",
+                ))
+            for prev_lp in entry.loops[:lp_i]:
+                prev_lp_end = prev_lp.at_beat + prev_lp.length_beats
+                if not (lp.at_beat >= prev_lp_end - 0.05 or lp_end <= prev_lp.at_beat + 0.05):
+                    issues.append(AuditIssue(
+                        severity="warning",
+                        target=f"track:{entry.id}",
+                        code="SOLO_FX_OVERLAP",
+                        message=(
+                            f"Loops solo sobrepostos em {entry.id} "
+                            f"([{prev_lp.at_beat:.1f}..{prev_lp_end:.1f}] e [{lp.at_beat:.1f}..{lp_end:.1f}])."
+                        ),
+                        suggestion="Mantenha loops solo em intervalos separados.",
+                    ))
+                    break
+            for fx in entry.fx:
+                fx_end = fx.at_beat + fx.duration_beats
+                overlaps_fx = not (fx.at_beat >= lp_end - 0.05 or fx_end <= lp.at_beat + 0.05)
+                if overlaps_fx and fx.kind not in ("noise_riser", "filter_sweep", "sub_drop"):
+                    issues.append(AuditIssue(
+                        severity="warning",
+                        target=f"track:{entry.id}",
+                        code="SOLO_FX_OVERLAP",
+                        message=(
+                            f"Loop solo [{lp.at_beat:.1f}..{lp_end:.1f}] colide com FX '{fx.kind}' "
+                            f"[{fx.at_beat:.1f}..{fx_end:.1f}] em {entry.id}."
+                        ),
+                        suggestion="Combine loops solo apenas com 'noise_riser'/'filter_sweep' ou separe-os.",
+                    ))
+                    break
+            if ana is not None and len(ana.profile) > 0:
+                s0 = max(0, min(len(ana.profile) - 1, int(round(lp.at_beat))))
+                l_b = max(1, min(len(ana.profile) - s0, int(round(lp.length_beats))))
+                vbc = vocal_boundary_cleanliness(ana.profile, s0, l_b)
+                voc_lp = float(np.mean(ana.profile.vocal_activity[s0 : s0 + l_b]))
+                if lp.role == "buildup_roll" and voc_lp > 0.45:
+                    issues.append(AuditIssue(
+                        severity="warning",
+                        target=f"track:{entry.id}",
+                        code="SOLO_VOCAL_TRUNCATION",
+                        message=(
+                            f"Loop 'buildup_roll' em {entry.id} [{lp.at_beat:.0f}..{lp_end:.0f}] "
+                            f"atua sobre vocal denso (vocal_mean={voc_lp:.2f})."
+                        ),
+                        suggestion="Posicione o roll em um compasso percussivo/instrumental antes do drop.",
+                    ))
+                elif vbc < 0.45:
+                    issues.append(AuditIssue(
+                        severity="info",
+                        target=f"track:{entry.id}",
+                        code="SOLO_VOCAL_TRUNCATION",
+                        message=(
+                            f"Bordas do loop solo em {entry.id} [{lp.at_beat:.0f}..{lp_end:.0f}] "
+                            f"cruzam frase vocal (cleanliness={vbc:.2f})."
+                        ),
+                        suggestion="Se soar truncado, alinhe o loop a uma fronteira sem sílaba ativa.",
+                    ))
+
+        for c in entry.cuts:
+            if ((c.start_beat - phase) % bpb) != 0 or ((c.end_beat - phase) % bpb) != 0:
+                issues.append(AuditIssue(
+                    severity="warning",
+                    target=f"track:{entry.id}",
+                    code="CUT_NOT_BAR_ALIGNED",
+                    message=(
+                        f"Corte interno [{c.start_beat}..{c.end_beat}] em {entry.id} não está alinhado "
+                        f"ao compasso (fase={phase}, {bpb}/4)."
+                    ),
+                    suggestion=f"Alinhe start_beat e end_beat a múltiplos de {bpb} + {phase}.",
+                ))
+            if ana is not None and len(ana.profile) > 0:
+                vc0 = float(ana.profile.vocal_activity[min(len(ana.profile) - 1, max(0, c.start_beat))])
+                vc1 = float(ana.profile.vocal_activity[min(len(ana.profile) - 1, max(0, c.end_beat))])
+                if max(vc0, vc1) > 0.48:
+                    issues.append(AuditIssue(
+                        severity="info",
+                        target=f"track:{entry.id}",
+                        code="SOLO_VOCAL_TRUNCATION",
+                        message=(
+                            f"Corte interno [{c.start_beat}..{c.end_beat}] em {entry.id} atravessa voz ativa "
+                            f"(bordas={vc0:.2f}/{vc1:.2f})."
+                        ),
+                        suggestion="Prefira cortar entre frases vocais limpas (veja inspect_track_window).",
+                    ))
 
         if not cue_in_aligned and idx > 0:
             issues.append(AuditIssue(
@@ -417,6 +580,7 @@ def audit_mix_plan(
             playable_beats=int(playable_beats),
             playable_seconds=round(playable_sec, 2),
             drop=drop,
+            drops=drops,
             risers=risers,
             sections=sections,
             cue_in_candidates=c_in_cands,
@@ -922,14 +1086,26 @@ def audit_mix_plan(
     avg_tr = float(np.mean(tr_scores)) if tr_scores else 92.0
 
     # Score de alinhamento e higiene das faixas (0..100)
+    track_issue_codes_by_target: dict[str, set[str]] = {}
+    for iss in issues:
+        if iss.target.startswith("track:"):
+            track_issue_codes_by_target.setdefault(iss.target, set()).add(iss.code)
+
     track_hygiene = 100.0
     for ta in track_audits:
+        t_codes = track_issue_codes_by_target.get(f"track:{ta.id}", set())
         if not ta.cue_in_bar_aligned and ta.index > 0:
             track_hygiene -= 5.0
         if not ta.cue_out_bar_aligned and ta.index < n_tracks - 1:
             track_hygiene -= 5.0
         if not ta.fx_in_solo_bounds:
             track_hygiene -= 6.0
+        if "SOLO_STOP_FX" in t_codes:
+            track_hygiene -= 5.0
+        if "SOLO_FX_OVERLAP" in t_codes:
+            track_hygiene -= 4.0
+        if "CUT_NOT_BAR_ALIGNED" in t_codes:
+            track_hygiene -= 3.0
         if ta.solo_beats < 12 and ta.total_beats >= 36:
             track_hygiene -= 8.0
         if abs(ta.pitch_shift_semitones) > 1:

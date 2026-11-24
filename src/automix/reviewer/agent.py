@@ -161,10 +161,20 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
   - Passar `stem_mode` diferente de `"none"` liga `use_stems=True`; `style="stem_vocal_bridge"` ativa stems
     automaticamente; `use_stems=False` limpa `stem_mode="none"`.
 - **`solo_fx`, `solo_loops` e `cuts` (em `update_track_settings`)**: usam **batidas absolutas da faixa** e DEVEM ficar
-  estritamente dentro da zona solo `[solo_start_beat .. solo_end_beat]` (fora das zonas de transição).
-  - Atenção: passar `solo_fx`, `solo_loops` ou `cuts` **substitui** a lista inteira daquele campo na faixa; se omitir
-    (`None`), os itens atuais compatíveis com a zona solo são preservados. Use `clear_solo_fx`, `clear_loops` ou
-    `clear_cuts` para limpar explicitamente.
+  estritamente dentro da zona solo `[solo_start_beat .. solo_end_beat]` (fora das zonas de transição e fora de `cuts`).
+  - Consulte `inspect_track_window(track_id, start_beat, end_beat)` antes de editar o meio de uma faixa: ela mostra
+    compasso a compasso `section`, `energy`, `low_db`, `vocal`, `vocal_clean_bounds`, `perc` (mais `drum`, `bass`,
+    `pace`, `lufs_st` quando disponíveis) e todos os `drops`, `risers` e `hits` no intervalo.
+  - **Proibido em `solo_fx`**: nunca use efeitos de saída/parada que matam o sinal seco (`vinyl_brake`, `backspin`,
+    `echo_out`, `spiral_echo`) no meio da faixa — eles são exclusivos para `fx_out` nas transições. No solo, use
+    `filter_sweep`, `noise_riser`, `reverb_wash`, `beat_repeat`, `slip_roll`, `sub_drop`, `phaser`, `flanger`,
+    `trans_gate`, `bitcrush` ou `eq_kill`.
+  - **Proteção vocal no solo**: não aplique `beat_repeat`, `slip_roll` ou `buildup_roll` onde `vocal > 0.45` (prefira
+    `filter_sweep`, `noise_riser` ou `phaser`), e posicione `solo_loops`/`cuts` onde `vocal_clean_bounds >= 0.50` e
+    alinhados ao compasso (`beats_per_bar`).
+  - **Edição incremental vs. substituição**: use `add_solo_fx`, `add_solo_loops` ou `add_cuts` para **acrescentar**
+    novos itens preservando os que já existem na faixa; passar `solo_fx`, `solo_loops` ou `cuts` **substitui** a lista
+    inteira daquele campo; use `clear_solo_fx`, `clear_loops` ou `clear_cuts` para limpar explicitamente.
 - **Faixas e ajuste tonal**: `pitch_shift_semitones` idealmente em `-1`, `0` ou `+1`; `gain_db` em `[-3.0, +3.0]` dB.
 - **Respeite o perfil do set (`master`)**: preserve a intenção de `mix_mode` (`full`/`club`/`quick_mix`/`festival`),
   `creativity` (`subtle`/`club`/`festival`), `target_lufs` e `energy_arc`. Em `subtle`, evite poluir faixas com FX/loops
@@ -198,8 +208,10 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
    - `PITCH_SHIFT_EXCESSIVE`: traga `pitch_shift_semitones` para `-1`, `0` ou `+1`.
    - `SOLO_TOO_SHORT`: amplie o trecho útil (`cue_in`/`cue_out`), remova cortes excessivos ou reduza `beats` das
      transições adjacentes.
-   - `FX_OUT_OF_BOUNDS` / `LOOP_OUT_OF_BOUNDS`: reposicione dentro de `[0..beats]` (transição) ou
-     `[solo_start_beat..solo_end_beat]` (faixa), ou limpe com `clear_*`.
+   - `FX_OUT_OF_BOUNDS` / `LOOP_OUT_OF_BOUNDS` / `SOLO_STOP_FX` / `SOLO_FX_OVERLAP` / `SOLO_VOCAL_TRUNCATION` /
+     `CUT_NOT_BAR_ALIGNED`: reposicione dentro de `[0..beats]` (transição) ou `[solo_start_beat..solo_end_beat]`
+     (faixa), troque efeitos de parada por efeitos contínuos de solo, afaste `stutter`/`roll` de vocais ativos usando
+     `inspect_track_window`, alinhe cortes ao compasso ou limpe com `clear_*`.
    - `STYLE_FX_MISMATCH`: mantenha as invariantes estilo ↔ FX/loop/stems:
      `echo_out` exige `fx_out` `echo_out`/`spiral_echo`; `vinyl_brake_cut` exige `vinyl_brake`;
      `backspin_cut` exige `backspin`; `riser_drop_swap` exige `noise_riser`/`beat_repeat`/`slip_roll`/`filter_sweep`;
@@ -328,6 +340,7 @@ def _build_initial_prompt(
     active_tools = [
         "get_mix_audit",
         "inspect_track_structure",
+        "inspect_track_window",
         "inspect_transition_window",
         "update_transition",
         "update_track_settings",
@@ -425,11 +438,20 @@ def _build_session_tools(
 
     @ai.tool
     async def inspect_track_structure(track_id: str) -> dict[str, Any]:
-        """Inspeciona seções, drop, risers, hits, downbeats, loop_candidates, highlights e cues de uma faixa."""
+        """Inspeciona seções, drops, risers, hits, downbeats, loop_candidates, highlights e cues de uma faixa."""
         try:
             return session.inspect_track_structure(track_id)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+
+    @ai.tool
+    async def inspect_track_window(
+        track_id: str,
+        start_beat: int | None = None,
+        end_beat: int | None = None,
+    ) -> dict[str, Any]:
+        """Analisa compasso a compasso um trecho da faixa (padrão: zona solo), com voz, grave, perc, bateria e drops."""
+        return session.inspect_track_window(track_id, start_beat=start_beat, end_beat=end_beat)
 
     @ai.tool
     async def inspect_transition_window(
@@ -496,14 +518,17 @@ def _build_session_tools(
         pitch_shift_semitones: int | None = None,
         gain_db: float | None = None,
         solo_fx: list[EffectToolArg] | None = None,
+        add_solo_fx: list[EffectToolArg] | None = None,
         clear_solo_fx: bool = False,
         solo_loops: list[LoopToolArg] | None = None,
+        add_solo_loops: list[LoopToolArg] | None = None,
         clear_loops: bool = False,
         cuts: list[BeatCutToolArg] | None = None,
+        add_cuts: list[BeatCutToolArg] | None = None,
         clear_cuts: bool = False,
         reoptimize_adjacent: bool = True,
     ) -> dict[str, Any]:
-        """Ajusta cues, pitch (-1/0/+1), gain_db (-3..+3) ou substitui solo_fx/solo_loops/cuts na zona solo."""
+        """Ajusta cues, pitch (-1/0/+1), gain_db (-3..+3) ou adiciona/substitui solo_fx/solo_loops/cuts no solo."""
         return session.update_track_settings(
             track_id,
             reason=reason,
@@ -512,14 +537,25 @@ def _build_session_tools(
             pitch_shift_semitones=pitch_shift_semitones,
             gain_db=gain_db,
             solo_fx=[_dump_opt(x) for x in solo_fx if _dump_opt(x) is not None] if solo_fx is not None else None,
+            add_solo_fx=(
+                [_dump_opt(x) for x in add_solo_fx if _dump_opt(x) is not None]
+                if add_solo_fx is not None
+                else None
+            ),
             clear_solo_fx=clear_solo_fx,
             solo_loops=(
                 [_dump_opt(x) for x in solo_loops if _dump_opt(x) is not None]
                 if solo_loops is not None
                 else None
             ),
+            add_solo_loops=(
+                [_dump_opt(x) for x in add_solo_loops if _dump_opt(x) is not None]
+                if add_solo_loops is not None
+                else None
+            ),
             clear_loops=clear_loops,
             cuts=[_dump_opt(x) for x in cuts if _dump_opt(x) is not None] if cuts is not None else None,
+            add_cuts=[_dump_opt(x) for x in add_cuts if _dump_opt(x) is not None] if add_cuts is not None else None,
             clear_cuts=clear_cuts,
             reoptimize_adjacent=reoptimize_adjacent,
         )
@@ -570,6 +606,7 @@ def _build_session_tools(
     tools: list[ai.AgentTool] = [
         get_mix_audit,
         inspect_track_structure,
+        inspect_track_window,
         inspect_transition_window,
         update_transition,
         update_track_settings,
@@ -577,7 +614,7 @@ def _build_session_tools(
         finalize_review,
     ]
     if session.allow_reorder:
-        tools.insert(5, reorder_setlist)
+        tools.insert(6, reorder_setlist)
     if session.allow_audio_audit:
         tools.insert(-2, audit_transition_audio)
     return tools

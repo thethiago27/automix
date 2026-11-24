@@ -268,6 +268,21 @@ public enum MusicMetadata {
 
     // MARK: - Efeitos DJ (FX Lab)
 
+    /// Efeitos contínuos/insert seguros para usar no meio (zona solo) de uma faixa sem silenciar o sinal seco.
+    public static let soloSafeEffects: [EffectKind] = [
+        .filter_sweep,
+        .noise_riser,
+        .slip_roll,
+        .beat_repeat,
+        .sub_drop,
+        .reverb_wash,
+        .phaser,
+        .flanger,
+        .trans_gate,
+        .bitcrush,
+        .eq_kill,
+    ]
+
     public struct EffectMeta: Hashable, Sendable {
         /// Nome em português simples, usado em toda a interface.
         public let title: String

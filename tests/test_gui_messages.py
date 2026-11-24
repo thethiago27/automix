@@ -114,6 +114,9 @@ def test_real_review_progress_maps_to_plain_steps() -> None:
 
 def test_unknown_review_tool_uses_generic_text() -> None:
     assert messages.review_step("  → LLM chamou ferramenta: nova_ferramenta") == messages.REVIEW_FALLBACK
+    step_win = messages.review_step("  → LLM chamou ferramenta: inspect_track_window")
+    assert step_win == "A IA está analisando um trecho da música…"
+    _assert_plain(step_win)
 
 
 @pytest.mark.parametrize(

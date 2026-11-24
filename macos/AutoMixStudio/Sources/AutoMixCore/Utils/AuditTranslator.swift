@@ -107,6 +107,22 @@ public enum AuditTranslator {
             title: "Música muda de tom na transição",
             fix: "Uma das músicas está em outro tom nesse trecho. A compatibilidade já considera isso; se soar desafinado, mude a entrada ou a saída."
         ),
+        "SOLO_STOP_FX": AuditIssueText(
+            title: "Efeito de parada no meio da música",
+            fix: "Freio, spinback e eco de saída zeram o som seco e causam retomada brusca no meio da faixa. Troque por filtro, riser ou phaser."
+        ),
+        "SOLO_FX_OVERLAP": AuditIssueText(
+            title: "Efeito ou loop sobreposto",
+            fix: "Um efeito ou loop cai dentro de um corte interno ou atropela outro efeito na mesma batida."
+        ),
+        "SOLO_VOCAL_TRUNCATION": AuditIssueText(
+            title: "Efeito ou corte em cima da voz",
+            fix: "Há repetição rápida ou corte atravessando trecho cantado. Prefira um filtro/riser ou mova para um compasso instrumental."
+        ),
+        "CUT_NOT_BAR_ALIGNED": AuditIssueText(
+            title: "Corte interno fora do compasso",
+            fix: "O corte não começa ou termina no início de um compasso. Ajuste em passos de 4 batidas."
+        ),
     ]
 
     public static let levelLabel: [IssueSeverity: String] = [

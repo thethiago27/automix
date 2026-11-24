@@ -116,6 +116,7 @@ final class ModelDecodingTests: XCTestCase {
                 {"start_beat": 112, "end_beat": 144, "label": "buildup_to_drop", "score": 0.94, "energy": 0.89}
               ],
               "drop": 128,
+              "drops": [128, 320],
               "mean_energy": 0.78
             },
             {
@@ -240,6 +241,8 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(plan.tracks[0].fx.first?.kind, .noise_riser)
         XCTAssertEqual(plan.tracks[0].loops.first?.mode, .ramp_hpf)
         XCTAssertEqual(plan.tracks[0].cuts.first?.startBeat, 256)
+        XCTAssertEqual(plan.tracks[0].drops, [128, 320])
+        XCTAssertEqual(plan.tracks[1].drops, [])
 
         let tr = try XCTUnwrap(plan.transitions.first)
         XCTAssertEqual(tr.cueInA, 16)
