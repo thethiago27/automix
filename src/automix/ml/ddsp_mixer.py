@@ -137,6 +137,46 @@ def _apply_stem_mode_to_profiles(
         )
         return pa_out, pb
 
+    if stem_mode == "vocal_mashup_a":
+        # Espelha `_vocal_mashup_gains` do render em batidas (compasso de 4): o instrumental de A sai no 1º compasso,
+        # a voz de A segue até o último e a voz de B só volta no último compasso
+        bpb = 4.0
+        ia = np.arange(len(pa), dtype=np.float32)
+        ib = np.arange(len(pb), dtype=np.float32)
+        inst_g = np.clip(1.0 - ia / bpb, 0.0, 1.0)
+        voc_g = np.clip((len(pa) - ia) / bpb, 0.0, 1.0)
+        voc_b_g = np.clip((ib - (len(pb) - bpb)) / bpb, 0.0, 1.0)
+        inst_db = 20.0 * np.log10(np.clip(inst_g, 0.06, 1.0))
+        mid_mix = np.maximum(inst_g, np.clip(pa.vocal_activity, 0.0, 1.0) * voc_g)
+        mid_scale_b = 1.0 - 0.45 * np.clip(pb.vocal_activity, 0.0, 1.0) * (1.0 - voc_b_g)
+        pa_out = BeatSpectralProfile(
+            rms=(pa.rms * np.clip(mid_mix, 0.10, 1.0)).astype(np.float32),
+            low_db=(pa.low_db + inst_db).astype(np.float32),
+            mid_db=(pa.mid_db + 20.0 * np.log10(np.clip(mid_mix, 0.08, 1.0))).astype(np.float32),
+            high_db=(pa.high_db + 0.7 * inst_db).astype(np.float32),
+            peak=pa.peak,
+            centroid=pa.centroid,
+            flatness=pa.flatness,
+            percussive_ratio=(pa.percussive_ratio * inst_g).astype(np.float32),
+            vocal_activity=(pa.vocal_activity * voc_g).astype(np.float32),
+            chroma=pa.chroma,
+            mfcc=pa.mfcc,
+        )
+        pb_out = BeatSpectralProfile(
+            rms=pb.rms,
+            low_db=pb.low_db,
+            mid_db=(pb.mid_db + 20.0 * np.log10(np.clip(mid_scale_b, 0.25, 1.0))).astype(np.float32),
+            high_db=pb.high_db,
+            peak=pb.peak,
+            centroid=pb.centroid,
+            flatness=pb.flatness,
+            percussive_ratio=pb.percussive_ratio,
+            vocal_activity=(pb.vocal_activity * voc_b_g).astype(np.float32),
+            chroma=pb.chroma,
+            mfcc=pb.mfcc,
+        )
+        return pa_out, pb_out
+
     if stem_mode == "drum_swap":
         swap_a = (1.0 / (1.0 + np.exp(-20.0 * (ua - 0.5)))).astype(np.float32)
         swap_b = (1.0 / (1.0 + np.exp(-20.0 * (ub - 0.5)))).astype(np.float32)

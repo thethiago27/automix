@@ -23,3 +23,23 @@ def _deterministic_analysis_backend(request: pytest.FixtureRequest, monkeypatch:
     import automix.analysis.features as features_mod
 
     monkeypatch.setattr(features_mod, "is_apple_music_available", lambda **kw: False)
+
+
+@pytest.fixture(autouse=True)
+def _no_neural_stems(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Os testes rodam como se o Demucs não estivesse instalado, tenha a máquina `demucs-mlx` ou não.
+
+    Com ele instalado, o separador baixa pesos e leva segundos por trecho, e o planner muda de decisão
+    (`stems_available`, mashup). Os limiares da suíte foram afinados com o separador DSP. Quem precisa do
+    caminho neural troca `_demucs_available` e `separate_stems` no próprio teste (ex.: `test_mashup.py`).
+    """
+    import importlib.util as importlib_util
+
+    real_find_spec = importlib_util.find_spec
+
+    def find_spec(name: str, package: str | None = None):  # type: ignore[no-untyped-def]
+        if name in ("demucs_mlx", "demucs"):
+            return None
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib_util, "find_spec", find_spec)

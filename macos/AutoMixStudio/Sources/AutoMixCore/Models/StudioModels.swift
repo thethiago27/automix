@@ -184,6 +184,7 @@ public enum StemMode: String, Codable, CaseIterable, Hashable, Sendable, Identif
     case vocal_duck_a
     case vocal_bridge_a
     case drum_swap
+    case vocal_mashup_a
 
     public var id: String { rawValue }
 }

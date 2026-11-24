@@ -787,6 +787,104 @@ def _apply_stem_transition_shaping(
     return a_out, b_out
 
 
+# Mashup (`vocal_mashup_a`): a voz de A por cima do instrumental de B. Base em
+# docs/research/2026-11-23-mashups-em-transicoes.md; o que não tem fonte é provisório e deve ser calibrado de ouvido.
+# Wierstorf et al. 2017: subir a voz separada em até 6 dB trouxe degradação pequena mas perceptível; 12 dB degradou
+# quase sempre. Por isso o ganho da voz não passa de ±6 dB.
+_MASHUP_VOCAL_GAIN_LIMIT_DB = 6.0
+_MASHUP_SWAP_RAMP_S = 0.03  # rampa da troca de grave e do fim da voz (provisório: só evita clique)
+
+
+def _vocal_mashup_gains(
+    beat_samples: np.ndarray,
+    n: int,
+    beats_per_bar: int,
+    sr: int,
+    voc_gain: float = 1.0,
+) -> dict[str, np.ndarray] | None:
+    """Ganhos por amostra do mashup, posicionados nas batidas (a rampa de andamento já está em `beat_samples`).
+
+    - 1º compasso: bateria e "other" de A saem e os de B entram (equal-power); o grave troca seco no
+      1º tempo do 2º compasso, para os dois baixos não soarem juntos;
+    - miolo: a voz de A (com ganho `voc_gain`) sobre bateria, baixo e "other" de B; a voz de B fica muda;
+    - último compasso: a voz de A sai e a de B volta, as duas chegando ao fim antes da emenda com o solo de B.
+
+    `beat_samples[k]` é a amostra da batida `k`, de 0 até o fim da virada. Devolve None quando não cabem
+    3 compassos (entrada, miolo e saída).
+    """
+    total_beats = len(beat_samples) - 1
+    bpb = int(beats_per_bar)
+    if bpb < 1 or total_beats < 3 * bpb or n < 64:
+        return None
+    s_entry = int(np.clip(beat_samples[bpb], 1, n - 2))
+    s_exit = int(np.clip(beat_samples[total_beats - bpb], s_entry + 1, n - 1))
+    ramp = max(1, min(int(round(_MASHUP_SWAP_RAMP_S * sr)), s_entry // 4, (n - s_exit) // 4))
+    idx = np.arange(n, dtype=np.float64)
+
+    def _rise(i0: int, i1: int) -> np.ndarray:
+        return np.clip((idx - i0) / float(max(1, i1 - i0)), 0.0, 1.0)
+
+    entry = _rise(0, s_entry)
+    bass_b = _rise(s_entry - ramp, s_entry)
+    exit_a = _rise(s_exit, n - ramp)
+    voc_a = (1.0 + (float(voc_gain) - 1.0) * entry) * np.cos(0.5 * np.pi * exit_a)
+    voc_a[idx >= n - ramp] = 0.0
+    gains = {
+        "inst_a": np.cos(0.5 * np.pi * entry),
+        "bass_a": 1.0 - bass_b,
+        "inst_b": np.sin(0.5 * np.pi * entry),
+        "bass_b": bass_b,
+        "voc_a": voc_a,
+        "voc_b": np.sin(0.5 * np.pi * _rise(s_exit, n - ramp)),
+    }
+    return {name: arr.astype(np.float32) for name, arr in gains.items()}
+
+
+def _apply_vocal_mashup_shaping(
+    seg_a: np.ndarray,
+    seg_b: np.ndarray,
+    sr: int,
+    beat_samples: np.ndarray,
+    beats_per_bar: int,
+    cache_dir: Path | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Mashup por stems: a voz de A sobre o instrumental de B, com a voz de B muda até o último compasso.
+
+    Devolve `(deck_a, deck_b, voz_a)`. A voz de A sai separada para o render somá-la depois do EQ e do
+    fader de A; senão a descida do fader de A a apagaria no meio da virada. Devolve None (o render cai
+    para `vocal_bridge_a`) quando a virada não tem 3 compassos ou quando algum stem veio do separador
+    DSP, que é só um filtro de banda no canal central e não uma separação de verdade.
+    """
+    n = min(seg_a.shape[1], seg_b.shape[1])
+    if _vocal_mashup_gains(beat_samples, n, beats_per_bar, sr) is None:
+        return None
+    stems_a = separate_stems(seg_a[:, :n], sr=sr, cache_dir=cache_dir)
+    stems_b = separate_stems(seg_b[:, :n], sr=sr, cache_dir=cache_dir)
+    if stems_a.backend == "dsp" or stems_b.backend == "dsp":
+        logger.warning("Mashup sem separação neural (Demucs); a virada usa a ponte vocal.")
+        return None
+
+    # Volume da voz. AutoMashUpper e Lee et al. 2015 igualam o loudness das camadas antes de somar. Aqui a camada
+    # nova é o instrumental de B, então a voz de A sobe ou desce o que o instrumental de B tem a mais ou a menos
+    # que o de A, e o equilíbrio voz/instrumental de A se mantém (inferência minha).
+    total_beats = len(beat_samples) - 1
+    s_entry = int(np.clip(beat_samples[beats_per_bar], 0, n))
+    s_exit = int(np.clip(beat_samples[total_beats - beats_per_bar], s_entry, n))
+    inst_a = (stems_a.drums + stems_a.bass + stems_a.other)[:, s_entry:s_exit]
+    inst_b = (stems_b.drums + stems_b.bass + stems_b.other)[:, s_entry:s_exit]
+    lufs_a, lufs_b = measure_lufs(inst_a, sr), measure_lufs(inst_b, sr)
+    gain_db = 0.0
+    if lufs_a > -70.0 and lufs_b > -70.0:
+        gain_db = float(np.clip(lufs_b - lufs_a, -_MASHUP_VOCAL_GAIN_LIMIT_DB, _MASHUP_VOCAL_GAIN_LIMIT_DB))
+
+    g = _vocal_mashup_gains(beat_samples, n, beats_per_bar, sr, voc_gain=10.0 ** (gain_db / 20.0))
+    assert g is not None
+    a_out = stems_a.mix(drums=g["inst_a"], bass=g["bass_a"], vocals=0.0, other=g["inst_a"])
+    b_out = stems_b.mix(drums=g["inst_b"], bass=g["bass_b"], vocals=g["voc_b"], other=g["inst_b"])
+    voc_a = (stems_a.vocals * g["voc_a"][None, :]).astype(np.float32)
+    return a_out, b_out, voc_a
+
+
 def _align_loop_slice_to_beat_duration(
     loop_slice: np.ndarray,
     sr: int,
@@ -1217,11 +1315,26 @@ def render_transition(
     a_sel = a_full[:, pad - warm : pad + n_ext]
     b_sel = b_full[:, pad - kick_shift - warm : pad - kick_shift + n_ext]
 
-    # 6. Modelagem por stems (quando ativado) — sobre o trecho útil; o aquecimento segue intacto
+    # 6. Modelagem por stems (quando ativado) — sobre o trecho útil; o aquecimento segue intacto.
+    # No mashup a voz de A volta separada (`mashup_vocal`) e entra na soma depois dos faders.
+    mashup_vocal: np.ndarray | None = None
     if spec.use_stems and spec.stem_mode != "none":
-        core_a, core_b = _apply_stem_transition_shaping(
-            a_sel[:, warm : warm + n], b_sel[:, warm : warm + n], sr, spec.stem_mode, stem_cache_dir,
-        )
+        seg_a, seg_b = a_sel[:, warm : warm + n], b_sel[:, warm : warm + n]
+        mashup = None
+        # Vinil e backspin param o deck A inteiro; a voz do mashup passa por fora dele e continuaria tocando
+        stops_deck_a = spec.fx_out is not None and spec.fx_out.kind in STOP_DECK_FX_KINDS
+        if spec.stem_mode == "vocal_mashup_a" and not stops_deck_a:
+            beat_samples = np.round(
+                np.asarray(ramp.time(np.arange(spec.beats + 1, dtype=np.float64))) * sr
+            ).astype(np.int64)
+            mashup = _apply_vocal_mashup_shaping(
+                seg_a, seg_b, sr, beat_samples, max(1, grid_a.beats_per_bar), stem_cache_dir,
+            )
+        if mashup is not None:
+            core_a, core_b, mashup_vocal = mashup
+        else:
+            mode = "vocal_bridge_a" if spec.stem_mode == "vocal_mashup_a" else spec.stem_mode
+            core_a, core_b = _apply_stem_transition_shaping(seg_a, seg_b, sr, mode, stem_cache_dir)
         a_sel = np.concatenate([a_sel[:, :warm], ensure_stereo(core_a)[:, :n], a_sel[:, warm + n :]], axis=1)
         b_sel = np.concatenate([b_sel[:, :warm], ensure_stereo(core_b)[:, :n], b_sel[:, warm + n :]], axis=1)
 
@@ -1277,6 +1390,8 @@ def render_transition(
     ga = _hold_curve(curves.sample_curve("gain_a", n), relock)[None, :]
     gb = _hold_curve(curves.sample_curve("gain_b", n), relock)[None, :]
     mixed = (a_flt * ga + b_flt * gb + post_fader_bus).astype(np.float32)
+    if mashup_vocal is not None:
+        mixed[:, : mashup_vocal.shape[1]] += mashup_vocal
 
     return RenderedTransition(
         from_id=spec.from_id,

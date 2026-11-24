@@ -59,7 +59,7 @@ from .storage import (
 )
 
 ProgressCallback = Callable[[str], None]
-StemMode = Literal["none", "vocal_duck_a", "vocal_bridge_a", "drum_swap"]
+StemMode = Literal["none", "vocal_duck_a", "vocal_bridge_a", "drum_swap", "vocal_mashup_a"]
 
 
 class EffectToolArg(pydantic.BaseModel):
@@ -123,6 +123,9 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
   - `vocal_duck_a`: atenua a voz de A mantendo o instrumental quando B entra com vocal.
   - `vocal_bridge_a`: carrega a frase vocal/melódica de A sobre a entrada instrumental de B.
   - `drum_swap`: troca percusiva limpa entre baterias de A e B preservando o groove.
+  - `vocal_mashup_a`: mashup. A voz de A segue sobre bateria, baixo e "other" de B; a voz de B fica muda até o
+    último compasso. Pede >= 16 batidas, voz ativa na janela de A e tons compatíveis. Só é mashup com Demucs;
+    sem ele o render usa `vocal_bridge_a`. As curvas ficam abertas, porque os stems fazem a virada.
   - `none`: desativado (`use_stems=False`).
 - **Estilos de transição (`TRANSITION_STYLES`)**: {", ".join(TRANSITION_STYLES)}.
   - Blends contínuos (melhor em compatibilidade harmônica >= 0.60): `bass_swap`, `eq_blend`, `filter_sweep`,

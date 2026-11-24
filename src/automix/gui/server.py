@@ -55,6 +55,7 @@ from ..ml import (
     append_reviewed_transitions,
     build_transition_context,
     evaluate_curves,
+    evaluate_transition_curves,
     load_reviewed_transitions,
     optimize_transition_ddsp,
     rule_style_for_window,
@@ -1804,6 +1805,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             curves = AutomationCurves.equal_power(33)
         elif req.template == "bass_swap":
             curves = AutomationCurves.bass_swap_template(33)
+        elif stem_mode == "vocal_mashup_a" and old.stem_mode != "vocal_mashup_a":
+            # No mashup os stems fazem a virada; com as curvas antigas o fader de B entraria devagar demais
+            curves = AutomationCurves.stem_mashup_template(33)
+        elif old.stem_mode == "vocal_mashup_a" and stem_mode != "vocal_mashup_a":
+            # As curvas abertas do mashup não fazem crossfade nenhum sem os stems do mashup
+            curves = AutomationCurves.equal_power(33)
         else:
             curves = old.curves or AutomationCurves.equal_power(33)
 
@@ -1891,18 +1898,35 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         kb = rec_b.analysis.key.transpose(tr_b.pitch_shift_semitones)
         hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
 
-        curves, ddsp_metrics = optimize_transition_ddsp(
-            rec_a.analysis.profile,
-            rec_b.analysis.profile,
-            cue_out_a=tr_a.cue_out,
-            cue_in_b=tr_b.cue_in,
-            n_beats=old.beats,
-            style=style,  # type: ignore[arg-type]
-            bpm_a=tr_a.bpm,
-            bpm_b=tr_b.bpm,
-            camelot_score=hm.score,
-            steps=req.steps,
-        )
+        if old.use_stems and old.stem_mode == "vocal_mashup_a":
+            # Mashup: os stems fazem a virada; otimizar os faders faria B entrar devagar sob a voz de A
+            curves = AutomationCurves.stem_mashup_template(33)
+            ddsp_metrics = evaluate_transition_curves(
+                rec_a.analysis.profile,
+                rec_b.analysis.profile,
+                cue_out_a=tr_a.cue_out,
+                cue_in_b=tr_b.cue_in,
+                n_beats=old.beats,
+                curves=curves,
+                style=style,  # type: ignore[arg-type]
+                bpm_a=tr_a.bpm,
+                bpm_b=tr_b.bpm,
+                camelot_score=hm.score,
+                stem_mode=old.stem_mode,
+            )
+        else:
+            curves, ddsp_metrics = optimize_transition_ddsp(
+                rec_a.analysis.profile,
+                rec_b.analysis.profile,
+                cue_out_a=tr_a.cue_out,
+                cue_in_b=tr_b.cue_in,
+                n_beats=old.beats,
+                style=style,  # type: ignore[arg-type]
+                bpm_a=tr_a.bpm,
+                bpm_b=tr_b.bpm,
+                camelot_score=hm.score,
+                steps=req.steps,
+            )
 
         full_metrics = _evaluate_transition_metrics(studio, plan, idx, curves, style, old.beats)
         full_metrics["ddsp_improvement_pct"] = round(float(ddsp_metrics["improvement_pct"]), 2)

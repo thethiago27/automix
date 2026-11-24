@@ -210,3 +210,33 @@ def optimize_transition_ddsp(
     best_terms["baseline_loss"] = base_total
     best_terms["improvement_pct"] = improvement_pct
     return best_curves, best_terms
+
+
+def evaluate_transition_curves(
+    profile_a: BeatSpectralProfile,
+    profile_b: BeatSpectralProfile,
+    cue_out_a: int,
+    cue_in_b: int,
+    n_beats: int,
+    curves: AutomationCurves,
+    style: TransitionStyle = "bass_swap",
+    bpm_a: float = 124.0,
+    bpm_b: float = 124.0,
+    camelot_score: float = 0.9,
+    loop_a: LoopSpec | None = None,
+    loop_b: LoopSpec | None = None,
+    stem_mode: str = "none",
+    b_scale: float = 1.0,
+) -> dict[str, float]:
+    """As métricas de `optimize_transition_ddsp` para curvas fixas, sem otimizar (ex.: o template do mashup)."""
+    ctx = build_transition_context(
+        profile_a, profile_b, cue_out_a, cue_in_b, n_beats,
+        bpm_a=bpm_a, bpm_b=bpm_b, camelot_score=camelot_score,
+        n_points=len(curves.u), device="cpu",
+        loop_a=loop_a, loop_b=loop_b, stem_mode=stem_mode, b_scale=b_scale,
+    )
+    terms = evaluate_curves(ctx, curves, style=style)
+    base_total = max(1e-6, evaluate_curves(ctx, AutomationCurves.equal_power(len(curves.u)), style=style)["total"])
+    terms["baseline_loss"] = base_total
+    terms["improvement_pct"] = 100.0 * (base_total - terms["total"]) / base_total
+    return terms

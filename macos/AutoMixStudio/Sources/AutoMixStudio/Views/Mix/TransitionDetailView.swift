@@ -938,7 +938,7 @@ public struct TransitionDetailView: View {
                         }
                     }
                 )) {
-                    ForEach([StemMode.none, .vocal_duck_a, .vocal_bridge_a, .drum_swap]) { mode in
+                    ForEach(StemMode.allCases) { mode in
                         Text(MusicMetadata.stemModeLabels[mode] ?? mode.rawValue).tag(mode)
                     }
                 }

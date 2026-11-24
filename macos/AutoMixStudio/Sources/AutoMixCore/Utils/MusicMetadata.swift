@@ -263,6 +263,7 @@ public enum MusicMetadata {
         .vocal_duck_a: "Abaixar a voz da música que sai",
         .vocal_bridge_a: "Ponte vocal",
         .drum_swap: "Trocar a bateria",
+        .vocal_mashup_a: "Mashup: voz da música que sai sobre a que entra",
     ]
 
     // MARK: - Efeitos DJ (FX Lab)

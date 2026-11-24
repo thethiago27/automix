@@ -36,7 +36,7 @@ from ..domain import (
     tiv_beatwise_similarity,
     tonnetz_distance,
 )
-from ..ml import infer_acoustic_style_target, optimize_transition_ddsp
+from ..ml import evaluate_transition_curves, infer_acoustic_style_target, optimize_transition_ddsp
 from ..planner.cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair
 from ..planner.sequencer import effective_bpm_distance
 from ..render import resolve_tempo_scale
@@ -50,7 +50,7 @@ from .audit import (
 from .models import MixAudit, ReviewChange
 
 VALID_RAMPS: tuple[str, ...] = ("constant", "linear", "s_curve")
-VALID_STEM_MODES: tuple[str, ...] = ("none", "vocal_duck_a", "vocal_bridge_a", "drum_swap")
+VALID_STEM_MODES: tuple[str, ...] = ("none", "vocal_duck_a", "vocal_bridge_a", "drum_swap", "vocal_mashup_a")
 
 
 def _demucs_available() -> bool:
@@ -192,23 +192,43 @@ class ReviewSession:
             b_scale = resolve_tempo_scale(ea.bpm, eb.bpm)
             if b_scale == 0.5 and (len(ana_b.profile) < 4 or eb.cue_in + 2 * tr.beats > len(ana_b.profile)):
                 b_scale = 1.0
-            curves, ddsp_m = optimize_transition_ddsp(
-                ana_a.profile,
-                ana_b.profile,
-                cue_out_a=ea.cue_out,
-                cue_in_b=eb.cue_in,
-                n_beats=tr.beats,
-                style=tr.style,
-                bpm_a=ea.bpm,
-                bpm_b=eb.bpm,
-                camelot_score=hm.score,
-                steps=steps or self.ddsp_steps,
-                should_cancel=self.should_cancel,
-                loop_a=tr.loop_a,
-                loop_b=tr.loop_b,
-                stem_mode=tr.stem_mode,
-                b_scale=b_scale,
-            )
+            if tr.use_stems and tr.stem_mode == "vocal_mashup_a":
+                # Mashup: os stems fazem a virada; as curvas abertas só são avaliadas, como no planner
+                curves = AutomationCurves.stem_mashup_template(33)
+                ddsp_m = evaluate_transition_curves(
+                    ana_a.profile,
+                    ana_b.profile,
+                    cue_out_a=ea.cue_out,
+                    cue_in_b=eb.cue_in,
+                    n_beats=tr.beats,
+                    curves=curves,
+                    style=tr.style,
+                    bpm_a=ea.bpm,
+                    bpm_b=eb.bpm,
+                    camelot_score=hm.score,
+                    loop_a=tr.loop_a,
+                    loop_b=tr.loop_b,
+                    stem_mode=tr.stem_mode,
+                    b_scale=b_scale,
+                )
+            else:
+                curves, ddsp_m = optimize_transition_ddsp(
+                    ana_a.profile,
+                    ana_b.profile,
+                    cue_out_a=ea.cue_out,
+                    cue_in_b=eb.cue_in,
+                    n_beats=tr.beats,
+                    style=tr.style,
+                    bpm_a=ea.bpm,
+                    bpm_b=eb.bpm,
+                    camelot_score=hm.score,
+                    steps=steps or self.ddsp_steps,
+                    should_cancel=self.should_cancel,
+                    loop_a=tr.loop_a,
+                    loop_b=tr.loop_b,
+                    stem_mode=tr.stem_mode,
+                    b_scale=b_scale,
+                )
             pa = ana_a.profile.slice_beats(ea.cue_out - tr.beats, ea.cue_out)
             pb = ana_b.profile.slice_beats(eb.cue_in, eb.cue_in + tr.beats)
             voc_ov = float(np.mean(pa.vocal_activity * pb.vocal_activity))

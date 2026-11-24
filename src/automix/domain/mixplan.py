@@ -346,6 +346,28 @@ class AutomationCurves:
             fx_b_wet=zeros,
         )
 
+    @classmethod
+    def stem_mashup_template(cls, n_points: int = 33) -> AutomationCurves:
+        """Curvas do mashup (`vocal_mashup_a`): EQ aberto e fader de B aberto, porque os stems fazem a virada.
+
+        O deck A só leva o instrumental de A, que os stems zeram no 1º compasso; a voz de A passa por fora
+        dos faders (`render_transition`). O fader de A desce na 2ª metade só para a cauda depois da virada
+        (que não passa pelos stems) não trazer A de volta.
+        """
+        u = np.linspace(0.0, 1.0, n_points)
+        gain_a = np.clip(2.0 * (1.0 - u), 0.0, 1.0)
+        ones = tuple(1.0 for _ in range(n_points))
+        zeros = tuple(0.0 for _ in range(n_points))
+        return cls(
+            u=tuple(float(x) for x in u),
+            gain_a=tuple(float(x) for x in gain_a),
+            gain_b=ones,
+            eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+            eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+            filter_a_knob=zeros, filter_b_knob=zeros,
+            fx_a_wet=zeros, fx_b_wet=zeros,
+        )
+
     def sample_curve(self, name: str, n_samples: int) -> np.ndarray:
         """Interpola suavemente a curva `name` para `n_samples` amostras."""
         u_grid = np.asarray(self.u, dtype=np.float64)
@@ -447,7 +469,7 @@ class TransitionSpec:
     beats: int
     tempo_ramp: RampCurve = "s_curve"
     use_stems: bool = False
-    stem_mode: Literal["none", "vocal_duck_a", "vocal_bridge_a", "drum_swap"] = "none"
+    stem_mode: Literal["none", "vocal_duck_a", "vocal_bridge_a", "drum_swap", "vocal_mashup_a"] = "none"
     fx_out: EffectSpec | None = None
     fx_in: EffectSpec | None = None
     loop_a: LoopSpec | None = None

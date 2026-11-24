@@ -8,7 +8,7 @@ from .ddsp_mixer import (
     decode_mixer_params,
 )
 from .losses import LossWeights, PsychoacousticMixLoss, style_weight_table, weights_for_style
-from .optimizer import evaluate_curves, optimize_transition_ddsp
+from .optimizer import evaluate_curves, evaluate_transition_curves, optimize_transition_ddsp
 from .policy_net import TransitionPolicyNet
 from .review_dataset import (
     ReviewedTransition,
@@ -43,6 +43,7 @@ __all__ = [
     "clopper_pearson",
     "decode_mixer_params",
     "evaluate_curves",
+    "evaluate_transition_curves",
     "infer_acoustic_style_target",
     "load_reviewed_transitions",
     "optimize_transition_ddsp",

@@ -12,6 +12,7 @@ import numpy as np
 from ..analysis import strong_weak_beat_alignment_score
 from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import (
+    AutomationCurves,
     BeatCut,
     CreativityLevel,
     EffectSpec,
@@ -32,6 +33,7 @@ from ..domain import (
 from ..ml import (
     TransitionPolicyNet,
     build_transition_context,
+    evaluate_transition_curves,
     infer_acoustic_style_target,
     optimize_transition_ddsp,
 )
@@ -45,6 +47,7 @@ from .cue_selector import (
     select_cue_pair,
     select_internal_cuts,
 )
+from .mashup import check_mashup
 from .sequencer import effective_bpm_distance, sequence_tracks
 
 _STYLE_ROTATION_POOL: tuple[TransitionStyle, ...] = (
@@ -329,6 +332,7 @@ class AutoMixPlanner:
         recent_styles: list[TransitionStyle] = []
         min_sustain_until_a: int | None = None
         stems_available = self.opt.use_stems or _demucs_available()
+        neural_stems = _demucs_available()
 
         for i in range(n - 1):
             raise_if_cancelled(should_cancel)
@@ -612,24 +616,61 @@ class AutoMixPlanner:
                     use_stems = True
                     stem_mode = "drum_swap"
 
-            # Otimização DDSP com contexto real pós-loop, stems e b_scale
-            curves, ddsp_metrics = optimize_transition_ddsp(
-                a.profile, b.profile,
-                cue_out_a=cue_outs[i],
-                cue_in_b=cue_ins[i + 1],
-                n_beats=n_beats,
+            # Mashup: a voz de A sobre o instrumental de B, quando a virada escolhida já serve (planner/mashup.py)
+            mashup = check_mashup(
+                a, b, cue_outs[i], cue_ins[i + 1], n_beats,
                 style=style,
-                bpm_a=a.bpm,
-                bpm_b=b.bpm,
+                pitch_a=pitch_shifts[i],
+                pitch_b=pitch_shifts[i + 1],
                 camelot_score=hm.score,
-                steps=self.opt.ddsp_steps,
-                init_curves=init_curves,
-                should_cancel=should_cancel,
-                loop_a=loop_a,
-                loop_b=loop_b,
-                stem_mode=stem_mode,
                 b_scale=b_scale,
+                has_loops=loop_a is not None or loop_b is not None,
+                creativity=self.opt.creativity,
+                neural_stems=neural_stems,
             )
+            if mashup.ok:
+                style = "stem_vocal_bridge"
+                recent_styles[-1] = style
+                fx_out = None
+                fx_in = None
+                use_stems = True
+                stem_mode = "vocal_mashup_a"
+
+            if stem_mode == "vocal_mashup_a":
+                # Os stems fazem a virada; as curvas ficam abertas e só são avaliadas, não otimizadas
+                curves = AutomationCurves.stem_mashup_template(33)
+                ddsp_metrics = evaluate_transition_curves(
+                    a.profile, b.profile,
+                    cue_out_a=cue_outs[i],
+                    cue_in_b=cue_ins[i + 1],
+                    n_beats=n_beats,
+                    curves=curves,
+                    style=style,
+                    bpm_a=a.bpm,
+                    bpm_b=b.bpm,
+                    camelot_score=hm.score,
+                    stem_mode=stem_mode,
+                    b_scale=b_scale,
+                )
+            else:
+                # Otimização DDSP com contexto real pós-loop, stems e b_scale
+                curves, ddsp_metrics = optimize_transition_ddsp(
+                    a.profile, b.profile,
+                    cue_out_a=cue_outs[i],
+                    cue_in_b=cue_ins[i + 1],
+                    n_beats=n_beats,
+                    style=style,
+                    bpm_a=a.bpm,
+                    bpm_b=b.bpm,
+                    camelot_score=hm.score,
+                    steps=self.opt.ddsp_steps,
+                    init_curves=init_curves,
+                    should_cancel=should_cancel,
+                    loop_a=loop_a,
+                    loop_b=loop_b,
+                    stem_mode=stem_mode,
+                    b_scale=b_scale,
+                )
 
             # Escolha da rampa de andamento
             bpm_diff = effective_bpm_distance(a.bpm, b.bpm)
@@ -662,10 +703,22 @@ class AutoMixPlanner:
                     # 1.0 = estilo escolhido pela TransitionPolicyNet; 0.0 = regra fixa.
                     "style_from_model": 1.0 if self._policy_net is not None else 0.0,
                     **_apple_window_metrics(a, b, win_a, win_b),
+                    **(
+                        {
+                            "mashup_vocal_a": mashup.vocal_a,
+                            "mashup_vocal_b": mashup.vocal_b,
+                            "mashup_tiv": mashup.tiv,
+                            "mashup_level_gap_db": mashup.level_gap_db,
+                        }
+                        if mashup.ok
+                        else {}
+                    ),
                 },
             ))
 
             extra_tags: list[str] = []
+            if stem_mode == "vocal_mashup_a":
+                extra_tags.append("Mashup: voz de A sobre B")
             if loop_a:
                 extra_tags.append(f"Loop-Out {loop_a.length_beats:g}b")
             if loop_b:

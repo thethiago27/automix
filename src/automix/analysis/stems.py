@@ -13,7 +13,7 @@ import hashlib
 import importlib.util
 import logging
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,12 +34,17 @@ _DEMUCS_TORCH_MODELS: dict[str, Any] = {}
 
 @dataclass(frozen=True)
 class Stems:
-    """Quatro stems estéreo `(2, N)` float32 perfeitamente sincronizados."""
+    """Quatro stems estéreo `(2, N)` float32 perfeitamente sincronizados.
+
+    `backend` diz quem separou: `dsp` não é uma separação de verdade (a "voz" é o canal central na faixa
+    de formantes), então a análise de voz não a trata como stem.
+    """
 
     drums: np.ndarray
     bass: np.ndarray
     vocals: np.ndarray
     other: np.ndarray
+    backend: ResolvedStemBackend = "dsp"
 
     def mix(
         self,
@@ -140,12 +145,30 @@ def _try_demucs_mlx(audio: np.ndarray, sr: int) -> Stems | None:
         return None
     try:  # pragma: no cover
         sep = _get_demucs_mlx_separator()
-        _, stems_dict = sep.separate_array(audio, sr=sr)
+        if hasattr(sep, "separate_array"):  # demucs-mlx antigo: reamostra sozinho
+            _, stems_dict = sep.separate_array(audio, sr=sr)
+        else:
+            # demucs-mlx >= 1.6 só tem `separate_tensor`, que espera o áudio já na taxa do modelo (44,1 kHz)
+            model_sr = int(sep.samplerate)
+            x = np.ascontiguousarray(ensure_stereo(audio), dtype=np.float32)
+            if sr != model_sr:
+                x = signal.resample_poly(x, model_sr, sr, axis=1).astype(np.float32)
+            _, stems_dict = sep.separate_tensor(x)
+            n = audio.shape[-1]
+            stems_dict = {
+                k: (
+                    signal.resample_poly(np.asarray(v, dtype=np.float32), sr, model_sr, axis=1)
+                    if sr != model_sr
+                    else np.asarray(v, dtype=np.float32)
+                )[:, :n]
+                for k, v in stems_dict.items()
+            }
         return Stems(
             drums=ensure_stereo(stems_dict["drums"]),
             bass=ensure_stereo(stems_dict["bass"]),
             vocals=ensure_stereo(stems_dict["vocals"]),
             other=ensure_stereo(stems_dict["other"]),
+            backend="demucs-mlx",
         )
     except Exception as exc:  # pragma: no cover
         logger.warning("demucs-mlx falhou (%s); tentando fallback.", exc)
@@ -171,6 +194,7 @@ def _try_demucs_torch(audio: np.ndarray, sr: int) -> Stems | None:
             bass=by_name["bass"],
             vocals=by_name["vocals"],
             other=by_name["other"],
+            backend="demucs",
         )
     except Exception as exc:  # pragma: no cover
         logger.warning("demucs torch falhou (%s); usando separador DSP.", exc)
@@ -209,7 +233,7 @@ def _cache_file_for(cache_dir: str | Path, audio: np.ndarray, sr: int, backend: 
     return Path(cache_dir) / f"stems_{backend}_{key}.npz"
 
 
-def _load_cached_stems(path: Path) -> Stems | None:
+def _load_cached_stems(path: Path, backend: ResolvedStemBackend) -> Stems | None:
     if not path.exists():
         return None
     with np.load(path) as data:
@@ -218,6 +242,7 @@ def _load_cached_stems(path: Path) -> Stems | None:
             bass=data["bass"].copy(),
             vocals=data["vocals"].copy(),
             other=data["other"].copy(),
+            backend=backend,
         )
 
 
@@ -232,7 +257,7 @@ def separate_stems(
     preferred = _resolve_backend(backend)
 
     if cache_dir is not None:
-        cached = _load_cached_stems(_cache_file_for(cache_dir, x, sr, preferred))
+        cached = _load_cached_stems(_cache_file_for(cache_dir, x, sr, preferred), preferred)
         if cached is not None:
             return cached
 
@@ -250,10 +275,12 @@ def separate_stems(
     if stems is None:
         actual_backend = "dsp"
         if cache_dir is not None and preferred != "dsp":
-            cached_dsp = _load_cached_stems(_cache_file_for(cache_dir, x, sr, "dsp"))
+            cached_dsp = _load_cached_stems(_cache_file_for(cache_dir, x, sr, "dsp"), "dsp")
             if cached_dsp is not None:
                 return cached_dsp
         stems = separate_stems_dsp(x, sr)
+    if stems.backend != actual_backend:
+        stems = replace(stems, backend=actual_backend)
 
     if cache_dir is not None:
         cache_path = _cache_file_for(cache_dir, x, sr, actual_backend)

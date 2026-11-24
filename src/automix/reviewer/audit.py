@@ -607,7 +607,7 @@ def audit_mix_plan(
                 suggestion="Refinar com estilo 'bass_swap' ou re-otimização DDSP.",
             ))
 
-        has_vocal_stems = tr.use_stems and tr.stem_mode in ("vocal_duck_a", "vocal_bridge_a")
+        has_vocal_stems = tr.use_stems and tr.stem_mode in ("vocal_duck_a", "vocal_bridge_a", "vocal_mashup_a")
         # Um Loop-Out instrumental em Deck A evita choque vocal na saída de A!
         has_clean_loop_a = False
         if tr.loop_a is not None and ana_a is not None:
@@ -1099,6 +1099,11 @@ def check_post_render_failures(
         elif tr.use_stems and tr.stem_mode == "vocal_bridge_a":
             vb = np.where(u_beats < 0.78, vb * 0.20, vb)
             va = np.where(u_beats >= 0.65, va * 0.15, va)
+        elif tr.use_stems and tr.stem_mode == "vocal_mashup_a":
+            # A voz de A passa por fora dos faders e sai no último compasso, quando a de B volta (render)
+            beat_idx = np.arange(tr.beats, dtype=np.float64)
+            va = pa.vocal_activity.astype(np.float64) * np.clip((tr.beats - beat_idx) / 4.0, 0.0, 1.0)
+            vb = vb * np.clip((beat_idx - (tr.beats - 4.0)) / 4.0, 0.0, 1.0)
         avg_bpm = 0.5 * (ea.bpm + eb.bpm)
         beat_sec = (
             (tr_core.shape[1] / float(eff_sr)) / float(max(1, tr.beats))

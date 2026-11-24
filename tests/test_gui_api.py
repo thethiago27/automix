@@ -131,6 +131,19 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert sv_data["use_stems"] is True
     assert sv_data["stem_mode"] in ("vocal_bridge_a", "vocal_duck_a")
 
+    # Mashup pela interface: as curvas viram as abertas do mashup e, ao sair dele, voltam ao equal-power
+    upd_tr_mash = client.put("/api/plan/transitions/0", json={"stem_mode": "vocal_mashup_a"})
+    assert upd_tr_mash.status_code == 200
+    mash = upd_tr_mash.json()["plan"]["transitions"][0]
+    assert (mash["use_stems"], mash["stem_mode"]) == (True, "vocal_mashup_a")
+    assert all(g == 1.0 for g in mash["curves"]["gain_b"])
+    opt_mash = client.post("/api/plan/transitions/0/optimize", json={"steps": 20})
+    assert opt_mash.status_code == 200
+    assert all(g == 1.0 for g in opt_mash.json()["plan"]["transitions"][0]["curves"]["gain_b"])
+    upd_tr_back = client.put("/api/plan/transitions/0", json={"stem_mode": "vocal_bridge_a"})
+    assert upd_tr_back.status_code == 200
+    assert upd_tr_back.json()["plan"]["transitions"][0]["curves"]["gain_b"][0] == 0.0
+
     # Restaura filter_sweep para seguir o fluxo
     upd_tr3 = client.put(
         "/api/plan/transitions/0",

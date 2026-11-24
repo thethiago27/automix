@@ -387,6 +387,15 @@ def test_deterministic_audit_detects_flaws_and_session_fixes_them() -> None:
     assert session.plan.transitions[0].style == "loop_out_blend"
     assert session.plan.transitions[0].loop_a is not None
 
+    # Mashup: a sessão não reotimiza as curvas (os stems fazem a virada), usa as abertas do mashup
+    r_mash = session.update_transition(1, stem_mode="vocal_mashup_a", reason="Testar mashup na transição 1")
+    assert r_mash["ok"] is True
+    tr_mash = session.plan.transitions[1]
+    assert (tr_mash.use_stems, tr_mash.stem_mode) == (True, "vocal_mashup_a")
+    assert tr_mash.curves == AutomationCurves.stem_mashup_template(33)
+    assert session.revert_last_change()["ok"] is True
+    assert session.plan.transitions[1].stem_mode != "vocal_mashup_a"
+
     r_back = session.update_transition(
         1, style="backspin_cut", beats=8, reason="Testar backspin_cut com fx_out automático",
     )
