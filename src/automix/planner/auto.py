@@ -37,6 +37,7 @@ from ..ml import (
     infer_acoustic_style_target,
     optimize_transition_ddsp,
 )
+from ..ml.style_learner import StylePreferenceModel, transition_features
 from ..render import resolve_tempo_scale
 from .cue_selector import (
     DROP_ARCHETYPES,
@@ -84,8 +85,11 @@ class PlanOptions:
     allow_loops: bool = True
     allow_cuts: bool = True
     ddsp_steps: int = 120
-    model_path: str | Path | None = None
+    model_path: str | Path | None = None  # rede treinada pela CLI (`automix train`); o app usa `style_model`
     base_dir: Path | None = None
+    # Modelo embutido (`ml.style_learner`): parte do estilo da regra e só troca onde o usuário já mostrou
+    # preferir outro. Vazio ou None = regra fixa, exatamente como sem modelo.
+    style_model: StylePreferenceModel | None = None
 
 
 def _rel_path(path: str, base_dir: Path | None) -> str:
@@ -330,6 +334,7 @@ class AutoMixPlanner:
         cue_outs[-1] = max(cue_ins[-1] + 8, len(ordered[-1].profile) - 1)
 
         recent_styles: list[TransitionStyle] = []
+        learned_count = 0  # transições em que o modelo embutido trocou o estilo da regra
         min_sustain_until_a: int | None = None
         stems_available = self.opt.use_stems or _demucs_available()
         neural_stems = _demucs_available()
@@ -423,6 +428,7 @@ class AutoMixPlanner:
             # Predição do estilo de transição (Rede Neural se disponível, senão modelo acústico)
             init_curves = None
             policy_probs: dict[TransitionStyle, float] = {}
+            style_learned = False
             if self._policy_net is not None:
                 ctx = build_transition_context(
                     a.profile, b.profile, cue_outs[i], cue_ins[i + 1], n_beats,
@@ -444,6 +450,18 @@ class AutoMixPlanner:
                     has_stems=stems_available,
                     tiv_similarity=tiv_sim,
                 )
+                # Modelo embutido: a decisão da regra acima vem primeiro; só muda onde o usuário já preferiu outro
+                style_model = self.opt.style_model
+                if style_model is not None and not style_model.is_empty:
+                    z, _ = transition_features(
+                        a, b, cue_outs[i], cue_ins[i + 1], n_beats, bpm_a=a.bpm, bpm_b=b.bpm,
+                        shift_a=pitch_shifts[i], shift_b=pitch_shifts[i + 1],
+                    )
+                    learned = style_model.decide(z, style)
+                    if learned != style:
+                        style = learned
+                        style_learned = True
+                        learned_count += 1
 
             # Variedade estilística (executa COM ou SEM PolicyNet, evitando 3 idênticos seguidos fora de `subtle`)
             if (
@@ -700,8 +718,9 @@ class AutoMixPlanner:
                     "ddsp_loss": ddsp_metrics["total"],
                     "ddsp_bass_clash": ddsp_metrics["bass_clash"],
                     "ddsp_improvement_pct": ddsp_metrics["improvement_pct"],
-                    # 1.0 = estilo escolhido pela TransitionPolicyNet; 0.0 = regra fixa.
-                    "style_from_model": 1.0 if self._policy_net is not None else 0.0,
+                    # 1.0 = estilo escolhido por um modelo (TransitionPolicyNet da CLI ou o embutido, que trocou a
+                    # regra aqui pelo que o usuário preferiu); 0.0 = regra fixa.
+                    "style_from_model": 1.0 if (self._policy_net is not None or style_learned) else 0.0,
                     **_apple_window_metrics(a, b, win_a, win_b),
                     **(
                         {
@@ -731,6 +750,12 @@ class AutoMixPlanner:
                 f"{eff_key_a.camelot}->{b.key_at_range(*win_b).transpose(pitch_shifts[i + 1]).camelot} "
                 f"[{hm.relation}], "
                 f"DDSP {ddsp_metrics['improvement_pct']:+.1f}% vs equal-power)."
+            )
+
+        if learned_count:
+            notes.append(
+                f"Modelo embutido: {learned_count} transição(ões) com o estilo que você preferiu em votos, "
+                "trocas à mão ou revisões anteriores."
             )
 
         # Constrói TrackEntry com cortes internos, loops criativos e efeitos solo

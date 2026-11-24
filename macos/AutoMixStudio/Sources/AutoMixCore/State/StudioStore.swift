@@ -58,10 +58,9 @@ public final class StudioStore {
     public private(set) var lastRender: RenderResultData?
     public private(set) var lastReview: ReviewReportData?
     public private(set) var pendingReview: PendingReviewData?
-    public private(set) var listening: ListeningSummary?
+    /// O que o modelo de estilo embutido já aprendeu com você (votos, trocas à mão, revisões).
+    public private(set) var learning: LearningSummary?
     public private(set) var audit: MixAuditData?
-    public private(set) var models: [ModelInfo] = []
-    public var activeModelPath: String?
 
     // MARK: - Seleção & Cache
 
@@ -90,12 +89,9 @@ public final class StudioStore {
     public private(set) var waveformCache: [String: TrackWaveformData] = [:]
     public private(set) var camelotMatrixData: CamelotMatrixData?
 
-    // MARK: - Tarefas, Treino, FX & UI
+    // MARK: - Tarefas, FX & UI
 
     public private(set) var activeJob: JobStatus?
-    public private(set) var trainHistory: [TrainEpochPoint] = []
-    public private(set) var lastTrain: TrainReportData?
-    public private(set) var trainingData: TrainingDataSummary = TrainingDataSummary()
     public private(set) var fxPreview: FxPreviewData?
     public private(set) var toasts: [ToastItem] = []
 
@@ -160,10 +156,6 @@ public final class StudioStore {
 
     public var isBusy: Bool {
         activeJob?.isActive == true
-    }
-
-    public var isTraining: Bool {
-        isBusy && activeJob?.kind == "train"
     }
 
     public var isRendering: Bool {
@@ -260,13 +252,10 @@ public final class StudioStore {
         lastRender = snap.lastRender
         lastReview = snap.lastReview
         pendingReview = snap.pendingReview
-        listening = snap.listeningTests
+        if let snapLearning = snap.learning {
+            learning = snapLearning
+        }
         fxPreview = snap.fxPreview
-        models = snap.models
-        activeModelPath = snap.activeModelPath
-        trainHistory = snap.trainHistory
-        lastTrain = snap.lastTrain
-        trainingData = snap.trainingData
 
         let ui = snap.uiState
         if restoreUi {
@@ -409,17 +398,10 @@ public final class StudioStore {
     public func updateProject(
         projectId: String,
         name: String? = nil,
-        description: String? = nil,
-        activeModelPath: String? = nil,
-        clearActiveModel: Bool = false
+        description: String? = nil
     ) async -> Bool {
         do {
-            let payload = UpdateProjectPayload(
-                name: name,
-                description: description,
-                activeModelPath: activeModelPath,
-                clearActiveModel: clearActiveModel ? true : nil
-            )
+            let payload = UpdateProjectPayload(name: name, description: description)
             let res = try await api.updateProject(projectId, payload: payload)
             projects = res.projects
             if res.project.id == project?.id {
@@ -479,20 +461,6 @@ public final class StudioStore {
     public func dismissMissingFiles() async {
         missingFiles = []
         _ = try? await api.dismissMissingFiles()
-    }
-
-    public func selectActiveModel(_ modelPath: String?) async {
-        activeModelPath = modelPath
-        if let projectId = project?.id {
-            let payload = UpdateProjectPayload(
-                activeModelPath: modelPath,
-                clearActiveModel: modelPath == nil ? true : nil
-            )
-            if let _ = try? await api.updateProject(projectId, payload: payload) {
-                await refreshState()
-            }
-        }
-        pushToast(modelPath != nil ? "Modelo treinado ativado para este projeto" : "Voltando ao modelo padrão")
     }
 
     // MARK: - Biblioteca & Importação
@@ -665,6 +633,7 @@ public final class StudioStore {
     }
 
     public func playAbClip(slot: AbVoteChoice, clip: AbTestClip, transitionIndex idx: Int) {
+        guard slot == .a || slot == .b else { return }
         let tr = plan?.transitions.indices.contains(idx) == true ? plan?.transitions[idx] : nil
         let label = slot == .a ? "A" : "B"
         let url = api.resolveURL(clip.audioUrl)?.absoluteString ?? clip.audioUrl
@@ -894,9 +863,9 @@ public final class StudioStore {
         }
     }
 
-    public func startAbTest(_ idx: Int) async -> AbTestData? {
+    public func startAbTest(_ idx: Int, excludeStyles: [String] = []) async -> AbTestData? {
         do {
-            let res = try await api.startAbTest(idx)
+            let res = try await api.startAbTest(idx, excludeStyles: excludeStyles)
             var result: AbTestData?
             await pollJob(res.jobId) { doneJob in
                 result = doneJob.result?.decode(AbTestData.self)
@@ -908,14 +877,40 @@ public final class StudioStore {
         }
     }
 
-    public func voteAbTest(_ testId: String, choice: AbVoteChoice) async -> AbVoteResult? {
+    public func voteAbTest(
+        _ testId: String,
+        choice: AbVoteChoice,
+        preferredStyle: String? = nil,
+        askPreferred: Bool = false
+    ) async -> AbVoteResult? {
         do {
-            let res = try await api.voteAbTest(testId, choice: choice)
-            listening = res.listeningTests
+            let res = try await api.voteAbTest(
+                testId, choice: choice, preferredStyle: preferredStyle, askPreferred: askPreferred
+            )
+            if let updated = res.learning {
+                learning = updated
+            }
             return res
         } catch {
             pushToast(error.localizedDescription, kind: .err)
             return nil
+        }
+    }
+
+    /// Atualiza o resumo do modelo embutido (no primeiro uso o servidor faz o ajuste com o que já foi gravado).
+    public func refreshLearning() async {
+        if let summary = try? await api.learning() {
+            learning = summary
+        }
+    }
+
+    /// "Recomeçar do zero": o modelo volta a ser a regra fixa. Nada é apagado no disco.
+    public func resetLearning() async {
+        do {
+            learning = try await api.resetLearning()
+            pushToast("O AutoMix voltou a escolher os estilos pela regra fixa.")
+        } catch {
+            pushToast(error.localizedDescription, kind: .err)
         }
     }
 
@@ -1080,29 +1075,6 @@ public final class StudioStore {
         }
     }
 
-    public func startTraining(_ payload: TrainRequestPayload) async {
-        do {
-            trainHistory = []
-            let res = try await api.startTraining(payload)
-            await pollJob(res.jobId) { [weak self] doneJob in
-                guard let self else { return }
-                if let ckpt = doneJob.result?.objectValue?["checkpoint_path"]?.stringValue {
-                    self.activeModelPath = ckpt
-                    if let projectId = self.project?.id {
-                        Task {
-                            _ = try? await self.api.updateProject(
-                                projectId,
-                                payload: UpdateProjectPayload(activeModelPath: ckpt)
-                            )
-                        }
-                    }
-                }
-            }
-        } catch {
-            pushToast(error.localizedDescription, kind: .err)
-        }
-    }
-
     // MARK: - Polling & Cancelamento de Tarefas
 
     public func startTrackingJob(_ jobId: String, onDone: (@MainActor (JobStatus) -> Void)? = nil) {
@@ -1117,10 +1089,6 @@ public final class StudioStore {
             let finalJob = try await api.pollJob(jobId) { [weak self] job in
                 guard let self else { return }
                 self.activeJob = job
-                if job.kind == "train", let histVal = job.extra["history"],
-                   let decodedHist = histVal.decode([TrainEpochPoint].self) {
-                    self.trainHistory = decodedHist
-                }
             }
 
             switch finalJob.status {

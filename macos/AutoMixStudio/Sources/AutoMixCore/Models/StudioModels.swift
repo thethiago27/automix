@@ -9,7 +9,6 @@ public enum StudioTab: String, Codable, CaseIterable, Hashable, Sendable, Identi
     case console
     case camelot
     case fxlab
-    case trainer
     case yaml
 
     public var id: String { rawValue }
@@ -18,7 +17,7 @@ public enum StudioTab: String, Codable, CaseIterable, Hashable, Sendable, Identi
         switch self {
         case .library, .mix, .export:
             return true
-        case .console, .camelot, .fxlab, .trainer, .yaml:
+        case .console, .camelot, .fxlab, .yaml:
             return false
         }
     }
@@ -29,7 +28,7 @@ public enum StudioTab: String, Codable, CaseIterable, Hashable, Sendable, Identi
             return direct
         }
         switch value {
-        case "studio", "transitions":
+        case "studio", "transitions", "trainer":
             return .mix
         default:
             return nil
@@ -1481,105 +1480,108 @@ public struct FxPreviewData: Codable, Hashable, Sendable {
     }
 }
 
-public struct ModelInfo: Codable, Hashable, Sendable, Identifiable {
-    public var name: String
-    public var path: String
-    public var sizeKb: Double
-    public var modified: Double
+// MARK: - Modelo de estilo embutido (aprende com você, sem treino manual)
 
-    public var id: String { path }
-
-    private enum CodingKeys: String, CodingKey {
-        case name
-        case path
-        case sizeKb = "size_kb"
-        case modified
-    }
-}
-
-public struct TrainEpochPoint: Codable, Hashable, Sendable, Identifiable {
-    public var epoch: Int
-    public var loss: Double
-    public var accuracy: Double
-
-    public var id: Int { epoch }
-
-    public init(epoch: Int, loss: Double, accuracy: Double) {
-        self.epoch = epoch
-        self.loss = loss
-        self.accuracy = accuracy
-    }
-}
-
-public struct TrainingDataSummary: Codable, Hashable, Sendable {
-    public var reviewedTransitions: Int
-    public var styleChanged: Int
-    public var flagForced: Int?
-    public var freeChanges: Int?
-    public var unknownOrigin: Int?
+/// Uma comparação aprendida: `winner` soou melhor que `loser` numa virada.
+public struct LearnedComparison: Codable, Hashable, Sendable {
+    public var winner: TransitionStyle
+    public var loser: TransitionStyle
+    public var winnerTitle: String
+    public var loserTitle: String
+    /// "ab_vote" | "manual_edit" | "ai_review"
+    public var source: String?
 
     private enum CodingKeys: String, CodingKey {
-        case reviewedTransitions = "reviewed_transitions"
-        case styleChanged = "style_changed"
-        case flagForced = "flag_forced"
-        case freeChanges = "free_changes"
-        case unknownOrigin = "unknown_origin"
+        case winner
+        case loser
+        case winnerTitle = "winner_title"
+        case loserTitle = "loser_title"
+        case source
     }
 
-    public init(
-        reviewedTransitions: Int = 0,
-        styleChanged: Int = 0,
-        flagForced: Int? = nil,
-        freeChanges: Int? = nil,
-        unknownOrigin: Int? = nil
-    ) {
-        self.reviewedTransitions = reviewedTransitions
-        self.styleChanged = styleChanged
-        self.flagForced = flagForced
-        self.freeChanges = freeChanges
-        self.unknownOrigin = unknownOrigin
+    public init(winner: TransitionStyle, loser: TransitionStyle, winnerTitle: String, loserTitle: String, source: String? = nil) {
+        self.winner = winner
+        self.loser = loser
+        self.winnerTitle = winnerTitle
+        self.loserTitle = loserTitle
+        self.source = source
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        reviewedTransitions = try c.decodeIfPresent(Int.self, forKey: .reviewedTransitions) ?? 0
-        styleChanged = try c.decodeIfPresent(Int.self, forKey: .styleChanged) ?? 0
-        flagForced = try c.decodeIfPresent(Int.self, forKey: .flagForced)
-        freeChanges = try c.decodeIfPresent(Int.self, forKey: .freeChanges)
-        unknownOrigin = try c.decodeIfPresent(Int.self, forKey: .unknownOrigin)
+        let rawWinner = try c.decode(String.self, forKey: .winner)
+        let rawLoser = try c.decode(String.self, forKey: .loser)
+        winner = TransitionStyle(rawValue: rawWinner) ?? .bass_swap
+        loser = TransitionStyle(rawValue: rawLoser) ?? .bass_swap
+        winnerTitle = try c.decodeIfPresent(String.self, forKey: .winnerTitle) ?? rawWinner
+        loserTitle = try c.decodeIfPresent(String.self, forKey: .loserTitle) ?? rawLoser
+        source = try c.decodeIfPresent(String.self, forKey: .source)
     }
 }
 
-public struct ListeningScore: Codable, Hashable, Sendable {
-    public var total: Int
-    public var netWins: Int
-    public var ruleWins: Int
-    public var ties: Int
+/// O que o modelo embutido aprendeu até agora (`/api/learning`, `learning` em `/api/state`).
+public struct LearningSummary: Codable, Hashable, Sendable {
+    public var fitted: Bool
+    public var preferences: Int
+    /// Votos A/B que ensinaram algo (com vencedor, ou com o estilo escolhido em "Nenhuma").
+    public var votes: Int
+    /// Todos os votos desde o último recomeço, inclusive empates.
+    public var votesTotal: Int
+    /// Trocas de estilo feitas à mão que chegaram até a exportação.
+    public var edits: Int
+    /// Revisões por IA que trocaram o estilo (fora as forçadas pela conferência).
+    public var reviews: Int
+    public var skipped: Int
+    public var resetAt: Double?
+    public var recent: [LearnedComparison]
+
+    public var isEmpty: Bool { preferences == 0 }
 
     private enum CodingKeys: String, CodingKey {
-        case total
-        case netWins = "net_wins"
-        case ruleWins = "rule_wins"
-        case ties
+        case fitted
+        case preferences
+        case votes
+        case votesTotal = "votes_total"
+        case edits
+        case reviews
+        case skipped
+        case resetAt = "reset_at"
+        case recent
     }
 
-    public init(total: Int = 0, netWins: Int = 0, ruleWins: Int = 0, ties: Int = 0) {
-        self.total = total
-        self.netWins = netWins
-        self.ruleWins = ruleWins
-        self.ties = ties
+    public init(
+        fitted: Bool = false,
+        preferences: Int = 0,
+        votes: Int = 0,
+        votesTotal: Int = 0,
+        edits: Int = 0,
+        reviews: Int = 0,
+        skipped: Int = 0,
+        resetAt: Double? = nil,
+        recent: [LearnedComparison] = []
+    ) {
+        self.fitted = fitted
+        self.preferences = preferences
+        self.votes = votes
+        self.votesTotal = votesTotal
+        self.edits = edits
+        self.reviews = reviews
+        self.skipped = skipped
+        self.resetAt = resetAt
+        self.recent = recent
     }
-}
 
-public struct ListeningSummary: Codable, Hashable, Sendable {
-    public var all: ListeningScore
-    public var modelPath: String?
-    public var model: ListeningScore?
-
-    private enum CodingKeys: String, CodingKey {
-        case all
-        case modelPath = "model_path"
-        case model
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fitted = try c.decodeIfPresent(Bool.self, forKey: .fitted) ?? false
+        preferences = try c.decodeIfPresent(Int.self, forKey: .preferences) ?? 0
+        votes = try c.decodeIfPresent(Int.self, forKey: .votes) ?? 0
+        votesTotal = try c.decodeIfPresent(Int.self, forKey: .votesTotal) ?? 0
+        edits = try c.decodeIfPresent(Int.self, forKey: .edits) ?? 0
+        reviews = try c.decodeIfPresent(Int.self, forKey: .reviews) ?? 0
+        skipped = try c.decodeIfPresent(Int.self, forKey: .skipped) ?? 0
+        resetAt = try c.decodeIfPresent(Double.self, forKey: .resetAt)
+        recent = try c.decodeIfPresent([LearnedComparison].self, forKey: .recent) ?? []
     }
 }
 
@@ -1598,7 +1600,7 @@ public struct AbTestClip: Codable, Hashable, Sendable {
 }
 
 public enum AbTestData: Codable, Hashable, Sendable {
-    case sameStyle(style: TransitionStyle, styleTitle: String)
+    case sameStyle(style: TransitionStyle, styleTitle: String, exhausted: Bool = false, message: String? = nil)
     case pair(
         testId: String,
         transitionIndex: Int,
@@ -1608,8 +1610,19 @@ public enum AbTestData: Codable, Hashable, Sendable {
         b: AbTestClip
     )
 
+    public var exhausted: Bool? {
+        switch self {
+        case .sameStyle(_, _, let isExhausted, _):
+            return isExhausted ? true : nil
+        case .pair:
+            return nil
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case sameStyle = "same_style"
+        case exhausted
+        case message
         case style
         case styleTitle = "style_title"
         case testId = "test_id"
@@ -1622,12 +1635,14 @@ public enum AbTestData: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let isSame = try c.decode(Bool.self, forKey: .sameStyle)
+        let isExhausted = try c.decodeIfPresent(Bool.self, forKey: .exhausted) ?? false
+        let isSame = try c.decodeIfPresent(Bool.self, forKey: .sameStyle) ?? isExhausted
         if isSame {
             let rawStyle = try c.decodeIfPresent(String.self, forKey: .style) ?? "bass_swap"
             let style = TransitionStyle(rawValue: rawStyle) ?? .bass_swap
             let title = try c.decodeIfPresent(String.self, forKey: .styleTitle) ?? style.rawValue
-            self = .sameStyle(style: style, styleTitle: title)
+            let message = try c.decodeIfPresent(String.self, forKey: .message)
+            self = .sameStyle(style: style, styleTitle: title, exhausted: isExhausted, message: message)
         } else {
             let testId = try c.decode(String.self, forKey: .testId)
             let idx = try c.decodeIfPresent(Int.self, forKey: .transitionIndex) ?? 0
@@ -1642,8 +1657,12 @@ public enum AbTestData: Codable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .sameStyle(let style, let styleTitle):
+        case .sameStyle(let style, let styleTitle, let isExhausted, let message):
             try c.encode(true, forKey: .sameStyle)
+            if isExhausted {
+                try c.encode(true, forKey: .exhausted)
+            }
+            try c.encodeIfPresent(message, forKey: .message)
             try c.encode(style, forKey: .style)
             try c.encode(styleTitle, forKey: .styleTitle)
         case .pair(let testId, let transitionIndex, let fromName, let toName, let a, let b):
@@ -1662,167 +1681,83 @@ public enum AbVoteChoice: String, Codable, CaseIterable, Hashable, Sendable {
     case a
     case b
     case same
+    case neither
+}
+
+/// O que era cada versão do teste A/B (só revelado depois do voto).
+public enum AbSideRole: String, Codable, Hashable, Sendable {
+    /// O estilo que está no mix.
+    case mix
+    /// O que o AutoMix escolheria hoje nesta virada.
+    case model
+    /// Outra opção, para o modelo aprender.
+    case alternative
 }
 
 public enum AbWinner: String, Codable, Hashable, Sendable {
-    case rule
-    case net
+    case mix
+    case model
+    case alternative
     case tie
-}
-
-public enum AbSlotIdentity: String, Codable, Hashable, Sendable {
-    case rule
-    case net
+    case neither
 }
 
 public struct AbVoteResult: Codable, Hashable, Sendable {
     public var winner: AbWinner
-    public var aIs: AbSlotIdentity
-    public var bIs: AbSlotIdentity
-    public var ruleStyle: TransitionStyle
-    public var netStyle: TransitionStyle
-    public var ruleStyleTitle: String
-    public var netStyleTitle: String
-    public var listeningTests: ListeningSummary
+    public var choice: AbVoteChoice
+    public var aRole: AbSideRole
+    public var bRole: AbSideRole
+    public var aStyle: TransitionStyle
+    public var bStyle: TransitionStyle
+    public var aStyleTitle: String
+    public var bStyleTitle: String
+    public var currentStyle: TransitionStyle?
+    public var currentStyleTitle: String?
+    public var preferredStyle: TransitionStyle?
+    public var preferredStyleTitle: String?
+    /// "Nenhuma" em dois passos: as versões já foram reveladas e o servidor espera o estilo que você usaria.
+    public var needsPreferred: Bool
+    /// O que este voto ensinou (vazio em empate ou "Nenhuma" sem estilo escolhido).
+    public var learned: [LearnedComparison]
+    public var learning: LearningSummary?
 
     private enum CodingKeys: String, CodingKey {
         case winner
-        case aIs = "a_is"
-        case bIs = "b_is"
-        case ruleStyle = "rule_style"
-        case netStyle = "net_style"
-        case ruleStyleTitle = "rule_style_title"
-        case netStyleTitle = "net_style_title"
-        case listeningTests = "listening_tests"
-    }
-}
-
-public enum EpochSelectionMethod: String, Codable, Hashable, Sendable {
-    case reviewed
-    case rule_val
-    case none
-}
-
-public enum ReviewedValidationScheme: String, Codable, Hashable, Sendable {
-    case leave_one_pair_out
-    case group_kfold
-    case holdout
-}
-
-public struct TrainReportData: Codable, Hashable, Sendable {
-    public var epochs: Int
-    public var maxEpochs: Int?
-    public var bestEpoch: Int?
-    public var epochSelection: EpochSelectionMethod?
-    public var selectionCurve: [Double]?
-    public var initialLoss: Double
-    public var finalLoss: Double
-    public var styleAccuracy: Double
-    public var valLoss: Double?
-    public var valStyleAccuracy: Double?
-    public var ruleValExamples: Int?
-    public var ruleValPairs: Int?
-    public var reviewedExamples: Int
-    public var reviewedStyleChanged: Int
-    public var reviewedSkipped: Int
-    public var reviewedForced: Int?
-    public var reviewedForcedExcluded: Int?
-    public var reviewedFree: Int?
-    public var reviewedUnknown: Int?
-    public var reviewedValScheme: ReviewedValidationScheme?
-    public var reviewedValFolds: Int?
-    public var reviewedValExamples: Int
-    public var reviewedValPairs: Int
-    public var reviewedValNetAgreement: Double?
-    public var reviewedValRuleAgreement: Double?
-    public var reviewedValNetCi: [Double]?
-    public var reviewedValRuleCi: [Double]?
-    public var reviewedValBoth: Int?
-    public var reviewedValNetOnly: Int?
-    public var reviewedValRuleOnly: Int?
-    public var reviewedValNeither: Int?
-    public var classWeights: [String: Double]?
-    public var checkpointPath: String
-
-    private enum CodingKeys: String, CodingKey {
-        case epochs
-        case maxEpochs = "max_epochs"
-        case bestEpoch = "best_epoch"
-        case epochSelection = "epoch_selection"
-        case selectionCurve = "selection_curve"
-        case initialLoss = "initial_loss"
-        case finalLoss = "final_loss"
-        case styleAccuracy = "style_accuracy"
-        case valLoss = "val_loss"
-        case valStyleAccuracy = "val_style_accuracy"
-        case ruleValExamples = "rule_val_examples"
-        case ruleValPairs = "rule_val_pairs"
-        case reviewedExamples = "reviewed_examples"
-        case reviewedStyleChanged = "reviewed_style_changed"
-        case reviewedSkipped = "reviewed_skipped"
-        case reviewedForced = "reviewed_forced"
-        case reviewedForcedExcluded = "reviewed_forced_excluded"
-        case reviewedFree = "reviewed_free"
-        case reviewedUnknown = "reviewed_unknown"
-        case reviewedValScheme = "reviewed_val_scheme"
-        case reviewedValFolds = "reviewed_val_folds"
-        case reviewedValExamples = "reviewed_val_examples"
-        case reviewedValPairs = "reviewed_val_pairs"
-        case reviewedValNetAgreement = "reviewed_val_net_agreement"
-        case reviewedValRuleAgreement = "reviewed_val_rule_agreement"
-        case reviewedValNetCi = "reviewed_val_net_ci"
-        case reviewedValRuleCi = "reviewed_val_rule_ci"
-        case reviewedValBoth = "reviewed_val_both"
-        case reviewedValNetOnly = "reviewed_val_net_only"
-        case reviewedValRuleOnly = "reviewed_val_rule_only"
-        case reviewedValNeither = "reviewed_val_neither"
-        case classWeights = "class_weights"
-        case checkpointPath = "checkpoint_path"
+        case choice
+        case aRole = "a_role"
+        case bRole = "b_role"
+        case aStyle = "a_style"
+        case bStyle = "b_style"
+        case aStyleTitle = "a_style_title"
+        case bStyleTitle = "b_style_title"
+        case currentStyle = "current_style"
+        case currentStyleTitle = "current_style_title"
+        case preferredStyle = "preferred_style"
+        case preferredStyleTitle = "preferred_style_title"
+        case needsPreferred = "needs_preferred"
+        case learned
+        case learning
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        epochs = try c.decodeIfPresent(Int.self, forKey: .epochs) ?? 0
-        maxEpochs = try c.decodeIfPresent(Int.self, forKey: .maxEpochs)
-        bestEpoch = try c.decodeIfPresent(Int.self, forKey: .bestEpoch)
-        if let rawSel = try c.decodeIfPresent(String.self, forKey: .epochSelection) {
-            epochSelection = EpochSelectionMethod(rawValue: rawSel)
-        } else {
-            epochSelection = nil
-        }
-        selectionCurve = try c.decodeIfPresent([Double].self, forKey: .selectionCurve)
-        initialLoss = try c.decodeIfPresent(Double.self, forKey: .initialLoss) ?? 0
-        finalLoss = try c.decodeIfPresent(Double.self, forKey: .finalLoss) ?? 0
-        styleAccuracy = try c.decodeIfPresent(Double.self, forKey: .styleAccuracy) ?? 0
-        valLoss = try c.decodeIfPresent(Double.self, forKey: .valLoss)
-        valStyleAccuracy = try c.decodeIfPresent(Double.self, forKey: .valStyleAccuracy)
-        ruleValExamples = try c.decodeIfPresent(Int.self, forKey: .ruleValExamples)
-        ruleValPairs = try c.decodeIfPresent(Int.self, forKey: .ruleValPairs)
-        reviewedExamples = try c.decodeIfPresent(Int.self, forKey: .reviewedExamples) ?? 0
-        reviewedStyleChanged = try c.decodeIfPresent(Int.self, forKey: .reviewedStyleChanged) ?? 0
-        reviewedSkipped = try c.decodeIfPresent(Int.self, forKey: .reviewedSkipped) ?? 0
-        reviewedForced = try c.decodeIfPresent(Int.self, forKey: .reviewedForced)
-        reviewedForcedExcluded = try c.decodeIfPresent(Int.self, forKey: .reviewedForcedExcluded)
-        reviewedFree = try c.decodeIfPresent(Int.self, forKey: .reviewedFree)
-        reviewedUnknown = try c.decodeIfPresent(Int.self, forKey: .reviewedUnknown)
-        if let rawScheme = try c.decodeIfPresent(String.self, forKey: .reviewedValScheme) {
-            reviewedValScheme = ReviewedValidationScheme(rawValue: rawScheme)
-        } else {
-            reviewedValScheme = nil
-        }
-        reviewedValFolds = try c.decodeIfPresent(Int.self, forKey: .reviewedValFolds)
-        reviewedValExamples = try c.decodeIfPresent(Int.self, forKey: .reviewedValExamples) ?? 0
-        reviewedValPairs = try c.decodeIfPresent(Int.self, forKey: .reviewedValPairs) ?? 0
-        reviewedValNetAgreement = try c.decodeIfPresent(Double.self, forKey: .reviewedValNetAgreement)
-        reviewedValRuleAgreement = try c.decodeIfPresent(Double.self, forKey: .reviewedValRuleAgreement)
-        reviewedValNetCi = try c.decodeIfPresent([Double].self, forKey: .reviewedValNetCi)
-        reviewedValRuleCi = try c.decodeIfPresent([Double].self, forKey: .reviewedValRuleCi)
-        reviewedValBoth = try c.decodeIfPresent(Int.self, forKey: .reviewedValBoth)
-        reviewedValNetOnly = try c.decodeIfPresent(Int.self, forKey: .reviewedValNetOnly)
-        reviewedValRuleOnly = try c.decodeIfPresent(Int.self, forKey: .reviewedValRuleOnly)
-        reviewedValNeither = try c.decodeIfPresent(Int.self, forKey: .reviewedValNeither)
-        classWeights = try c.decodeIfPresent([String: Double].self, forKey: .classWeights)
-        checkpointPath = try c.decodeIfPresent(String.self, forKey: .checkpointPath) ?? ""
+        winner = AbWinner(rawValue: try c.decodeIfPresent(String.self, forKey: .winner) ?? "") ?? .tie
+        choice = AbVoteChoice(rawValue: try c.decodeIfPresent(String.self, forKey: .choice) ?? "") ?? .same
+        aRole = AbSideRole(rawValue: try c.decodeIfPresent(String.self, forKey: .aRole) ?? "") ?? .alternative
+        bRole = AbSideRole(rawValue: try c.decodeIfPresent(String.self, forKey: .bRole) ?? "") ?? .alternative
+        let rawA = try c.decodeIfPresent(String.self, forKey: .aStyle) ?? "bass_swap"
+        let rawB = try c.decodeIfPresent(String.self, forKey: .bStyle) ?? "bass_swap"
+        aStyle = TransitionStyle(rawValue: rawA) ?? .bass_swap
+        bStyle = TransitionStyle(rawValue: rawB) ?? .bass_swap
+        aStyleTitle = try c.decodeIfPresent(String.self, forKey: .aStyleTitle) ?? rawA
+        bStyleTitle = try c.decodeIfPresent(String.self, forKey: .bStyleTitle) ?? rawB
+        currentStyle = (try c.decodeIfPresent(String.self, forKey: .currentStyle)).flatMap(TransitionStyle.init(rawValue:))
+        currentStyleTitle = try c.decodeIfPresent(String.self, forKey: .currentStyleTitle)
+        preferredStyle = (try c.decodeIfPresent(String.self, forKey: .preferredStyle)).flatMap(TransitionStyle.init(rawValue:))
+        preferredStyleTitle = try c.decodeIfPresent(String.self, forKey: .preferredStyleTitle)
+        needsPreferred = try c.decodeIfPresent(Bool.self, forKey: .needsPreferred) ?? false
+        learned = try c.decodeIfPresent([LearnedComparison].self, forKey: .learned) ?? []
+        learning = try c.decodeIfPresent(LearningSummary.self, forKey: .learning)
     }
 }
 
@@ -2085,7 +2020,6 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
     public var workspace: String
     public var project: ProjectSummary
     public var projects: [ProjectSummary]
-    public var activeModelPath: String?
     public var uiState: ProjectUiState
     public var missingFiles: [String]
     public var tracks: [TrackSummary]
@@ -2094,12 +2028,8 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
     public var lastReview: ReviewReportData?
     public var pendingReview: PendingReviewData?
     public var fxPreview: FxPreviewData?
-    public var models: [ModelInfo]
     public var jobs: [JobStatus]
-    public var trainHistory: [TrainEpochPoint]
-    public var lastTrain: TrainReportData?
-    public var trainingData: TrainingDataSummary
-    public var listeningTests: ListeningSummary?
+    public var learning: LearningSummary?
 
     private enum CodingKeys: String, CodingKey {
         case version
@@ -2107,7 +2037,6 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         case workspace
         case project
         case projects
-        case activeModelPath = "active_model_path"
         case uiState = "ui_state"
         case missingFiles = "missing_files"
         case tracks
@@ -2116,12 +2045,8 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         case lastReview = "last_review"
         case pendingReview = "pending_review"
         case fxPreview = "fx_preview"
-        case models
         case jobs
-        case trainHistory = "train_history"
-        case lastTrain = "last_train"
-        case trainingData = "training_data"
-        case listeningTests = "listening_tests"
+        case learning
     }
 
     public init(from decoder: Decoder) throws {
@@ -2131,7 +2056,6 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         workspace = try c.decodeIfPresent(String.self, forKey: .workspace) ?? ""
         project = try c.decode(ProjectSummary.self, forKey: .project)
         projects = try c.decodeIfPresent([ProjectSummary].self, forKey: .projects) ?? []
-        activeModelPath = try c.decodeIfPresent(String.self, forKey: .activeModelPath)
         uiState = try c.decodeIfPresent(ProjectUiState.self, forKey: .uiState) ?? ProjectUiState()
         missingFiles = try c.decodeIfPresent([String].self, forKey: .missingFiles) ?? []
         tracks = try c.decodeIfPresent([TrackSummary].self, forKey: .tracks) ?? []
@@ -2140,12 +2064,8 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         lastReview = try c.decodeIfPresent(ReviewReportData.self, forKey: .lastReview)
         pendingReview = try c.decodeIfPresent(PendingReviewData.self, forKey: .pendingReview)
         fxPreview = try c.decodeIfPresent(FxPreviewData.self, forKey: .fxPreview)
-        models = try c.decodeIfPresent([ModelInfo].self, forKey: .models) ?? []
         jobs = try c.decodeIfPresent([JobStatus].self, forKey: .jobs) ?? []
-        trainHistory = try c.decodeIfPresent([TrainEpochPoint].self, forKey: .trainHistory) ?? []
-        lastTrain = try c.decodeIfPresent(TrainReportData.self, forKey: .lastTrain)
-        trainingData = try c.decodeIfPresent(TrainingDataSummary.self, forKey: .trainingData) ?? TrainingDataSummary()
-        listeningTests = try c.decodeIfPresent(ListeningSummary.self, forKey: .listeningTests)
+        learning = try c.decodeIfPresent(LearningSummary.self, forKey: .learning)
     }
 
     public init(
@@ -2154,7 +2074,6 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         workspace: String,
         project: ProjectSummary,
         projects: [ProjectSummary],
-        activeModelPath: String?,
         uiState: ProjectUiState,
         missingFiles: [String],
         tracks: [TrackSummary],
@@ -2163,19 +2082,14 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         lastReview: ReviewReportData?,
         pendingReview: PendingReviewData?,
         fxPreview: FxPreviewData?,
-        models: [ModelInfo],
         jobs: [JobStatus],
-        trainHistory: [TrainEpochPoint],
-        lastTrain: TrainReportData?,
-        trainingData: TrainingDataSummary,
-        listeningTests: ListeningSummary?
+        learning: LearningSummary?
     ) {
         self.version = version
         self.studioRoot = studioRoot
         self.workspace = workspace
         self.project = project
         self.projects = projects
-        self.activeModelPath = activeModelPath
         self.uiState = uiState
         self.missingFiles = missingFiles
         self.tracks = tracks
@@ -2184,12 +2098,8 @@ public struct StudioSnapshot: Codable, Hashable, Sendable {
         self.lastReview = lastReview
         self.pendingReview = pendingReview
         self.fxPreview = fxPreview
-        self.models = models
         self.jobs = jobs
-        self.trainHistory = trainHistory
-        self.lastTrain = lastTrain
-        self.trainingData = trainingData
-        self.listeningTests = listeningTests
+        self.learning = learning
     }
 }
 

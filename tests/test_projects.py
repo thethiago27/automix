@@ -102,7 +102,7 @@ def test_project_full_persistence_across_restart(tmp_path: Path) -> None:
     assert client2.get(snap_after["fx_preview"]["wet_url"]).status_code == 200
 
 
-def test_multiple_projects_isolation_and_shared_models(tmp_path: Path) -> None:
+def test_multiple_projects_isolation_and_shared_learning(tmp_path: Path) -> None:
     ws = tmp_path / "studio_root"
     state = StudioState(workspace_dir=ws)
     client = TestClient(create_app(state))
@@ -115,19 +115,27 @@ def test_multiple_projects_isolation_and_shared_models(tmp_path: Path) -> None:
     plan_job = _wait_job(client, client.post("/api/plan/auto", json={"ddsp_steps": 20}).json()["job_id"])
     assert plan_job["status"] == "done"
 
-    # Treina um modelo (compartilhado entre projetos) e ativa no Projeto A
-    tr_job = _wait_job(
-        client,
-        client.post(
-            "/api/train",
-            json={"output_name": "shared_dj.pt", "epochs": 3, "n_pairs": 16, "batch_size": 8, "device": "cpu"},
-        ).json()["job_id"],
-    )
-    assert tr_job["status"] == "done"
-    ckpt = tr_job["result"]["checkpoint_path"]
-    client.patch(f"/api/projects/{proj_a}", json={"active_model_path": ckpt})
+    # O modelo embutido é um só para todos os projetos: um voto dado em A vale também em B
+    from automix.ml.style_learner import N_FEATURES
 
-    # Cria Projeto B: deve começar vazio, mas enxergar o modelo global e o histórico de treino
+    feats = [0.0] * N_FEATURES
+    for i in (0, 3, 8, 10, 13, 16):
+        feats[i] = 1.0
+    state.ab_tests["t1"] = {
+        "test_id": "t1", "created_at": 0.0, "file_a": "/a.wav", "file_b": "/b.wav",
+        "cue_out_a": 56, "cue_in_b": 0, "beats": 16, "features": feats, "features_version": 1,
+        "rule_style": "bass_swap", "current_style": "bass_swap", "model_style": "bass_swap",
+        "styles": {"a": "echo_out", "b": "bass_swap"}, "roles": {"a": "alternative", "b": "mix"},
+    }
+    assert client.post("/api/ab-tests/t1/vote", json={"choice": "a"}).json()["learning"]["votes"] == 1
+
+    # A troca de estilo feita à mão fica guardada no projeto em que foi feita, esperando a exportação
+    tr0_style = client.get("/api/plan").json()["plan"]["transitions"][0]["style"]
+    new_style = "echo_out" if tr0_style != "echo_out" else "filter_sweep"
+    assert client.put("/api/plan/transitions/0", json={"style": new_style}).status_code == 200
+    assert len(state.pending_style_edits) == 1
+
+    # Cria Projeto B: começa vazio, sem trocas pendentes, mas com o que o modelo já aprendeu
     created = client.post("/api/projects", json={"name": "Set Techno", "description": "Pico 132 BPM"})
     assert created.status_code == 200
     st_b = created.json()
@@ -136,27 +144,27 @@ def test_multiple_projects_isolation_and_shared_models(tmp_path: Path) -> None:
     assert st_b["project"]["name"] == "Set Techno"
     assert st_b["tracks"] == []
     assert st_b["plan"] is None
-    assert st_b["active_model_path"] is None
-    assert any(m["path"] == ckpt for m in st_b["models"])
-    assert st_b["last_train"] is not None
+    assert st_b["learning"]["votes"] == 1
+    assert state.pending_style_edits == {}
     assert len(st_b["projects"]) == 2
 
-    # Volta ao Projeto A: tudo de A permanece intacto
+    # Volta ao Projeto A: tudo de A permanece intacto, inclusive a troca pendente
     opened_a = client.post(f"/api/projects/{proj_a}/open")
     assert opened_a.status_code == 200
     st_a = opened_a.json()
     assert st_a["project"]["id"] == proj_a
     assert len(st_a["tracks"]) == 4
     assert st_a["plan"] is not None
-    assert st_a["active_model_path"] == ckpt
+    assert [e["to_style"] for e in state.pending_style_edits.values()] == [new_style]
 
-    # Reinicia o servidor: deve reabrir diretamente o Projeto A e preservar last_train global
+    # Reinicia o servidor: reabre o Projeto A, com o aprendizado e a troca pendente preservados
     state_reloaded = StudioState(workspace_dir=ws)
     client2 = TestClient(create_app(state_reloaded))
     st_reloaded = client2.get("/api/state").json()
     assert st_reloaded["project"]["id"] == proj_a
     assert len(st_reloaded["projects"]) == 2
-    assert st_reloaded["last_train"]["checkpoint_path"] == ckpt
+    assert st_reloaded["learning"]["votes"] == 1
+    assert [e["to_style"] for e in state_reloaded.pending_style_edits.values()] == [new_style]
 
 
 def test_duplicate_project_rebases_paths_and_isolates_edits(tmp_path: Path) -> None:

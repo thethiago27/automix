@@ -14,13 +14,17 @@ from automix.domain import TRANSITION_STYLES, MusicalKey, TrackAnalysis, harmoni
 from automix.io import save_analysis
 from automix.ml import (
     DifferentiableDJMixer,
+    ListeningFeedback,
     PsychoacousticMixLoss,
     ReviewedTransition,
     TransitionPolicyNet,
     append_reviewed_transitions,
     build_transition_context,
     decode_mixer_params,
+    drop_style_mask,
+    load_listening_feedback,
     load_reviewed_transitions,
+    pair_feedback_with_analyses,
     pair_group_key,
     pair_with_analyses,
     rule_style_for_window,
@@ -37,6 +41,7 @@ from automix.ml.trainer import (
     STRETCH_COST_SHORT,
     _collate_contexts,
     _fold_train_set,
+    _forward_batch,
     _reviewed_folds,
     _Sample,
     _split_by_group,
@@ -454,13 +459,25 @@ def test_balanced_class_weights_use_sample_weights_and_have_mean_one() -> None:
     weights = [1.0, 1.0, 1.0, 1.0, 4.0, 1.0, 1.0]
     w = balanced_class_weights(labels, weights, 5)
     assert w.shape == (5,)
-    # Inverso da frequência ponderada: classe 0 soma 4, classe 1 soma 4, classe 2 soma 2
-    assert torch.isclose(w[0], w[1]) and torch.isclose(w[2], 2 * w[0])
+    # Temperado (power=0.5): classe 0 soma 4, classe 1 soma 4, classe 2 soma 2 -> razão sqrt(2)
+    assert torch.isclose(w[0], w[1]) and torch.isclose(w[2], (2.0 ** 0.5) * w[0], rtol=1e-5)
     # Classes ausentes ficam com 1,0 e não entram na média
     assert w[3].item() == 1.0 and w[4].item() == 1.0
     mean = sum(sw * float(w[y]) for y, sw in zip(labels, weights, strict=True)) / sum(weights)
     assert abs(mean - 1.0) < 1e-6
     assert torch.equal(balanced_class_weights([], [], 3), torch.ones(3))
+
+    # Modo clássico (power=1.0, sem teto) continua disponível
+    w_raw = balanced_class_weights(labels, weights, 5, power=1.0, max_weight=None)
+    assert torch.isclose(w_raw[0], w_raw[1]) and torch.isclose(w_raw[2], 2.0 * w_raw[0], rtol=1e-5)
+
+    # Classe rara (1 exemplo em 100): teto de 3.0 impede explosão 12x-24x mantendo média ponderada 1.0
+    rare_labels = [0] * 100 + [1] + [-1, -1]  # rótulos -1 ("neither") são ignorados
+    rare_weights = [1.0] * 100 + [1.0] + [3.5, 3.5]
+    w_capped = balanced_class_weights(rare_labels, rare_weights, 4)
+    assert float(w_capped[1]) <= 3.0 + 1e-6
+    pos_mean = (100.0 * float(w_capped[0]) + 1.0 * float(w_capped[1])) / 101.0
+    assert abs(pos_mean - 1.0) < 1e-5
 
 
 def test_clopper_pearson_matches_exact_values() -> None:
@@ -689,3 +706,203 @@ def test_transition_stretch_cost_split_exercises_both_ishizaki_slopes() -> None:
     assert 0.0 < split_cost < full
     assert abs(split_cost - transition_stretch_cost(132.0, 120.0, split=True)) < 1e-9
     assert abs(split_cost - 0.042325) < 1e-4
+
+
+# --- Feedback de escuta A/B (incluindo "neither" / "Nenhuma") e convergência ---
+
+
+def test_listening_feedback_load_v1_compat_and_window_aggregation(tmp_path: Path) -> None:
+    library = _library()
+    a, b, c, _ = library
+    path = tmp_path / "listening_tests.jsonl"
+    assert load_listening_feedback(path) == []
+
+    lines = [
+        # Linha v1 legada sem bpm_a/analysis_a/rejected_styles (voto positivo)
+        json.dumps({
+            "v": 1, "test_id": "t1", "file_a": a.file, "file_b": c.file,
+            "cue_out_a": 56, "cue_in_b": 0, "beats": 8,
+            "rule_style": "loop_out_blend", "net_style": "eq_blend",
+            "a_is": "net", "choice": "a", "winner": "net",
+        }),
+        # Dois votos "neither" na mesma janela: devem unir os 4 estilos rejeitados
+        json.dumps({
+            "v": 1, "test_id": "t2", "file_a": c.file, "file_b": b.file,
+            "cue_out_a": 56, "cue_in_b": 0, "beats": 8,
+            "rule_style": "bass_swap", "net_style": "backspin_cut",
+            "a_is": "rule", "choice": "neither", "winner": "neither",
+            "rejected_styles": ["bass_swap", "backspin_cut"],
+        }),
+        json.dumps({
+            "v": 1, "test_id": "t3", "file_a": c.file, "file_b": b.file,
+            "cue_out_a": 56, "cue_in_b": 0, "beats": 8,
+            "rule_style": "filter_sweep", "net_style": "echo_out",
+            "a_is": "rule", "choice": "neither", "winner": "neither",
+            "rejected_styles": ["filter_sweep", "echo_out"],
+        }),
+        # Janela apenas com empate ("tie"): sem sinal direcional, ignorada na agregação
+        json.dumps({
+            "v": 1, "test_id": "t4", "file_a": a.file, "file_b": b.file,
+            "cue_out_a": 56, "cue_in_b": 0, "beats": 8,
+            "rule_style": "bass_swap", "net_style": "echo_out",
+            "a_is": "rule", "choice": "same", "winner": "tie",
+        }),
+        "linha corrompida",
+        json.dumps({"winner": "invalido"}),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    loaded = load_listening_feedback(path)
+    assert len(loaded) == 4
+    assert loaded[0].positive_style == "eq_blend" and loaded[0].rejected_styles == ("loop_out_blend",)
+    assert loaded[1].positive_style is None and set(loaded[1].rejected_styles) == {"bass_swap", "backspin_cut"}
+
+    paired, skipped = pair_feedback_with_analyses(loaded, library)
+    assert skipped == 0 and len(paired) == 2  # t4 (tie) não gera amostra; t2+t3 agregam em 1 janela
+    by_pair = {fb.pair_key: fb for fb, _, _ in paired}
+    pos_fb = by_pair[pair_group_key(a.file, c.file)]
+    neg_fb = by_pair[pair_group_key(c.file, b.file)]
+
+    assert pos_fb.positive_style == "eq_blend"
+    assert pos_fb.bpm_a == a.bpm and pos_fb.bpm_b == c.bpm and pos_fb.camelot_score is not None
+    assert neg_fb.positive_style is None
+    assert neg_fb.winner == "neither"
+    assert set(neg_fb.rejected_styles) == {"bass_swap", "backspin_cut", "filter_sweep", "echo_out"}
+
+    # Voto posterior "neither" rejeitando um estilo antes aprovado limpa o positivo antigo
+    later_reject = loaded + [
+        ListeningFeedback(
+            file_a=a.file, file_b=c.file, cue_out_a=56, cue_in_b=0, beats=8,
+            rule_style="eq_blend", net_style="drop_swap", winner="neither",
+            rejected_styles=("eq_blend", "drop_swap"),
+        ),
+    ]
+    paired2, _ = pair_feedback_with_analyses(later_reject, library)
+    ac_fb = {fb.pair_key: fb for fb, _, _ in paired2}[pair_group_key(a.file, c.file)]
+    assert ac_fb.positive_style is None and ac_fb.winner == "neither"
+    assert "eq_blend" in ac_fb.rejected_styles and "drop_swap" in ac_fb.rejected_styles
+
+
+def test_neither_complementary_nll_reduces_rejected_probs_without_exploding_logits() -> None:
+    library = _library()
+    a, _, c, _ = library
+    ctx = build_transition_context(a.profile, c.profile, 56, 0, 16)
+    dev = torch.device("cpu")
+    mixer = DifferentiableDJMixer()
+    loss_fn = PsychoacousticMixLoss()
+    wt = style_weight_table()
+    dm = drop_style_mask()
+
+    torch.manual_seed(7)
+    model = TransitionPolicyNet(in_features=48, hidden_dim=32)
+    # Força confiança inicial alta em dois estilos que serão rejeitados (0=bass_swap, 8=backspin_cut)
+    with torch.no_grad():
+        model.style_head[-1].bias.zero_()
+        model.style_head[-1].bias[0] = 2.5
+        model.style_head[-1].bias[8] = 2.5
+
+    rejected = (0, 8)
+    sample_neither = _Sample(
+        ctx=ctx, label=-1, rule_label=0, weight=3.5, group="g1", rejected=rejected, supervise_curves=False,
+    )
+    opt = torch.optim.AdamW(model.parameters(), lr=5e-3)
+
+    with torch.no_grad():
+        logits0, _ = model(ctx.seq_features)
+        probs0 = torch.softmax(logits0[0], dim=-1)
+        rej_prob_before = float(probs0[0] + probs0[8])
+
+    for _ in range(40):
+        opt.zero_grad()
+        per_loss, cls_loss, _, _, _ = _forward_batch(
+            model, mixer, loss_fn, wt, [sample_neither], dev, drop_mask=dm,
+        )
+        # "neither" puro zera mix_loss -> per_loss == _CLS_WEIGHT * cls_loss
+        assert torch.allclose(per_loss, 2.0 * cls_loss, atol=1e-5)
+        assert float(cls_loss.item()) >= 0.0
+        per_loss.mean().backward()
+        opt.step()
+
+    with torch.no_grad():
+        logits1, _ = model(ctx.seq_features)
+        probs1 = torch.softmax(logits1[0], dim=-1)
+        rej_prob_after = float(probs1[0] + probs1[8])
+        assert rej_prob_after < 0.05 < rej_prob_before
+        assert int(logits1.argmax(dim=-1).item()) not in rejected
+        # Logits permanecem finitos e controlados (sem explosão de -CE)
+        assert torch.isfinite(logits1).all()
+        assert float(logits1.abs().max().item()) < 15.0
+
+    # Caso degenerado: todos os estilos rejeitados não gera NaN/Inf
+    all_rej = _Sample(
+        ctx=ctx, label=-1, rule_label=0, weight=3.5, group="g2",
+        rejected=tuple(range(len(TRANSITION_STYLES))), supervise_curves=False,
+    )
+    per_deg, cls_deg, _, _, _ = _forward_batch(model, mixer, loss_fn, wt, [all_rej], dev, drop_mask=dm)
+    assert torch.isfinite(per_deg).all() and float(cls_deg.item()) == 0.0
+
+
+def test_training_with_ab_feedback_neither_and_win_avoids_rejected_and_converges(tmp_path: Path) -> None:
+    library = _library()
+    a, b, c, d = library
+
+    # Mistura voto positivo A/B, voto "neither" puro e "neither" com preferred_style
+    feedback = [
+        ListeningFeedback(
+            file_a=a.file, file_b=c.file, cue_out_a=56, cue_in_b=0, beats=16,
+            rule_style="bass_swap", net_style="backspin_cut", winner="neither",
+            rejected_styles=("bass_swap", "backspin_cut"),
+        ),
+        ListeningFeedback(
+            file_a=c.file, file_b=d.file, cue_out_a=56, cue_in_b=0, beats=16,
+            rule_style="bass_swap", net_style="echo_out", winner="net",
+            rejected_styles=("bass_swap",),
+        ),
+        ListeningFeedback(
+            file_a=b.file, file_b=a.file, cue_out_a=56, cue_in_b=0, beats=8,
+            rule_style="filter_sweep", net_style="vinyl_brake_cut", winner="neither",
+            rejected_styles=("filter_sweep", "vinyl_brake_cut"),
+            preferred_style="eq_blend",
+        ),
+    ]
+    ckpt = tmp_path / "ab_calibrated.pt"
+    model, report = train_policy_net(
+        library, output_path=ckpt, epochs=24, n_pairs=64, batch_size=16, lr=3e-3,
+        device="cpu", listening_feedback=feedback,
+    )
+    assert report.ab_feedback_count == 3
+    assert report.ab_neither_count == 2
+    assert report.ab_avoid_rejected_rate is not None and report.ab_avoid_rejected_rate >= 0.66
+    # Pesos por classe nunca explodem acima de 3.0 e o modelo aprende de fato (sem colapso a 4%)
+    assert all(w <= 3.0 + 1e-4 for w in report.class_weights.values())
+    assert report.style_accuracy >= 0.55
+
+    # Sem votos A/B com rejeição, `ab_avoid_rejected_rate` permanece None (distinguível de 0.0)
+    _, plain_rep = train_policy_net(library, epochs=2, n_pairs=16, batch_size=8, device="cpu")
+    assert plain_rep.ab_avoid_rejected_rate is None
+
+    # Na janela do voto "neither" puro (a -> c), o modelo deve evitar bass_swap e backspin_cut
+    ctx_ac = build_transition_context(a.profile, c.profile, 56, 0, 16, bpm_a=a.bpm, bpm_b=c.bpm)
+    pred_style, _, _ = model.predict(ctx_ac)
+    assert pred_style not in ("bass_swap", "backspin_cut")
+
+    # Metadados do checkpoint preservam os campos A/B
+    meta = torch.load(ckpt, weights_only=True)["metadata"]
+    assert meta["ab_feedback_count"] == 3
+    assert meta["ab_neither_count"] == 2
+    assert meta["ab_avoid_rejected_rate"] == report.ab_avoid_rejected_rate
+    TransitionPolicyNet.load_checkpoint(ckpt)
+
+
+def test_build_transition_context_preserves_full_track_energy_in_seq_features() -> None:
+    a = _make_synthetic_analysis("/lib/e_a.wav", bpm=124.0, key_str="8A", energy=0.9)
+    b = _make_synthetic_analysis("/lib/e_b.wav", bpm=124.0, key_str="8A", energy=0.9)
+    # Outro calmo em A (últimas 16 batidas = 20% do pico da faixa) vs drop alto em B
+    rms_a = a.profile.rms.copy()
+    rms_a[-16:] = rms_a[0] * 0.2
+    prof_a = dataclasses.replace(a.profile, rms=rms_a)
+    ctx = build_transition_context(prof_a, b.profile, cue_out_a=len(prof_a), cue_in_b=0, n_beats=16)
+    # Canal 0 = e_norm de A, canal 21 = e_norm de B: contraste da faixa inteira preservado com 48 canais
+    assert ctx.seq_features.shape == (1, 33, 48)
+    assert float(ctx.seq_features[0, :, 0].mean()) < 0.35
+    assert float(ctx.seq_features[0, :, 21].mean()) > 0.75

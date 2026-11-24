@@ -20,7 +20,7 @@ import librosa
 import numpy as np
 import torch
 import yaml
-from fastapi import FastAPI, File, Header, HTTPException, Query, Response, UploadFile
+from fastapi import Body, FastAPI, File, Header, HTTPException, Query, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -42,6 +42,7 @@ from ..domain import (
     MixPlan,
     MusicalKey,
     TempoRamp,
+    TrackAnalysis,
     TrackEntry,
     TransitionSpec,
     harmonic_compatibility,
@@ -51,16 +52,16 @@ from ..dsp import apply_track_effects, design_lr4_3band, extract_segment, normal
 from ..io import dump_mixplan, load_mixplan, save_mixplan
 from ..ml import (
     ReviewedTransition,
-    TransitionPolicyNet,
     append_reviewed_transitions,
     build_transition_context,
     evaluate_curves,
     evaluate_transition_curves,
-    load_reviewed_transitions,
     optimize_transition_ddsp,
     rule_style_for_window,
-    train_policy_net,
 )
+from ..ml.style_learner import FEATURES_VERSION as STYLE_FEATURES_VERSION
+from ..ml.style_learner import N_FEATURES as STYLE_N_FEATURES
+from ..ml.style_learner import transition_features
 from ..planner import AutoMixPlanner, PlanOptions, find_best_loop_in, find_best_loop_out
 from ..render import (
     TimelinePart,
@@ -94,7 +95,7 @@ from ..reviewer import (
 )
 from ..reviewer.session import default_fx_for_style
 from .messages import (
-    AB_TEST_SAME_STYLE,
+    AB_TEST_EXHAUSTED,
     MIX_REPLACED,
     OTHER_PLAN_CHANGES,
     PENDING_REVIEW_CONFLICT_409,
@@ -109,7 +110,6 @@ from .messages import (
     review_conflict,
     review_done,
     review_step,
-    train_done,
 )
 from .projects import is_within, rebase_mixplan_paths
 from .state import _UNSET, AUDIO_EXTS, Job, StudioState, compute_rgb_waveform, generate_demo_tracks
@@ -159,7 +159,7 @@ class AutoPlanRequest(BaseModel):
     allow_loops: bool = True
     allow_cuts: bool = True
     ddsp_steps: int = Field(default=100, ge=10, le=500)
-    model_path: str | None = None
+    model_path: str | None = None  # ignorado: o app usa o modelo embutido (a CLI ainda aceita `--model`)
     auto_review: bool = False
     review_model: str | None = None
     review_api_key: str | None = None
@@ -270,24 +270,20 @@ class FxExportRequest(BaseModel):
     lufs: float = -14.0
 
 
-class TrainRequest(BaseModel):
-    track_ids: list[str] | None = None
-    output_name: str = "automix_policy.pt"
-    epochs: int = Field(default=25, ge=2, le=200)
-    n_pairs: int = Field(default=192, ge=16, le=2048)
-    batch_size: int = Field(default=32, ge=4, le=256)
-    lr: float = Field(default=2e-3, gt=1e-5, le=1e-1)
-    device: str = "auto"
-    use_reviewed: bool = True  # usa as transições aprovadas nas revisões por IA como exemplos
-    include_flag_forced: bool = False  # usa também as trocas de estilo forçadas por bandeira da auditoria
-
-
 class ApplyPendingReviewRequest(BaseModel):
     overwrite: bool = False  # aplica mesmo com mudanças do usuário depois do início da revisão
 
 
+class AbTestStartRequest(BaseModel):
+    exclude_styles: list[str] = Field(default_factory=list)
+
+
 class AbVoteRequest(BaseModel):
-    choice: str  # "a" | "b" | "same"
+    choice: str  # "a" | "b" | "same" | "neither"
+    preferred_style: str | None = None  # com "neither": o estilo que o usuário usaria nesta transição
+    # Com "neither": só revela o que era cada versão e espera o estilo que o usuário usaria (ou "pular"),
+    # sem gravar ainda. O próximo voto deste teste tem de ser "neither" (com ou sem `preferred_style`).
+    ask_preferred: bool = False
 
 
 class CreateProjectRequest(BaseModel):
@@ -805,7 +801,6 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "workspace": str(studio.workspace_dir),
             "project": studio.active_project_summary(),
             "projects": studio.list_projects(),
-            "active_model_path": studio.active_model_path,
             "ui_state": dict(studio.ui_state),
             "missing_files": list(studio.missing_files),
             "tracks": [r.summary_dict() for r in studio.list_tracks()],
@@ -814,12 +809,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "last_review": studio.last_review,
             "pending_review": _pending_review_summary(),
             "fx_preview": studio.fx_preview,
-            "models": studio.discover_models(),
             "jobs": studio.jobs.list_recent(8),
-            "train_history": list(studio.train_history),
-            "last_train": studio.last_train,
-            "training_data": studio.training_data_summary(),
-            "listening_tests": studio.listening_summary(studio.active_model_path),
+            # Modelo de estilo embutido (sem treino manual): o que já aprendeu com votos, trocas e revisões
+            "learning": _learning_summary(),
         }
 
     # --- Endpoints de Status, Estado & Projetos ---
@@ -1224,8 +1216,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 allow_loops=req.allow_loops,
                 allow_cuts=req.allow_cuts,
                 ddsp_steps=req.ddsp_steps,
-                model_path=req.model_path,
                 base_dir=studio.workspace_dir,
+                # Modelo embutido (sem treino manual): igual à regra até o usuário mostrar preferir outro estilo
+                style_model=studio.style_learner.ensure_fitted(_library_analyses()),
             )
             plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths, should_cancel=job.should_cancel)
             default_yaml = studio.workspace_dir / "mix.yaml"
@@ -1241,6 +1234,8 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 studio.plan_base_dir = studio.workspace_dir
                 studio.last_review = None
                 studio.transition_auditions.clear()
+                # Mix novo: trocas à mão feitas no mix anterior não valem para ele
+                studio.pending_style_edits.clear()
                 studio.clear_pending_review()
                 studio.save_project()
             studio.jobs.update(job, extra={"plan_created": True})
@@ -1484,6 +1479,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             studio.last_review = None
             studio.transition_auditions.clear()
             studio.clear_pending_review()
+            studio.pending_style_edits.clear()  # outro plano: as trocas à mão do anterior não valem para ele
 
         # Importa automaticamente as faixas referenciadas no plano se existirem no disco
         missing_paths: list[Path] = []
@@ -1542,6 +1538,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"O mix.yaml tem um erro: {exc}") from exc
 
         _commit_plan_edit(plan, base_version, undo_label="Edição do YAML")
+        with studio._lock:
+            studio.pending_style_edits.clear()  # o YAML trocou o plano inteiro
+            studio.save_project(touch_updated=False)
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/plan/undo")
@@ -1872,6 +1871,10 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             ) from exc
 
         _commit_plan_edit(candidate, base_version, clear_auditions=(idx,), undo_label="Ajuste na transição")
+        if req.style is not None and style != old.style:
+            # Só vira preferência do modelo embutido se chegar até a exportação (`take_exported_style_edits`)
+            base_dir = studio.plan_base_dir
+            studio.note_manual_style_edit(a.file, b.file, old.style, style, base_dir=base_dir)
         return {"plan": _serialize_plan(studio)}
 
     @app.post("/api/plan/transitions/{idx}/optimize")
@@ -1951,6 +1954,11 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         new_trs[idx] = updated
         candidate = MixPlan(tracks=list(plan.tracks), transitions=new_trs, master=plan.master, notes=list(plan.notes))
         _commit_plan_edit(candidate, base_version, clear_auditions=(idx,), undo_label="Otimização DDSP")
+        if style != old.style:
+            # Otimizar com outro estilo também é uma troca feita à mão (conta só se chegar à exportação)
+            studio.note_manual_style_edit(
+                tr_a.file, tr_b.file, old.style, style, base_dir=studio.plan_base_dir,
+            )
         return {"plan": _serialize_plan(studio), "ddsp_metrics": ddsp_metrics}
 
     def _render_transition_clip(
@@ -2168,26 +2176,90 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             loop_a=loop_a, loop_b=loop_b, curves=curves,
         )
 
-    @app.post("/api/plan/transitions/{idx}/ab-test")
-    def start_ab_test(idx: int) -> dict[str, Any]:
-        """Prepara duas versões da transição, uma com o estilo da regra e outra com o do modelo em uso.
+    def _abs_plan_file(file: str, base_dir: Path) -> str:
+        p = Path(file).expanduser()
+        return str((p if p.is_absolute() else (base_dir / p)).resolve())
 
-        A ordem (qual é A, qual é B) é sorteada e fica só no servidor até o voto: quem ouve não sabe qual
-        é qual. Avaliar regra × modelo pelo acordo com o LLM seria circular (o LLM segue as regras do
-        próprio prompt); a audição é a medida que interessa.
+    def _window_record(plan: MixPlan, idx: int, base_dir: Path) -> dict[str, Any] | None:
+        """Referências e traços da virada `idx`, no formato que o modelo embutido guarda (None sem análises)."""
+        entry_a, entry_b = plan.tracks[idx], plan.tracks[idx + 1]
+        tr = plan.transitions[idx]
+        rec_a = studio.find_track_by_path(entry_a.file, base_dir)
+        rec_b = studio.find_track_by_path(entry_b.file, base_dir)
+        if rec_a is None or rec_b is None:
+            return None
+        fits = (
+            entry_a.cue_out - tr.beats >= 0
+            and entry_a.cue_out <= len(rec_a.analysis.profile)
+            and entry_b.cue_in >= 0
+            and entry_b.cue_in + tr.beats <= len(rec_b.analysis.profile)
+        )
+        # A mesma função que o planner usa ao decidir o estilo: o voto cai na faixa de traços que ele consulta
+        z, camelot = transition_features(
+            rec_a.analysis, rec_b.analysis, entry_a.cue_out, entry_b.cue_in, tr.beats,
+            bpm_a=entry_a.bpm, bpm_b=entry_b.bpm,
+            shift_a=entry_a.pitch_shift_semitones, shift_b=entry_b.pitch_shift_semitones,
+        )
+        features = z.tolist() if fits else None
+        return {
+            "file_a": str(rec_a.path),
+            "file_b": str(rec_b.path),
+            "analysis_a": str(rec_a.analysis_json) if rec_a.analysis_json else None,
+            "analysis_b": str(rec_b.analysis_json) if rec_b.analysis_json else None,
+            "cue_out_a": int(entry_a.cue_out),
+            "cue_in_b": int(entry_b.cue_in),
+            "beats": int(tr.beats),
+            "bpm_a": float(entry_a.bpm),
+            "bpm_b": float(entry_b.bpm),
+            "camelot_score": round(camelot, 4),
+            "features": features,
+            "features_version": STYLE_FEATURES_VERSION if features is not None else None,
+        }
+
+    def _library_analyses() -> list[TrackAnalysis]:
+        return [r.analysis for r in studio.list_tracks()]
+
+    def _learning_summary() -> dict[str, Any]:
+        """O que o modelo embutido aprendeu, com os nomes dos estilos em pt-BR para a tela."""
+        out = studio.style_learner.summary()
+        out["recent"] = [
+            {
+                **item,
+                "winner_title": STYLE_TITLES.get(item["winner"], item["winner"]),
+                "loser_title": STYLE_TITLES.get(item["loser"], item["loser"]),
+            }
+            for item in out.get("recent", [])
+        ]
+        return out
+
+    @app.get("/api/learning")
+    def get_learning() -> dict[str, Any]:
+        studio.style_learner.ensure_fitted(_library_analyses())
+        return _learning_summary()
+
+    @app.post("/api/learning/reset")
+    def reset_learning() -> dict[str, Any]:
+        """Recomeçar do zero: o modelo volta a ser a regra. Nada é apagado; o que já foi gravado deixa de contar."""
+        studio.style_learner.reset()
+        return _learning_summary()
+
+    @app.post("/api/plan/transitions/{idx}/ab-test")
+    def start_ab_test(idx: int, req: Annotated[AbTestStartRequest | None, Body()] = None) -> dict[str, Any]:
+        """Compara às cegas o estilo desta transição com outra opção, para o modelo embutido aprender com o voto.
+
+        - Lado 1: o estilo que está no mix (ou, se você já o rejeitou aqui, o melhor que sobrou).
+        - Lado 2: o que o AutoMix escolheria hoje no lugar dele, quando o que aprendeu manda trocar. Senão, a
+          alternativa mais forte segundo o modelo, sorteada entre as empatadas (no começo todas empatam).
+        - As duas versões são renderizadas do zero pelo mesmo caminho (curvas DDSP + render), e a ordem (qual é
+          A, qual é B) é sorteada e fica só no servidor até o voto.
         """
+        excluded = {s for s in (req.exclude_styles if req is not None else []) if s in TRANSITION_STYLES}
         with studio._lock:
             plan, _ = studio.snapshot_plan()
             if plan is None or not (0 <= idx < len(plan.transitions)):
                 raise HTTPException(status_code=404, detail="Essa transição não existe mais no mix.")
-            model_path = studio.active_model_path
             base_dir = studio.plan_base_dir
             plan = copy.deepcopy(plan)
-        if not model_path or not Path(model_path).exists():
-            raise HTTPException(
-                status_code=400,
-                detail="Escolha um modelo treinado (em Modelo de IA) para comparar com a regra fixa.",
-            )
         entry_a, entry_b = plan.tracks[idx], plan.tracks[idx + 1]
         rec_a = studio.find_track_by_path(entry_a.file, base_dir)
         rec_b = studio.find_track_by_path(entry_b.file, base_dir)
@@ -2199,47 +2271,68 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
         def _run(job: Job) -> dict[str, Any]:
             tr = plan.transitions[idx]
-            ka = rec_a.analysis.key.transpose(entry_a.pitch_shift_semitones)
-            kb = rec_b.analysis.key.transpose(entry_b.pitch_shift_semitones)
-            camelot = harmonic_compatibility(ka, kb, allow_pitch_shift=False).score
-            ctx = build_transition_context(
-                rec_a.analysis.profile, rec_b.analysis.profile, entry_a.cue_out, entry_b.cue_in, tr.beats,
-                bpm_a=entry_a.bpm, bpm_b=entry_b.bpm, camelot_score=camelot,
-            )
+            window = _window_record(plan, idx, base_dir) or {}
+            camelot = float(window.get("camelot_score", 0.0))
+            b_scale = resolve_tempo_scale(entry_a.bpm, entry_b.bpm)
+            if b_scale == 0.5 and (
+                len(rec_b.analysis.profile) < 4 or entry_b.cue_in + 2 * tr.beats > len(rec_b.analysis.profile)
+            ):
+                b_scale = 1.0
             studio.jobs.update(job, progress=0.08, message=ab_test_step(0))
-            net_style, _, net_curves = TransitionPolicyNet.load_checkpoint(model_path).predict(ctx)
+            model = studio.style_learner.ensure_fitted(_library_analyses())
+            z = np.asarray(window["features"]) if window.get("features") is not None else np.zeros(STYLE_N_FEATURES)
             rule_style = rule_style_for_window(
                 rec_a.analysis, rec_b.analysis, entry_a.cue_out, entry_b.cue_in, tr.beats,
                 bpm_a=entry_a.bpm, bpm_b=entry_b.bpm,
             )
-            if net_style == rule_style:
-                studio.jobs.update(job, message=AB_TEST_SAME_STYLE)
-                title = STYLE_TITLES.get(rule_style, rule_style)
-                return {"same_style": True, "style": rule_style, "style_title": title}
+            current = tr.style
+            # O que o AutoMix escolheria hoje no lugar do estilo do mix (= o que ele aprendeu contra esse estilo)
+            choice_now = model.decide(z, current)
+
+            if current not in excluded:
+                first, first_role = current, "mix"
+            elif choice_now not in excluded:
+                first, first_role = choice_now, "model"
+            else:
+                first, first_role = model.challenger(z, "", exclude=excluded), "alternative"
+            if first is not None and choice_now != first and choice_now not in excluded:
+                second, second_role = choice_now, "model"
+            else:
+                second = model.challenger(z, first or "", exclude=excluded) if first is not None else None
+                second_role = "alternative"
+            if first is None or second is None:
+                studio.jobs.update(job, message=AB_TEST_EXHAUSTED)
+                fallback = first or current
+                return {
+                    "same_style": True,
+                    "exhausted": True,
+                    "style": fallback,
+                    "style_title": STYLE_TITLES.get(fallback, fallback),
+                    "message": AB_TEST_EXHAUSTED,
+                }
 
             variants: dict[str, TransitionSpec] = {}
-            b_scale = resolve_tempo_scale(entry_a.bpm, entry_b.bpm)
-            for who, style, init in (("rule", rule_style, None), ("net", net_style, net_curves)):
+            for side, style in (("first", first), ("second", second)):
                 stub = _style_variant(plan, idx, style, AutomationCurves.equal_power(33), camelot, base_dir=base_dir)
                 curves, _ = optimize_transition_ddsp(
                     rec_a.analysis.profile, rec_b.analysis.profile,
                     cue_out_a=entry_a.cue_out, cue_in_b=entry_b.cue_in, n_beats=tr.beats,
                     style=style, bpm_a=entry_a.bpm, bpm_b=entry_b.bpm, camelot_score=camelot,
-                    steps=120, init_curves=init, should_cancel=job.should_cancel,
+                    steps=120, init_curves=None, should_cancel=job.should_cancel,
                     loop_a=stub.loop_a, loop_b=stub.loop_b, stem_mode=stub.stem_mode, b_scale=b_scale,
                 )
-                variants[who] = _style_variant(plan, idx, style, curves, camelot, base_dir=base_dir)
+                variants[side] = _style_variant(plan, idx, style, curves, camelot, base_dir=base_dir)
             studio.jobs.update(job, progress=0.45, message=ab_test_step(1))
 
-            order = ["rule", "net"]
+            order = [("first", first, first_role), ("second", second, second_role)]
             random.SystemRandom().shuffle(order)
             test_id = uuid.uuid4().hex[:12]
             pid = studio.active_project.id
             clips: dict[str, dict[str, Any]] = {}
-            for n, (slot, who) in enumerate(zip(("a", "b"), order, strict=True)):
+            for n, (slot, (side, _, _)) in enumerate(zip(("a", "b"), order, strict=True)):
                 raise_if_cancelled(job.should_cancel)
                 out_wav = studio.workspace_dir / "previews" / f"abtest_{test_id}_{slot}.wav"
-                clip = _render_transition_clip(plan, idx, variants[who], out_wav, base_dir=base_dir)
+                clip = _render_transition_clip(plan, idx, variants[side], out_wav, base_dir=base_dir)
                 clips[slot] = {
                     "audio_url": _audio_url_for_artifact(out_wav, studio.workspace_dir, pid),
                     "total_duration_sec": clip["total_duration_sec"],
@@ -2266,15 +2359,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 studio.ab_tests[test_id] = {
                     "test_id": test_id,
                     "created_at": now_ts,
-                    "model_path": str(Path(model_path).expanduser().resolve()),
-                    "file_a": str(rec_a.path),
-                    "file_b": str(rec_b.path),
-                    "cue_out_a": int(entry_a.cue_out),
-                    "cue_in_b": int(entry_b.cue_in),
-                    "beats": int(tr.beats),
+                    **window,
                     "rule_style": rule_style,
-                    "net_style": net_style,
-                    "slots": {"a": order[0], "b": order[1]},
+                    "current_style": current,
+                    "model_style": choice_now,
+                    "styles": {"a": order[0][1], "b": order[1][1]},
+                    "roles": {"a": order[0][2], "b": order[1][2]},
                 }
             return {
                 "same_style": False,
@@ -2291,39 +2381,107 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
     @app.post("/api/ab-tests/{test_id}/vote")
     def vote_ab_test(test_id: str, req: AbVoteRequest) -> dict[str, Any]:
-        """Grava o voto do teste às cegas e só então revela qual versão era a regra e qual era o modelo."""
-        if req.choice not in ("a", "b", "same"):
-            raise HTTPException(status_code=400, detail="Voto inválido: escolha A, B ou tanto faz.")
+        """Grava o voto, ensina o modelo embutido na hora e só então revela o que era cada versão.
+
+        - A ou B: o estilo escolhido ganha do outro.
+        - "Nenhuma" + `preferred_style` (o estilo que você usaria): ele ganha dos dois que tocaram.
+        - Empate, ou "Nenhuma" sem estilo: fica registrado, mas não muda o modelo.
+        - "Nenhuma" com `ask_preferred`: revela as duas versões e espera o estilo que você usaria (os dois que
+          tocaram ficam de fora da escolha). Nada é gravado até esse segundo passo.
+        """
+        if req.choice not in ("a", "b", "same", "neither"):
+            raise HTTPException(status_code=400, detail="Voto inválido: escolha A, B, empate ou nenhuma.")
+        preferred_style: str | None = None
+        if req.preferred_style is not None:
+            clean_pref = req.preferred_style.strip()
+            if clean_pref:
+                if clean_pref not in TRANSITION_STYLES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Estilo preferido inválido: {clean_pref!r}.",
+                    )
+                preferred_style = clean_pref
+        reveal_only = req.choice == "neither" and req.ask_preferred and preferred_style is None
         with studio._lock:
-            test = studio.ab_tests.pop(test_id, None)
+            test = studio.ab_tests.get(test_id)
+            if test is not None and test.get("awaiting_preferred") and req.choice != "neither":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Você já marcou Nenhuma: escolha o estilo que usaria ou pule.",
+                )
+            if test is not None and reveal_only:
+                test["awaiting_preferred"] = True
+            else:
+                test = studio.ab_tests.pop(test_id, None)
         if test is None:
             raise HTTPException(status_code=404, detail="Esse teste de escuta não existe mais. Prepare outro.")
-        winner = "tie" if req.choice == "same" else test["slots"][req.choice]
+        styles, roles = test["styles"], test["roles"]
+
+        def _title(style: str | None) -> str | None:
+            return None if style is None else STYLE_TITLES.get(style, style)
+
+        reveal = {
+            "a_role": roles["a"],
+            "b_role": roles["b"],
+            "a_style": styles["a"],
+            "b_style": styles["b"],
+            "a_style_title": _title(styles["a"]),
+            "b_style_title": _title(styles["b"]),
+            "current_style": test["current_style"],
+            "current_style_title": _title(test["current_style"]),
+        }
+        if reveal_only:
+            return {
+                "winner": "neither", "choice": "neither", **reveal, "needs_preferred": True,
+                "preferred_style": None, "preferred_style_title": None, "learned": [],
+                "learning": _learning_summary(),
+            }
+        positive: str | None
+        if req.choice == "same":
+            winner, positive, rejected = "tie", None, []
+        elif req.choice == "neither":
+            winner, positive = "neither", preferred_style
+            rejected = [s for s in dict.fromkeys([styles["a"], styles["b"]]) if s != positive]
+        else:
+            other = "b" if req.choice == "a" else "a"
+            winner, positive, rejected = roles[req.choice], styles[req.choice], [styles[other]]
+            preferred_style = None  # só vale junto com "Nenhuma"
+        window_keys = (
+            "file_a", "file_b", "analysis_a", "analysis_b", "cue_out_a", "cue_in_b", "beats",
+            "bpm_a", "bpm_b", "camelot_score", "features", "features_version",
+        )
         studio.append_listening_result({
+            "v": 3,
             "test_id": test["test_id"],
             "created_at": test["created_at"],
             "voted_at": time.time(),
-            "model_path": test["model_path"],
-            "file_a": test["file_a"],
-            "file_b": test["file_b"],
-            "cue_out_a": test["cue_out_a"],
-            "cue_in_b": test["cue_in_b"],
-            "beats": test["beats"],
+            **{k: test.get(k) for k in window_keys},
             "rule_style": test["rule_style"],
-            "net_style": test["net_style"],
-            "a_is": test["slots"]["a"],
+            "current_style": test["current_style"],
+            "model_style": test["model_style"],
+            "style_a": styles["a"],
+            "style_b": styles["b"],
+            "role_a": roles["a"],
+            "role_b": roles["b"],
             "choice": req.choice,
             "winner": winner,
+            "positive_style": positive,
+            "rejected_styles": rejected,
+            "preferred_style": preferred_style,
         })
+        studio.style_learner.refit(_library_analyses())
         return {
             "winner": winner,
-            "a_is": test["slots"]["a"],
-            "b_is": test["slots"]["b"],
-            "rule_style": test["rule_style"],
-            "net_style": test["net_style"],
-            "rule_style_title": STYLE_TITLES.get(test["rule_style"], test["rule_style"]),
-            "net_style_title": STYLE_TITLES.get(test["net_style"], test["net_style"]),
-            "listening_tests": studio.listening_summary(studio.active_model_path),
+            "choice": req.choice,
+            **reveal,
+            "needs_preferred": False,
+            "preferred_style": preferred_style,
+            "preferred_style_title": _title(preferred_style),
+            "learned": [
+                {"winner": positive, "winner_title": _title(positive), "loser": r, "loser_title": _title(r)}
+                for r in rejected
+            ] if positive is not None else [],
+            "learning": _learning_summary(),
         }
 
     # --- Endpoints de Renderização Master & Prévia ---
@@ -2468,6 +2626,20 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     raise_if_cancelled(job.should_cancel)
                     studio.last_render = render_info
                     studio.save_project()
+                # Trocas de estilo feitas à mão que chegaram até esta exportação ensinam o modelo embutido
+                exported_edits = studio.take_exported_style_edits(plan, base_dir)
+                for edit in exported_edits:
+                    window = _window_record(plan, int(edit["index"]), base_dir)
+                    if window is not None:
+                        studio.style_learner.record_edit({
+                            **window,
+                            "from_style": edit["from_style"],
+                            "to_style": edit["to_style"],
+                            "edited_at": edit.get("edited_at"),
+                            "exported_at": time.time(),
+                        })
+                if exported_edits:
+                    studio.style_learner.refit(_library_analyses())
             except OperationCancelled:
                 for created in created_files:
                     try:
@@ -2652,169 +2824,6 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     })
 
         return {"tracks": items, "compatible_pairs": pairs}
-
-    # --- Endpoints de Treinamento da Rede Neural (`TransitionPolicyNet`) ---
-
-    @app.post("/api/train")
-    def start_training(req: TrainRequest) -> dict[str, Any]:
-        records = studio.list_tracks()
-        if req.track_ids:
-            by_id = {r.track_id: r for r in records}
-            selected = [by_id[tid] for tid in req.track_ids if tid in by_id]
-        else:
-            selected = records
-
-        if not selected:
-            raise HTTPException(
-                status_code=400,
-                detail="Adicione pelo menos 1 música para treinar o modelo.",
-            )
-
-        out_name = Path(req.output_name).name
-        if not out_name.endswith(".pt"):
-            out_name += ".pt"
-        out_path = (studio.models_dir / out_name).resolve()
-
-        def _run(job: Job) -> dict[str, Any]:
-            history: list[dict[str, Any]] = []
-            reviewed = load_reviewed_transitions(studio.reviewed_dataset_path) if req.use_reviewed else []
-            studio.jobs.update(
-                job,
-                progress=0.05,
-                message=f"Preparando exemplos de treino com {plural(len(selected), 'música', 'músicas')}…",
-                log=(
-                    f"Treinando TransitionPolicyNet (até {req.epochs} épocas, "
-                    f"{req.n_pairs} pares, lr={req.lr}, device={req.device}) + "
-                    f"{len(reviewed)} transições revisadas pela IA"
-                    f"{' (com as trocas forçadas por bandeira)' if req.include_flag_forced else ''}"
-                ),
-                extra={"history": []},
-            )
-            # Fases: validação cruzada das revisadas (se houver) e depois o treino do modelo salvo
-            phase = {"cv": False}
-
-            def _on_fold_epoch(fold: int, n_folds: int, ep: int, total_ep: int, val_loss: float) -> None:
-                phase["cv"] = True
-                done = ((fold - 1) * total_ep + ep) / max(1, n_folds * total_ep)
-                studio.jobs.update(
-                    job,
-                    progress=0.06 + 0.64 * done,
-                    message=(
-                        f"Testando em pares de músicas fora do treino: parte {fold} de {n_folds}, "
-                        f"rodada {ep} de {total_ep}"
-                    ),
-                    log=(
-                        f"  Dobra {fold}/{n_folds} · época {ep:02d}/{total_ep}: val_loss={val_loss:.4f}"
-                        if ep == total_ep
-                        else None
-                    ),
-                )
-
-            def _on_epoch(ep: int, total_ep: int, loss: float, acc: float) -> None:
-                point = {"epoch": ep, "loss": round(loss, 4), "accuracy": round(acc * 100.0, 1)}
-                history.append(point)
-                should_log = ep == 1 or ep % max(1, total_ep // 8) == 0 or ep == total_ep
-                ep_log = f"  Época {ep:02d}/{total_ep}: loss={loss:.4f} | style_acc={acc * 100:.1f}%"
-                lo, span = (0.70, 0.28) if phase["cv"] else (0.08, 0.90)
-                studio.jobs.update(
-                    job,
-                    progress=lo + span * (ep / max(1, total_ep)),
-                    message=f"Treinando o modelo final: rodada {ep} de {total_ep}",
-                    log=ep_log if should_log else None,
-                    extra={"history": list(history)},
-                )
-
-            model, report = train_policy_net(
-                [r.analysis for r in selected],
-                output_path=None,
-                epochs=req.epochs,
-                n_pairs=req.n_pairs,
-                batch_size=req.batch_size,
-                lr=req.lr,
-                device=req.device,
-                on_epoch=_on_epoch,
-                reviewed_examples=reviewed,
-                include_flag_forced=req.include_flag_forced,
-                on_fold_epoch=_on_fold_epoch,
-                should_cancel=job.should_cancel,
-            )
-
-            def _pct(x: float | None) -> float | None:
-                return None if x is None else round(x * 100.0, 1)
-
-            def _pct_ci(ci: tuple[float, float] | None) -> list[float] | None:
-                return None if ci is None else [round(ci[0] * 100.0, 1), round(ci[1] * 100.0, 1)]
-
-            summary: dict[str, Any] = {
-                "epochs": report.epochs,
-                "max_epochs": report.max_epochs,
-                "best_epoch": report.best_epoch,
-                "epoch_selection": report.epoch_selection,
-                "selection_curve": list(report.selection_curve),
-                "initial_loss": round(report.initial_loss, 4),
-                "final_loss": round(report.final_loss, 4),
-                "style_accuracy": _pct(report.style_accuracy),
-                # Imitação da regra fixa em pares de músicas fora do treino (não mede as revisões)
-                "val_loss": None if report.val_loss is None else round(report.val_loss, 4),
-                "val_style_accuracy": _pct(report.val_style_accuracy),
-                "rule_val_examples": report.rule_val_examples,
-                "rule_val_pairs": report.rule_val_pairs,
-                "reviewed_examples": report.reviewed_examples,
-                "reviewed_style_changed": report.reviewed_style_changed,
-                "reviewed_skipped": report.reviewed_skipped,
-                "reviewed_forced": report.reviewed_forced,
-                "reviewed_forced_excluded": report.reviewed_forced_excluded,
-                "reviewed_free": report.reviewed_free,
-                "reviewed_unknown": report.reviewed_unknown,
-                "reviewed_val_scheme": report.reviewed_val_scheme,
-                "reviewed_val_folds": report.reviewed_val_folds,
-                "reviewed_val_examples": report.reviewed_val_examples,
-                "reviewed_val_pairs": report.reviewed_val_pairs,
-                "reviewed_val_net_agreement": _pct(report.reviewed_val_net_agreement),
-                "reviewed_val_rule_agreement": _pct(report.reviewed_val_rule_agreement),
-                "reviewed_val_net_ci": _pct_ci(report.reviewed_val_net_ci),
-                "reviewed_val_rule_ci": _pct_ci(report.reviewed_val_rule_ci),
-                "reviewed_val_both": report.reviewed_val_both,
-                "reviewed_val_net_only": report.reviewed_val_net_only,
-                "reviewed_val_rule_only": report.reviewed_val_rule_only,
-                "reviewed_val_neither": report.reviewed_val_neither,
-                "class_weights": dict(report.class_weights),
-                "checkpoint_path": str(out_path),
-            }
-            with studio._lock:
-                raise_if_cancelled(job.should_cancel)
-                model.cpu()
-                saved_ckpt = str(model.save_checkpoint(out_path, metadata=report.to_metadata()))
-                report.checkpoint_path = saved_ckpt
-                summary["checkpoint_path"] = saved_ckpt
-                studio.train_history = list(history)
-                studio.last_train = summary
-                studio.save_training_state()
-            studio.jobs.update(
-                job,
-                message=train_done(
-                    summary["val_style_accuracy"],
-                    reviewed_examples=report.reviewed_examples,
-                    net_agreement_pct=summary["reviewed_val_net_agreement"],
-                    rule_agreement_pct=summary["reviewed_val_rule_agreement"],
-                    net_ci_pct=summary["reviewed_val_net_ci"],
-                ),
-                log=(
-                    f"✓ Checkpoint salvo em: {out_path} | {report.epochs} de {report.max_epochs} épocas "
-                    f"(escolha: {report.epoch_selection}) | loss {report.initial_loss:.3f} → "
-                    f"{report.final_loss:.3f} | imitação da regra (pares fora do treino): "
-                    f"{summary['val_style_accuracy']}% | revisadas: {report.reviewed_examples} "
-                    f"({report.reviewed_style_changed} com estilo mudado, {report.reviewed_forced} forçadas por "
-                    f"bandeira, {report.reviewed_forced_excluded} fora do treino, {report.reviewed_skipped} "
-                    f"descartadas) | acordo com a revisão ({report.reviewed_val_scheme}): rede "
-                    f"{summary['reviewed_val_net_agreement']}% {summary['reviewed_val_net_ci']} · regra "
-                    f"{summary['reviewed_val_rule_agreement']}% {summary['reviewed_val_rule_ci']}"
-                ),
-            )
-            return {**summary, "history": list(history), "models": studio.discover_models()}
-
-        job = studio.jobs.submit("train", _run)
-        return {"job_id": job.id}
 
     @app.get("/")
     def api_root() -> dict[str, Any]:

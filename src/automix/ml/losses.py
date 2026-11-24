@@ -103,6 +103,11 @@ def style_weight_table(styles: tuple[TransitionStyle, ...] = TRANSITION_STYLES) 
     return torch.tensor(rows, dtype=torch.float32)
 
 
+def drop_style_mask(styles: tuple[TransitionStyle, ...] = TRANSITION_STYLES) -> torch.Tensor:
+    """Máscara booleana `(n_estilos,)` indicando quais estilos usam envelope de tensão-liberação (drop/cut)."""
+    return torch.tensor([bool(weights_for_style(s).is_drop_style) for s in styles], dtype=torch.bool)
+
+
 def _per_sample_mean(x: torch.Tensor) -> torch.Tensor:
     """Média de tudo exceto a dimensão do lote: `(B, ...)` -> `(B,)`."""
     return x.reshape(x.shape[0], -1).mean(dim=1)
@@ -120,6 +125,8 @@ class PsychoacousticMixLoss(nn.Module):
         ctx: TransitionContext,
         curves: DecodedCurves,
         mix: dict[str, torch.Tensor],
+        *,
+        is_drop_style: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Cada termo da perda separado por exemplo do lote: `{nome: (B,)}`, chaves de `WEIGHT_FIELDS`."""
         t = ctx.low_a.shape[1]
@@ -141,8 +148,13 @@ class PsychoacousticMixLoss(nn.Module):
             u < 0.25, lin_loud, torch.where(u < 0.50, lin_loud * loud_dip, mix["ref_b_loud"])
         )
 
-        target_loud = tension_loud if self.w.is_drop_style else lin_loud
-        target_low = tension_low if self.w.is_drop_style else lin_low
+        if is_drop_style is not None:
+            drop_m = is_drop_style.to(device=ctx.low_a.device, dtype=torch.bool).view(-1, 1)
+            target_loud = torch.where(drop_m, tension_loud, lin_loud)
+            target_low = torch.where(drop_m, tension_low, lin_low)
+        else:
+            target_loud = tension_loud if self.w.is_drop_style else lin_loud
+            target_low = tension_low if self.w.is_drop_style else lin_low
 
         log_mix = torch.log(mix["mix_loud"] + eps)
         log_ref = torch.log(target_loud + eps)

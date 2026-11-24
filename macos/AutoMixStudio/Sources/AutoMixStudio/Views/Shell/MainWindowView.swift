@@ -21,7 +21,7 @@ public struct MainWindowView: View {
     }
 
     private var toolTabs: [StudioTab] {
-        [.console, .camelot, .fxlab, .trainer, .yaml]
+        [.console, .camelot, .fxlab, .yaml]
     }
 
     private var sidebarSelection: Binding<StudioTab?> {
@@ -162,8 +162,6 @@ public struct MainWindowView: View {
             return store.tracks.count
         case .mix:
             return store.plan?.transitions.count ?? 0
-        case .trainer:
-            return store.isTraining ? 0 : store.models.count
         default:
             return 0
         }
@@ -189,10 +187,6 @@ public struct MainWindowView: View {
                 .font(.caption)
                 .foregroundStyle(Color.studioOK)
                 .help("Mix já exportado")
-        case .trainer where store.isTraining:
-            ProgressView()
-                .controlSize(.mini)
-                .help("Treinando modelo…")
         default:
             EmptyView()
         }
@@ -238,8 +232,6 @@ public struct MainWindowView: View {
             CamelotWheelView(store: store)
         case .fxlab:
             FxLabView(store: store)
-        case .trainer:
-            TrainerView(store: store)
         case .yaml:
             YamlEditorView(store: store)
         }

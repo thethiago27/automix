@@ -271,26 +271,176 @@ def test_operation_cancelled_is_raised_by_ddsp_checkpoint() -> None:
     assert calls["n"] == 4
 
 
-def test_listening_votes_reveal_and_count_per_model(tmp_path: Path) -> None:
-    state, client = _studio(tmp_path)
-    r = client.post("/api/plan/transitions/0/ab-test")
-    assert r.status_code == 400  # sem modelo em uso não há o que comparar
+def _onehot_features() -> list[float]:
+    """Traços de uma virada (um 1 por traço, ver `style_learner.TRAITS`)."""
+    from automix.ml.style_learner import N_FEATURES
 
-    model = str((tmp_path / "m.pt").resolve())
-    state.active_model_path = model
-    state.ab_tests["t1"] = {
-        "test_id": "t1", "created_at": time.time(), "model_path": model, "file_a": "/a.wav", "file_b": "/b.wav",
-        "cue_out_a": 56, "cue_in_b": 0, "beats": 16, "rule_style": "bass_swap", "net_style": "echo_out",
-        "slots": {"a": "net", "b": "rule"},
+    feats = [0.0] * N_FEATURES
+    for i in (0, 3, 8, 10, 13, 16):
+        feats[i] = 1.0
+    return feats
+
+
+def test_ab_votes_teach_the_builtin_model_right_away(tmp_path: Path) -> None:
+    import json
+
+    import numpy as np
+
+    state, client = _studio(tmp_path)
+    feats = _onehot_features()
+    base = {
+        "test_id": "t1", "created_at": time.time(), "file_a": "/a.wav", "file_b": "/b.wav",
+        "cue_out_a": 56, "cue_in_b": 0, "beats": 16, "bpm_a": 124.0, "bpm_b": 124.0, "camelot_score": 0.9,
+        "features": feats, "features_version": 1,
+        "rule_style": "bass_swap", "current_style": "bass_swap", "model_style": "bass_swap",
+        "styles": {"a": "echo_out", "b": "bass_swap"}, "roles": {"a": "alternative", "b": "mix"},
     }
+    state.ab_tests["t1"] = dict(base)
     assert client.post("/api/ab-tests/t1/vote", json={"choice": "x"}).status_code == 400
+    assert client.post(
+        "/api/ab-tests/t1/vote", json={"choice": "neither", "preferred_style": "estilo_invalido"},
+    ).status_code == 400
     vote = client.post("/api/ab-tests/t1/vote", json={"choice": "a"})
     assert vote.status_code == 200
     data = vote.json()
-    assert data["winner"] == "net" and data["a_is"] == "net" and data["rule_style"] == "bass_swap"
-    assert data["listening_tests"]["model"] == {"total": 1, "net_wins": 1, "rule_wins": 0, "ties": 0}
+    assert data["winner"] == "alternative" and data["a_style"] == "echo_out" and data["b_role"] == "mix"
+    assert [(x["winner"], x["loser"]) for x in data["learned"]] == [("echo_out", "bass_swap")]
+    assert data["learning"]["votes"] == 1 and data["learning"]["preferences"] == 1
+    # Aprendeu na hora: nesta virada o modelo embutido já troca a regra pelo estilo votado
+    assert state.style_learner.model().decide(np.asarray(feats), "bass_swap") == "echo_out"
     assert client.post("/api/ab-tests/t1/vote", json={"choice": "a"}).status_code == 404  # um voto por teste
-    assert state.listening_summary(None)["all"]["total"] == 1
+
+    # "Nenhuma" sem estilo escolhido: fica registrado, não ensina e não mexe no plano
+    plan_version_before = state.plan_version
+    state.ab_tests["t2"] = {
+        **base, "test_id": "t2",
+        "styles": {"a": "bass_swap", "b": "riser_drop_swap"}, "roles": {"a": "mix", "b": "alternative"},
+    }
+    dn = client.post("/api/ab-tests/t2/vote", json={"choice": "neither"}).json()
+    assert dn["winner"] == "neither" and dn["learned"] == [] and dn["preferred_style"] is None
+    assert dn["learning"]["votes"] == 1 and dn["learning"]["votes_total"] == 2
+    assert state.plan_version == plan_version_before
+
+    # "Nenhuma" + o estilo que usaria: ele ganha dos dois que tocaram
+    state.ab_tests["t3"] = {
+        **base, "test_id": "t3",
+        "styles": {"a": "bass_swap", "b": "riser_drop_swap"}, "roles": {"a": "mix", "b": "alternative"},
+    }
+    dp = client.post("/api/ab-tests/t3/vote", json={"choice": "neither", "preferred_style": "filter_sweep"}).json()
+    assert dp["preferred_style"] == "filter_sweep" and dp["preferred_style_title"]
+    assert {(x["winner"], x["loser"]) for x in dp["learned"]} == {
+        ("filter_sweep", "bass_swap"), ("filter_sweep", "riser_drop_swap"),
+    }
+    assert dp["learning"]["votes"] == 2
+
+    lines = [
+        json.loads(ln)
+        for ln in state.listening_tests_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert [ln["v"] for ln in lines] == [3, 3, 3]
+    assert lines[0]["positive_style"] == "echo_out" and lines[0]["rejected_styles"] == ["bass_swap"]
+    assert lines[1]["positive_style"] is None and lines[1]["rejected_styles"] == ["bass_swap", "riser_drop_swap"]
+    assert lines[2]["preferred_style"] == "filter_sweep" and lines[2]["features"] == feats
+    # Os votos do modelo embutido não entram no placar antigo regra × rede
+    assert state.listening_summary(None)["all"]["total"] == 0
+    assert client.get("/api/state").json()["learning"]["votes"] == 2
+
+    # Recomeçar do zero: volta a ser a regra, sem apagar nada
+    reset = client.post("/api/learning/reset").json()
+    assert reset["votes"] == 0 and reset["preferences"] == 0
+    assert state.style_learner.model().is_empty
+    assert len(state.listening_tests_path.read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_neither_reveals_first_and_then_takes_the_style_the_user_would_use(tmp_path: Path) -> None:
+    state, client = _studio(tmp_path)
+    state.ab_tests["t1"] = {
+        "test_id": "t1", "created_at": time.time(), "file_a": "/a.wav", "file_b": "/b.wav",
+        "cue_out_a": 56, "cue_in_b": 0, "beats": 16, "features": _onehot_features(), "features_version": 1,
+        "rule_style": "bass_swap", "current_style": "backspin_cut", "model_style": "bass_swap",
+        "styles": {"a": "backspin_cut", "b": "bass_swap"}, "roles": {"a": "mix", "b": "model"},
+    }
+    # 1º passo: revela o que era cada versão, sem gravar nada
+    first = client.post("/api/ab-tests/t1/vote", json={"choice": "neither", "ask_preferred": True}).json()
+    assert first["needs_preferred"] is True and first["learned"] == []
+    assert (first["a_style"], first["a_role"], first["b_style"], first["b_role"]) == (
+        "backspin_cut", "mix", "bass_swap", "model",
+    )
+    assert not state.listening_tests_path.exists()
+    # Depois de ver as respostas não dá para trocar o voto por A ou B
+    assert client.post("/api/ab-tests/t1/vote", json={"choice": "a"}).status_code == 400
+    # 2º passo: o estilo que usaria ganha dos dois que tocaram
+    second = client.post(
+        "/api/ab-tests/t1/vote", json={"choice": "neither", "preferred_style": "filter_sweep"},
+    ).json()
+    assert second["needs_preferred"] is False
+    assert {(x["winner"], x["loser"]) for x in second["learned"]} == {
+        ("filter_sweep", "backspin_cut"), ("filter_sweep", "bass_swap"),
+    }
+    assert second["learning"]["votes"] == 1
+    assert len(state.listening_tests_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert client.post("/api/ab-tests/t1/vote", json={"choice": "neither"}).status_code == 404
+
+
+def test_manual_style_change_teaches_the_model_only_when_exported(tmp_path: Path) -> None:
+    import json
+
+    from tests.test_render import _track
+
+    state = StudioState(workspace_dir=tmp_path / "ws")
+    entries: list[TrackEntry] = []
+    for name in ("a", "b"):
+        wav = _track(tmp_path / f"{name}.wav", 124.0, pad_hz=600.0 if name == "a" else 760.0, seconds=36.0)
+        ana = _make_synthetic_analysis(str(wav), bpm=124.0, key_str="8A")
+        state.upsert_track(wav, ana)
+        entries.append(TrackEntry(id=name, file=str(wav), bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56))
+    plan = MixPlan(
+        tracks=entries,
+        transitions=[
+            TransitionSpec(from_id="a", to_id="b", style="bass_swap", beats=8, tempo_ramp="s_curve",
+                           curves=AutomationCurves.bass_swap_template(33)),
+        ],
+        master=MasterConfig(),
+    )
+    plan.validate()
+    state.plan = plan
+    state.plan_base_dir = tmp_path
+    client = TestClient(create_app(state))
+
+    # Trocar e voltar ao estilo original não deixa nada esperando
+    assert client.put("/api/plan/transitions/0", json={"style": "echo_out"}).status_code == 200
+    assert len(state.pending_style_edits) == 1
+    assert client.put("/api/plan/transitions/0", json={"style": "bass_swap"}).status_code == 200
+    assert state.pending_style_edits == {}
+
+    # Troca de verdade: só ensina depois da exportação
+    assert client.put("/api/plan/transitions/0", json={"style": "echo_out"}).status_code == 200
+    assert client.put("/api/plan/transitions/0", json={"style": "filter_sweep"}).status_code == 200
+    (pending,) = state.pending_style_edits.values()
+    assert (pending["from_style"], pending["to_style"]) == ("bass_swap", "filter_sweep")
+    assert client.get("/api/learning").json()["edits"] == 0
+    # Fica gravada no projeto (sobrevive a fechar o app antes de exportar)
+    manifest = json.loads((state.workspace_dir / "project.json").read_text(encoding="utf-8"))
+    assert [e["to_style"] for e in manifest["pending_style_edits"]] == ["filter_sweep"]
+
+    r = client.post("/api/render", json={"format": "wav", "include_preview": False})
+    assert r.status_code == 200
+    assert _wait_job(client, r.json()["job_id"], timeout=120.0)["status"] == "done"
+    learning = client.get("/api/learning").json()
+    assert learning["edits"] == 1
+    assert (learning["recent"][0]["winner"], learning["recent"][0]["loser"]) == ("filter_sweep", "bass_swap")
+    assert state.pending_style_edits == {}
+    rows = [
+        json.loads(ln)
+        for ln in (state.training_dir / "style_edits.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(rows) == 1 and rows[0]["features_version"] == 1 and len(rows[0]["features"]) > 0
+
+    # Exportar de novo sem trocar nada não conta a mesma troca outra vez
+    r2 = client.post("/api/render", json={"format": "wav", "include_preview": False})
+    assert _wait_job(client, r2.json()["job_id"], timeout=120.0)["status"] == "done"
+    assert client.get("/api/learning").json()["edits"] == 1
 
 
 def test_cancel_between_llm_turns_stops_the_real_agent_without_extra_calls() -> None:
@@ -443,40 +593,6 @@ def test_pending_review_conflict_with_notes_only_yaml_edit(tmp_path: Path, gated
     assert forced.status_code == 200
     assert state.plan.transitions[0].style == "echo_out"
     assert state.pending_review is None
-
-
-def test_cancel_training_does_not_save_checkpoint_or_overwrite_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    state, client = _studio(tmp_path)
-    prior_history = [{"epoch": 1, "loss": 0.85, "accuracy": 40.0}]
-    prior_report = {"epochs": 1}
-    state.train_history = list(prior_history)
-    state.last_train = dict(prior_report)
-    state.save_training_state()
-
-    started = threading.Event()
-    release = threading.Event()
-
-    def _fake_train(*args: Any, **kwargs: Any) -> Any:
-        started.set()
-        assert release.wait(10)
-        raise_if_cancelled(kwargs.get("should_cancel"))
-        raise AssertionError("esperava OperationCancelled")
-
-    monkeypatch.setattr(server_mod, "train_policy_net", _fake_train)
-    r = client.post("/api/train", json={"output_name": "cancelled_model.pt", "epochs": 6, "n_pairs": 16})
-    assert r.status_code == 200
-    job_id = r.json()["job_id"]
-    assert started.wait(10)
-    assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 200
-    release.set()
-
-    done = _wait_job(client, job_id)
-    assert done["status"] == "cancelled"
-    assert not (state.models_dir / "cancelled_model.pt").exists()
-    assert state.train_history == prior_history
-    assert state.last_train == prior_report
 
 
 def test_render_with_master_change_returns_updated_plan_and_etag(

@@ -239,14 +239,29 @@ class BeatSpectralProfile:
             mfcc=self.mfcc[:, idx],
         )
 
-    def to_feature_matrix(self) -> np.ndarray:
-        """Retorna matriz (N, D) normalizada de características por batida para ML."""
+    def to_feature_matrix(
+        self,
+        *,
+        rms_ref: float | None = None,
+        peak_ref: float | None = None,
+    ) -> np.ndarray:
+        """Retorna matriz (N, D) normalizada de características por batida para ML.
+
+        Quando `rms_ref` / `peak_ref` são fornecidos (ex.: percentil 95 da faixa inteira), preserva o
+        contraste de energia entre seções (outro calmo vs drop) em janelas recortadas.
+        """
         n = len(self)
-        e_norm = self.energy_normalized()
+        if rms_ref is not None and rms_ref > 1e-8:
+            e_norm = np.clip(self.rms / float(rms_ref), 0.0, 1.0)
+        else:
+            e_norm = self.energy_normalized()
         low_n = np.clip((self.low_db + 60.0) / 60.0, 0.0, 1.0)
         mid_n = np.clip((self.mid_db + 60.0) / 60.0, 0.0, 1.0)
         high_n = np.clip((self.high_db + 60.0) / 60.0, 0.0, 1.0)
-        peak_scale = float(np.percentile(self.peak, 95)) + 1e-8
+        if peak_ref is not None and peak_ref > 1e-8:
+            peak_scale = float(peak_ref)
+        else:
+            peak_scale = float(np.percentile(self.peak, 95)) + 1e-8
         peak_n = np.clip(self.peak / peak_scale, 0.0, 1.0)
         cent_n = np.clip(self.centroid / 8000.0, 0.0, 1.0)
 

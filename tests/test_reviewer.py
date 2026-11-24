@@ -710,7 +710,7 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     assert saved in (0, 1)
     if gui_rev["score_after"] < gui_rev["score_before"]:
         assert saved == 0
-    assert st["training_data"]["reviewed_transitions"] == saved
+    assert len(load_reviewed_transitions(state.reviewed_dataset_path)) == saved
 
     # 6. Auto-plan com `auto_review=True` em uma única chamada (CLI + GUI).
     # A IA aprova sem ajustes: a nota não cai, então a transição vira exemplo de treino.
@@ -739,7 +739,10 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     gui_examples = load_reviewed_transitions(state.reviewed_dataset_path)
     assert 1 <= len(gui_examples) <= saved + 1  # a mesma janela revisada de novo conta uma vez só
     assert {gui_examples[-1].file_a, gui_examples[-1].file_b} == {str(p.resolve()) for p in paths}
-    assert client.get("/api/state").json()["training_data"]["reviewed_transitions"] == len(gui_examples)
+    # O modelo embutido lê essas revisões; só as que trocaram o estilo viram comparação
+    assert client.get("/api/learning").json()["reviews"] == sum(
+        1 for ex in gui_examples if ex.style_changed and ex.label_origin != "forced"
+    )
 
     auto_cli_yaml = tmp_path / "auto_reviewed.yaml"
     rc_auto_rev = cli_main([

@@ -201,7 +201,6 @@ extension StudioTab {
         case .console: return "DJ Console"
         case .camelot: return "Camelot"
         case .fxlab: return "FX Lab"
-        case .trainer: return "Treinador IA"
         case .yaml: return "YAML"
         }
     }
@@ -214,7 +213,6 @@ extension StudioTab {
         case .console: return "opticaldisc"
         case .camelot: return "circle.hexagongrid"
         case .fxlab: return "wand.and.stars"
-        case .trainer: return "brain.head.profile"
         case .yaml: return "curlybraces"
         }
     }

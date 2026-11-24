@@ -175,6 +175,7 @@ def test_cancel_and_conflict_messages_are_plain() -> None:
         messages.PLAN_CHANGED_409,
         messages.PENDING_REVIEW_CONFLICT_409,
         messages.AB_TEST_SAME_STYLE,
+        messages.AB_TEST_EXHAUSTED,
         *(messages.ab_test_step(i) for i in range(4)),
     ):
         _assert_plain(text)

@@ -164,6 +164,10 @@ def review_conflict(n_user_changes: int) -> str:
 
 
 AB_TEST_SAME_STYLE = "A regra fixa e o modelo escolhem o mesmo estilo aqui: não há o que comparar."
+AB_TEST_EXHAUSTED = (
+    "Todos os estilos disponíveis já foram descartados nesta transição. "
+    "Recomece as sugestões ou escolha um estilo manualmente."
+)
 _AB_TEST_STEPS = (
     "Perguntando ao modelo e à regra fixa qual estilo usar…",
     "Ajustando as curvas das duas versões…",

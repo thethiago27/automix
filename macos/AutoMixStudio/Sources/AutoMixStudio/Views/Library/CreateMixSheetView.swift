@@ -18,7 +18,6 @@ public struct CreateMixSheetView: View {
     @State private var addTrackFx: Bool = true
     @State private var allowLoops: Bool = true
     @State private var allowCuts: Bool = true
-    @State private var selectedModelPath: String? = nil
 
     @State private var autoReview: Bool = false
     @State private var reviewModel: String = "anthropic/claude-sonnet-5.5"
@@ -129,7 +128,9 @@ public struct CreateMixSheetView: View {
         }
         .frame(width: 620, height: 720)
         .onAppear {
-            selectedModelPath = store.activeModelPath
+            if store.learning?.fitted != true {
+                Task { await store.refreshLearning() }
+            }
             if let defModel = store.health?.llmReview?.defaultModel, !defModel.isEmpty {
                 reviewModel = defModel
             }
@@ -454,11 +455,10 @@ public struct CreateMixSheetView: View {
                 }
                 .toggleStyle(.switch)
 
-                Picker("Modelo de política DJ", selection: $selectedModelPath) {
-                    Text("Padrão (não precisa de treino)").tag(Optional<String>.none)
-                    ForEach(store.models) { model in
-                        Text(model.name).tag(Optional<String>.some(model.path))
-                    }
+                if let learning = store.learning, !learning.isEmpty {
+                    Text("Os estilos seguem a regra fixa e o que o AutoMix já aprendeu com você.")
+                        .font(.caption)
+                        .foregroundStyle(Color.studioMuted)
                 }
             }
         }
@@ -498,7 +498,6 @@ public struct CreateMixSheetView: View {
             allowLoops: allowLoops,
             allowCuts: allowCuts,
             ddspSteps: ddspSteps,
-            modelPath: selectedModelPath,
             autoReview: autoReview,
             reviewModel: autoReview ? reviewModel : nil,
             reviewApiKey: (autoReview && !trimmedKey.isEmpty) ? trimmedKey : nil,

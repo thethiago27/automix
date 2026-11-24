@@ -24,6 +24,8 @@ from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
 from ..io import find_sidecar_analysis, load_analysis_for, load_mixplan, save_analysis, save_mixplan
 from ..ml import load_reviewed_transitions
+from ..ml.review_dataset import load_listening_feedback
+from ..ml.style_learner import StyleLearner
 from ..render import save_audio
 from .messages import job_cancelled, job_cancelling, job_failure
 from .projects import (
@@ -583,6 +585,8 @@ class StudioState:
         self.listening_tests_path = self.training_dir / "listening_tests.jsonl"
         # Testes A/B gerados e ainda sem voto (o que é A e o que é B fica só aqui até o voto)
         self.ab_tests: dict[str, dict[str, Any]] = {}
+        # Modelo de estilo embutido: começa igual à regra e aprende com votos, trocas à mão e revisões
+        self.style_learner = StyleLearner(self.training_dir)
 
         # Versão do plano: contador que nunca volta (nem ao trocar de projeto) e sobe a cada troca de
         # `self.plan`. É o validador do lost update: quem leu o plano na versão v só grava se ainda é v.
@@ -607,7 +611,9 @@ class StudioState:
         self.last_review: dict[str, Any] | None = None
         self.transition_auditions: dict[int, dict[str, Any]] = {}
         self.fx_preview: dict[str, Any] | None = None
-        self.active_model_path: str | None = None
+        self.active_model_path: str | None = None  # legado (rede treinada à mão): lido e regravado, sem uso
+        # Trocas de estilo feitas à mão, por par de músicas, esperando a exportação para virar preferência
+        self.pending_style_edits: dict[str, dict[str, Any]] = {}
         self.ui_state: dict[str, Any] = {}
         self.missing_files: list[str] = []
         self.pending_analysis_paths: list[Path] = []
@@ -798,15 +804,22 @@ class StudioState:
             )
 
     def training_data_summary(self) -> dict[str, int]:
-        """Quantas transições revisadas pela IA estão guardadas para o treino (e quantas mudaram de estilo)."""
+        """Quantas transições revisadas pela IA e votos A/B estão guardados para o treino."""
         examples = load_reviewed_transitions(self.reviewed_dataset_path)
         origins = [ex.label_origin for ex in examples]
+        feedback = load_listening_feedback(self.listening_tests_path)
+        ab_actionable = [
+            fb for fb in feedback
+            if fb.winner in ("rule", "net", "neither") or fb.preferred_style is not None
+        ]
         return {
             "reviewed_transitions": len(examples),
             "style_changed": sum(1 for ex in examples if ex.style_changed),
             "flag_forced": origins.count("forced"),
             "free_changes": origins.count("free"),
             "unknown_origin": origins.count("unknown"),
+            "ab_feedback_count": len(ab_actionable),
+            "ab_neither_count": sum(1 for fb in feedback if fb.winner == "neither"),
         }
 
     # --- Testes de escuta às cegas (regra × modelo) ---
@@ -827,7 +840,12 @@ class StudioState:
                         raw = json.loads(line)
                     except ValueError:
                         continue
-                    if isinstance(raw, dict) and raw.get("winner") in ("rule", "net", "tie"):
+                    # Placar antigo regra × rede (v1/v2); os votos do modelo embutido (v3) entram em `style_learner`
+                    if (
+                        isinstance(raw, dict)
+                        and int(raw.get("v", 1) or 1) < 3
+                        and raw.get("winner") in ("rule", "net", "tie", "neither")
+                    ):
                         records.append(raw)
 
         def _count(items: list[dict[str, Any]]) -> dict[str, int]:
@@ -837,6 +855,7 @@ class StudioState:
                 "net_wins": winners.count("net"),
                 "rule_wins": winners.count("rule"),
                 "ties": winners.count("tie"),
+                "neither": winners.count("neither"),
             }
 
         out: dict[str, Any] = {"all": _count(records), "model_path": model_path, "model": None}
@@ -844,6 +863,58 @@ class StudioState:
             key = str(Path(model_path).expanduser().resolve())
             out["model"] = _count([r for r in records if r.get("model_path") == key])
         return out
+
+    # --- Trocas de estilo feitas à mão (o modelo embutido só aprende com as que chegam à exportação) ---
+
+    def _style_pair_key(self, file_a: str, file_b: str, base_dir: Path | None) -> str:
+        def _abs(f: str) -> str:
+            rec = self.find_track_by_path(f, base_dir)
+            if rec is not None:
+                return str(Path(rec.path).resolve())
+            path = Path(f).expanduser()
+            if not path.is_absolute() and base_dir is not None:
+                path = base_dir / path
+            return str(path.resolve())
+
+        return f"{_abs(file_a)}|{_abs(file_b)}"
+
+    def note_manual_style_edit(
+        self, file_a: str, file_b: str, from_style: str, to_style: str, *, base_dir: Path | None = None,
+    ) -> None:
+        """Guarda a troca de estilo da virada A→B, por par de músicas. Voltar ao estilo original desfaz o registro."""
+        with self._lock:
+            key = self._style_pair_key(file_a, file_b, base_dir)
+            prev = self.pending_style_edits.get(key)
+            origin = str(prev["from_style"]) if prev else str(from_style)
+            if to_style == origin:
+                self.pending_style_edits.pop(key, None)
+            else:
+                self.pending_style_edits[key] = {
+                    "pair": key,
+                    "from_style": origin,
+                    "to_style": str(to_style),
+                    "edited_at": time.time(),
+                }
+            self.save_project(touch_updated=False)
+
+    def take_exported_style_edits(self, plan: MixPlan, base_dir: Path | None) -> list[dict[str, Any]]:
+        """Trocas à mão que o plano exportado ainda tem (com o índice da transição) e esvazia a espera.
+
+        Uma troca desfeita ou substituída (outro estilo no plano exportado) é descartada. Depois de exportar nada
+        fica esperando: a próxima exportação só conta o que mudar dali em diante.
+        """
+        with self._lock:
+            if not self.pending_style_edits:
+                return []
+            out: list[dict[str, Any]] = []
+            for i, tr in enumerate(plan.transitions):
+                key = self._style_pair_key(plan.tracks[i].file, plan.tracks[i + 1].file, base_dir)
+                edit = self.pending_style_edits.get(key)
+                if edit is not None and tr.style == edit["to_style"]:
+                    out.append({**edit, "index": i})
+            self.pending_style_edits.clear()
+            self.save_project(touch_updated=False)
+            return out
 
     # --- Persistência e ciclo de vida dos Projetos ---
 
@@ -947,6 +1018,7 @@ class StudioState:
                 "pending_review": self._persist_pending_review(proj_dir),
                 "fx_preview": self.fx_preview,
                 "transition_auditions": {str(k): v for k, v in self.transition_auditions.items()},
+                "pending_style_edits": [dict(v) for v in self.pending_style_edits.values()],
             }
             atomic_write_json(proj_dir / PROJECT_MANIFEST, manifest)
             self._save_registry()
@@ -1023,6 +1095,7 @@ class StudioState:
         self.transition_auditions.clear()
         self.fx_preview = None
         self.active_model_path = None
+        self.pending_style_edits = {}
         self.ui_state = {}
         self.missing_files = []
         self.pending_analysis_paths = []
@@ -1222,6 +1295,11 @@ class StudioState:
                 manifest.get("transition_auditions"), proj_dir, ref.id,
             )
             self.fx_preview = self._hydrate_fx_preview(manifest.get("fx_preview"), proj_dir, ref.id)
+            self.pending_style_edits = {
+                str(item["pair"]): dict(item)
+                for item in manifest.get("pending_style_edits") or []
+                if isinstance(item, dict) and item.get("pair") and item.get("from_style") and item.get("to_style")
+            }
         elif (proj_dir / "mix.yaml").exists():
             try:
                 p = (proj_dir / "mix.yaml").resolve()

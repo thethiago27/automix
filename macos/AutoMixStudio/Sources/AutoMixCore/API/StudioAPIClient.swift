@@ -52,29 +52,21 @@ public struct ProjectsListResponse: Codable, Hashable, Sendable {
 public struct UpdateProjectPayload: Encodable, Hashable, Sendable {
     public var name: String?
     public var description: String?
-    public var activeModelPath: String?
-    public var clearActiveModel: Bool?
     public var uiState: ProjectUiState?
 
     private enum CodingKeys: String, CodingKey {
         case name
         case description
-        case activeModelPath = "active_model_path"
-        case clearActiveModel = "clear_active_model"
         case uiState = "ui_state"
     }
 
     public init(
         name: String? = nil,
         description: String? = nil,
-        activeModelPath: String? = nil,
-        clearActiveModel: Bool? = nil,
         uiState: ProjectUiState? = nil
     ) {
         self.name = name
         self.description = description
-        self.activeModelPath = activeModelPath
-        self.clearActiveModel = clearActiveModel
         self.uiState = uiState
     }
 }
@@ -107,7 +99,6 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
     public var allowLoops: Bool
     public var allowCuts: Bool
     public var ddspSteps: Int
-    public var modelPath: String?
     public var autoReview: Bool
     public var reviewModel: String?
     public var reviewApiKey: String?
@@ -131,7 +122,6 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         case allowLoops = "allow_loops"
         case allowCuts = "allow_cuts"
         case ddspSteps = "ddsp_steps"
-        case modelPath = "model_path"
         case autoReview = "auto_review"
         case reviewModel = "review_model"
         case reviewApiKey = "review_api_key"
@@ -156,7 +146,6 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         allowLoops: Bool = true,
         allowCuts: Bool = true,
         ddspSteps: Int = 110,
-        modelPath: String? = nil,
         autoReview: Bool = false,
         reviewModel: String? = nil,
         reviewApiKey: String? = nil,
@@ -179,7 +168,6 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         self.allowLoops = allowLoops
         self.allowCuts = allowCuts
         self.ddspSteps = ddspSteps
-        self.modelPath = modelPath
         self.autoReview = autoReview
         self.reviewModel = reviewModel
         self.reviewApiKey = reviewApiKey
@@ -564,52 +552,6 @@ public struct FxExportRequestPayload: Encodable, Hashable, Sendable {
 public struct FxExportResponse: Codable, Hashable, Sendable {
     public let exportedPath: String
     private enum CodingKeys: String, CodingKey { case exportedPath = "exported_path" }
-}
-
-public struct TrainRequestPayload: Encodable, Hashable, Sendable {
-    public var trackIds: [String]?
-    public var outputName: String
-    public var epochs: Int
-    public var nPairs: Int
-    public var batchSize: Int
-    public var lr: Double
-    public var device: String
-    public var useReviewed: Bool?
-    public var includeFlagForced: Bool?
-
-    private enum CodingKeys: String, CodingKey {
-        case trackIds = "track_ids"
-        case outputName = "output_name"
-        case epochs
-        case nPairs = "n_pairs"
-        case batchSize = "batch_size"
-        case lr
-        case device
-        case useReviewed = "use_reviewed"
-        case includeFlagForced = "include_flag_forced"
-    }
-
-    public init(
-        trackIds: [String]? = nil,
-        outputName: String = "automix_policy.pt",
-        epochs: Int = 24,
-        nPairs: Int = 192,
-        batchSize: Int = 32,
-        lr: Double = 0.002,
-        device: String = "auto",
-        useReviewed: Bool? = true,
-        includeFlagForced: Bool? = false
-    ) {
-        self.trackIds = trackIds
-        self.outputName = outputName
-        self.epochs = epochs
-        self.nPairs = nPairs
-        self.batchSize = batchSize
-        self.lr = lr
-        self.device = device
-        self.useReviewed = useReviewed
-        self.includeFlagForced = includeFlagForced
-    }
 }
 
 // MARK: - Cliente HTTP da API FastAPI
@@ -1011,19 +953,38 @@ public final class StudioAPIClient {
         try await request("/api/plan/transitions/\(idx)/audition", method: "POST")
     }
 
-    public func startAbTest(_ idx: Int) async throws -> JobRefResponse {
-        try await request("/api/plan/transitions/\(idx)/ab-test", method: "POST")
-    }
-
-    public func voteAbTest(_ testId: String, choice: AbVoteChoice) async throws -> AbVoteResult {
-        try await requestRawJSON(
-            "/api/ab-tests/\(encodePathSegment(testId))/vote",
+    public func startAbTest(_ idx: Int, excludeStyles: [String] = []) async throws -> JobRefResponse {
+        if excludeStyles.isEmpty {
+            return try await request("/api/plan/transitions/\(idx)/ab-test", method: "POST")
+        }
+        return try await requestRawJSON(
+            "/api/plan/transitions/\(idx)/ab-test",
             method: "POST",
-            jsonObject: ["choice": choice.rawValue]
+            jsonObject: ["exclude_styles": excludeStyles]
         )
     }
 
-    // MARK: - Renderização, FX Lab, Camelot & Treino
+    public func voteAbTest(
+        _ testId: String,
+        choice: AbVoteChoice,
+        preferredStyle: String? = nil,
+        askPreferred: Bool = false
+    ) async throws -> AbVoteResult {
+        var payload: [String: Any] = ["choice": choice.rawValue]
+        if let preferredStyle, !preferredStyle.isEmpty {
+            payload["preferred_style"] = preferredStyle
+        }
+        if askPreferred {
+            payload["ask_preferred"] = true
+        }
+        return try await requestRawJSON(
+            "/api/ab-tests/\(encodePathSegment(testId))/vote",
+            method: "POST",
+            jsonObject: payload
+        )
+    }
+
+    // MARK: - Renderização, FX Lab & Camelot
 
     public func renderMix(_ payload: RenderMixRequestPayload) async throws -> RenderMixResponse {
         try await requestJSON("/api/render", method: "POST", ifMatch: true, payload: payload)
@@ -1045,8 +1006,14 @@ public final class StudioAPIClient {
         try await request("/api/camelot/matrix")
     }
 
-    public func startTraining(_ payload: TrainRequestPayload) async throws -> JobRefResponse {
-        try await requestJSON("/api/train", method: "POST", payload: payload)
+    // MARK: - Modelo de estilo embutido
+
+    public func learning() async throws -> LearningSummary {
+        try await request("/api/learning")
+    }
+
+    public func resetLearning() async throws -> LearningSummary {
+        try await request("/api/learning/reset", method: "POST")
     }
 
     // MARK: - Polling de Tarefas

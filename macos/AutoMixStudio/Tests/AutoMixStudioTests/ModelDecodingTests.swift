@@ -367,6 +367,14 @@ final class ModelDecodingTests: XCTestCase {
             "all": {"total": 10, "net_wins": 6, "rule_wins": 2, "ties": 2},
             "model_path": "/tmp/studio/models/policy.pt",
             "model": {"total": 4, "net_wins": 3, "rule_wins": 0, "ties": 1}
+          },
+          "learning": {
+            "fitted": true, "preferences": 4, "votes": 2, "votes_total": 3, "edits": 1, "reviews": 1,
+            "skipped": 0, "reset_at": null, "fitted_at": 1700000100.0,
+            "recent": [
+              {"winner": "echo_out", "loser": "bass_swap", "source": "ab_vote",
+               "winner_title": "Eco na saída", "loser_title": "Troca de graves"}
+            ]
           }
         }
         """
@@ -378,12 +386,21 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(snap.missingFiles, ["deleted_track.wav"])
         XCTAssertEqual(snap.tracks.count, 1)
         XCTAssertEqual(snap.lastRender?.tracklist?.first?.timestamp, "00:00")
-        XCTAssertEqual(snap.models.first?.sizeKb, 420.5)
         XCTAssertEqual(snap.jobs.first?.status, .done)
-        XCTAssertEqual(snap.trainHistory.first?.epoch, 1)
-        XCTAssertEqual(snap.trainingData.reviewedTransitions, 12)
-        XCTAssertEqual(snap.listeningTests?.all.netWins, 6)
-        XCTAssertEqual(snap.listeningTests?.model?.netWins, 3)
+        XCTAssertEqual(snap.learning?.votes, 2)
+        XCTAssertEqual(snap.learning?.edits, 1)
+        XCTAssertEqual(snap.learning?.recent.first?.winner, .echo_out)
+        XCTAssertEqual(snap.learning?.recent.first?.loserTitle, "Troca de graves")
+        XCTAssertEqual(snap.learning?.isEmpty, false)
+        // Sem `learning` (servidor antigo) o resumo fica ausente, sem quebrar o resto
+        let legacy = try decoder.decode(
+            StudioSnapshot.self,
+            from: Data(#"{"project": {"id": "p1", "name": "X"}}"#.utf8)
+        )
+        XCTAssertNil(legacy.learning)
+        // A aba do treino manual saiu: projetos que a tinham aberta voltam ao Mix
+        XCTAssertEqual(StudioTab.from(rawOrLegacy: "trainer"), .mix)
+        XCTAssertFalse(StudioTab.allCases.map(\.rawValue).contains("trainer"))
     }
 
     func testDecodeAbTestDataSameStyleAndPair() throws {
@@ -395,11 +412,29 @@ final class ModelDecodingTests: XCTestCase {
         }
         """
         let same = try decoder.decode(AbTestData.self, from: Data(sameStyleJSON.utf8))
-        if case let .sameStyle(style, styleTitle) = same {
+        if case let .sameStyle(style, styleTitle, exhausted, _) = same {
             XCTAssertEqual(style, .bass_swap)
             XCTAssertEqual(styleTitle, "Troca de graves")
+            XCTAssertFalse(exhausted)
+            XCTAssertNil(same.exhausted)
         } else {
             XCTFail("Expected .sameStyle")
+        }
+
+        let exhaustedJSON = """
+        {
+          "same_style": true,
+          "exhausted": true,
+          "message": "Todas as combinações já foram testadas."
+        }
+        """
+        let exhaustedData = try decoder.decode(AbTestData.self, from: Data(exhaustedJSON.utf8))
+        XCTAssertEqual(exhaustedData.exhausted, true)
+        if case let .sameStyle(_, _, isExhausted, message) = exhaustedData {
+            XCTAssertTrue(isExhausted)
+            XCTAssertEqual(message, "Todas as combinações já foram testadas.")
+        } else {
+            XCTFail("Expected exhausted .sameStyle")
         }
 
         let pairJSON = """
@@ -437,26 +472,70 @@ final class ModelDecodingTests: XCTestCase {
 
         let voteJSON = """
         {
-          "winner": "net",
-          "a_is": "rule",
-          "b_is": "net",
-          "rule_style": "eq_blend",
-          "net_style": "bass_swap",
-          "rule_style_title": "Mistura longa",
-          "net_style_title": "Troca de graves",
-          "listening_tests": {
-            "all": {"total": 5, "net_wins": 4, "rule_wins": 1, "ties": 0},
-            "model_path": "/tmp/policy.pt",
-            "model": {"total": 5, "net_wins": 4, "rule_wins": 1, "ties": 0}
-          }
+          "winner": "alternative",
+          "choice": "a",
+          "a_role": "alternative",
+          "b_role": "mix",
+          "a_style": "echo_out",
+          "b_style": "bass_swap",
+          "a_style_title": "Eco na saída",
+          "b_style_title": "Troca de graves",
+          "current_style": "bass_swap",
+          "current_style_title": "Troca de graves",
+          "needs_preferred": false,
+          "preferred_style": null,
+          "preferred_style_title": null,
+          "learned": [
+            {"winner": "echo_out", "winner_title": "Eco na saída", "loser": "bass_swap", "loser_title": "Troca de graves"}
+          ],
+          "learning": {"fitted": true, "preferences": 1, "votes": 1, "votes_total": 1, "edits": 0, "reviews": 0, "skipped": 0, "recent": []}
         }
         """
         let voteRes = try decoder.decode(AbVoteResult.self, from: Data(voteJSON.utf8))
-        XCTAssertEqual(voteRes.winner, .net)
-        XCTAssertEqual(voteRes.aIs, .rule)
-        XCTAssertEqual(voteRes.bIs, .net)
-        XCTAssertEqual(voteRes.netStyle, .bass_swap)
-        XCTAssertEqual(voteRes.listeningTests.model?.netWins, 4)
+        XCTAssertEqual(voteRes.winner, .alternative)
+        XCTAssertEqual(voteRes.choice, .a)
+        XCTAssertEqual(voteRes.aRole, .alternative)
+        XCTAssertEqual(voteRes.bRole, .mix)
+        XCTAssertEqual(voteRes.aStyle, .echo_out)
+        XCTAssertEqual(voteRes.currentStyle, .bass_swap)
+        XCTAssertFalse(voteRes.needsPreferred)
+        XCTAssertEqual(voteRes.learned.map(\.loser), [.bass_swap])
+        XCTAssertEqual(voteRes.learning?.votes, 1)
+
+        // "Nenhuma", 1º passo: só revela e pede o estilo que você usaria
+        let revealJSON = """
+        {
+          "winner": "neither", "choice": "neither",
+          "a_role": "mix", "b_role": "model", "a_style": "backspin_cut", "b_style": "bass_swap",
+          "a_style_title": "Spinback no prato", "b_style_title": "Troca de graves",
+          "current_style": "backspin_cut", "current_style_title": "Spinback no prato",
+          "needs_preferred": true, "preferred_style": null, "preferred_style_title": null, "learned": []
+        }
+        """
+        let reveal = try decoder.decode(AbVoteResult.self, from: Data(revealJSON.utf8))
+        XCTAssertEqual(AbVoteChoice.neither.rawValue, "neither")
+        XCTAssertEqual(reveal.winner, .neither)
+        XCTAssertTrue(reveal.needsPreferred)
+        XCTAssertEqual(reveal.bRole, .model)
+        XCTAssertTrue(reveal.learned.isEmpty)
+        XCTAssertNil(reveal.learning)
+
+        // 2º passo: o estilo escolhido ganha das duas versões
+        let preferredJSON = """
+        {
+          "winner": "neither", "choice": "neither",
+          "a_role": "mix", "b_role": "model", "a_style": "backspin_cut", "b_style": "bass_swap",
+          "a_style_title": "Spinback no prato", "b_style_title": "Troca de graves",
+          "needs_preferred": false, "preferred_style": "filter_sweep", "preferred_style_title": "Varredura de filtro",
+          "learned": [
+            {"winner": "filter_sweep", "winner_title": "Varredura de filtro", "loser": "backspin_cut", "loser_title": "Spinback no prato"},
+            {"winner": "filter_sweep", "winner_title": "Varredura de filtro", "loser": "bass_swap", "loser_title": "Troca de graves"}
+          ]
+        }
+        """
+        let preferred = try decoder.decode(AbVoteResult.self, from: Data(preferredJSON.utf8))
+        XCTAssertEqual(preferred.preferredStyle, .filter_sweep)
+        XCTAssertEqual(Set(preferred.learned.map(\.loser)), [.backspin_cut, .bass_swap])
     }
 
     func testDecodeCamelotMatrixAndFxPreview() throws {
@@ -712,65 +791,5 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(pending.userChanges.count, 2)
         XCTAssertEqual(pending.review.changes.first?.styleAfter, "bass_swap")
         XCTAssertEqual(pending.review.changes.first?.issueCodes, ["BASS_CLASH_HIGH"])
-    }
-
-    func testDecodeTrainReportDataWithCIAndFolds() throws {
-        let json = """
-        {
-          "epochs": 18,
-          "max_epochs": 24,
-          "best_epoch": 14,
-          "epoch_selection": "reviewed",
-          "selection_curve": [0.52, 0.64, 0.73, 0.79],
-          "initial_loss": 1.842,
-          "final_loss": 0.412,
-          "style_accuracy": 86.5,
-          "val_loss": 0.498,
-          "val_style_accuracy": 81.2,
-          "rule_val_examples": 48,
-          "rule_val_pairs": 12,
-          "reviewed_examples": 22,
-          "reviewed_style_changed": 9,
-          "reviewed_skipped": 2,
-          "reviewed_forced": 3,
-          "reviewed_forced_excluded": 1,
-          "reviewed_free": 6,
-          "reviewed_unknown": 0,
-          "reviewed_val_scheme": "group_kfold",
-          "reviewed_val_folds": 5,
-          "reviewed_val_examples": 20,
-          "reviewed_val_pairs": 10,
-          "reviewed_val_net_agreement": 80.0,
-          "reviewed_val_rule_agreement": 55.0,
-          "reviewed_val_net_ci": [56.3, 94.3],
-          "reviewed_val_rule_ci": [31.5, 76.9],
-          "reviewed_val_both": 9,
-          "reviewed_val_net_only": 7,
-          "reviewed_val_rule_only": 2,
-          "reviewed_val_neither": 2,
-          "class_weights": {"bass_swap": 1.0, "echo_out": 1.45},
-          "checkpoint_path": "/tmp/studio/models/automix_policy.pt"
-        }
-        """
-
-        let report = try decoder.decode(TrainReportData.self, from: Data(json.utf8))
-        XCTAssertEqual(report.epochs, 18)
-        XCTAssertEqual(report.maxEpochs, 24)
-        XCTAssertEqual(report.bestEpoch, 14)
-        XCTAssertEqual(report.epochSelection, .reviewed)
-        XCTAssertEqual(report.selectionCurve ?? [], [0.52, 0.64, 0.73, 0.79])
-        XCTAssertEqual(report.valStyleAccuracy, 81.2)
-        XCTAssertEqual(report.reviewedValScheme, .group_kfold)
-        XCTAssertEqual(report.reviewedValFolds, 5)
-        XCTAssertEqual(report.reviewedValNetAgreement, 80.0)
-        XCTAssertEqual(report.reviewedValRuleAgreement, 55.0)
-        XCTAssertEqual(report.reviewedValNetCi, [56.3, 94.3])
-        XCTAssertEqual(report.reviewedValRuleCi, [31.5, 76.9])
-        XCTAssertEqual(report.reviewedValBoth, 9)
-        XCTAssertEqual(report.reviewedValNetOnly, 7)
-        XCTAssertEqual(report.reviewedValRuleOnly, 2)
-        XCTAssertEqual(report.reviewedValNeither, 2)
-        XCTAssertEqual(report.classWeights?["echo_out"], 1.45)
-        XCTAssertEqual(report.checkpointPath, "/tmp/studio/models/automix_policy.pt")
     }
 }

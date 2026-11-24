@@ -19,13 +19,14 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Literal
 
-from ..domain import TRANSITION_STYLES, TrackAnalysis, TransitionStyle
-from ..io import load_analysis
+from ..domain import TRANSITION_STYLES, TrackAnalysis, TransitionStyle, harmonic_compatibility
+from ..io import find_sidecar_analysis, load_analysis
 
 # v2: `audit_flags`, `style_flag` e `flags_recorded` (linhas v1 continuam válidas, com origem desconhecida)
 DATASET_VERSION = 2
 
 LabelOrigin = Literal["unchanged", "forced", "free", "unknown"]
+ListeningWinner = Literal["rule", "net", "tie", "neither"]
 
 
 def _norm(path: str) -> str:
@@ -186,4 +187,302 @@ def pair_with_analyses(
             out.append((ex, ana_a, ana_b))  # type: ignore[arg-type]
         else:
             skipped += 1
+    return out, skipped
+
+
+# --- Feedback de testes de escuta às cegas (A/B, incluindo "neither" / "Nenhuma") ---
+
+
+@dataclass(frozen=True)
+class ListeningFeedback:
+    """Um voto do teste A/B de escuta (positivo, empate ou rejeição dupla `neither`)."""
+
+    file_a: str
+    file_b: str
+    cue_out_a: int
+    cue_in_b: int
+    beats: int
+    rule_style: TransitionStyle
+    net_style: TransitionStyle
+    winner: ListeningWinner
+    rejected_styles: tuple[TransitionStyle, ...] = ()
+    preferred_style: TransitionStyle | None = None
+    bpm_a: float | None = None
+    bpm_b: float | None = None
+    camelot_score: float | None = None
+    analysis_a: str | None = None
+    analysis_b: str | None = None
+    test_id: str = ""
+    model_path: str = ""
+    created_at: float | str = ""
+    voted_at: float | str = ""
+
+    @property
+    def positive_style(self) -> TransitionStyle | None:
+        """Estilo escolhido pelo usuário (vitória A/B ou `preferred_style` após rejeitar ambos)."""
+        if self.preferred_style is not None:
+            return self.preferred_style
+        if self.winner == "rule":
+            return self.rule_style
+        if self.winner == "net":
+            return self.net_style
+        return None
+
+    @property
+    def pair_key(self) -> str:
+        """Par de músicas sem ordem (`pair_group_key`): unidade das separações treino/validação."""
+        return pair_group_key(self.file_a, self.file_b)
+
+    @property
+    def key(self) -> str:
+        """Identifica a janela (par normalizado + cues + duração) para agregação de votos."""
+        return f"{_norm(self.file_a)}|{_norm(self.file_b)}|{self.cue_out_a}|{self.cue_in_b}|{self.beats}"
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> ListeningFeedback:
+        winner = str(raw.get("winner") or "")
+        if winner not in ("rule", "net", "tie", "neither"):
+            raise ValueError(f"vencedor desconhecido: {winner!r}")
+        rule_style = str(raw.get("rule_style") or "")
+        net_style = str(raw.get("net_style") or "")
+        if rule_style not in TRANSITION_STYLES:
+            raise ValueError(f"estilo de regra desconhecido: {rule_style!r}")
+        if net_style not in TRANSITION_STYLES:
+            raise ValueError(f"estilo do modelo desconhecido: {net_style!r}")
+        file_a = str(raw.get("file_a") or "")
+        file_b = str(raw.get("file_b") or "")
+        if not file_a or not file_b:
+            raise ValueError("file_a e file_b são obrigatórios")
+        cue_out_a = int(raw["cue_out_a"])
+        cue_in_b = int(raw["cue_in_b"])
+        beats = int(raw["beats"])
+        if beats < 4:
+            raise ValueError(f"transição curta demais: {beats} batidas")
+
+        raw_pref = raw.get("preferred_style")
+        preferred_style: TransitionStyle | None = None
+        if raw_pref is not None and str(raw_pref).strip():
+            pref_s = str(raw_pref).strip()
+            if pref_s not in TRANSITION_STYLES:
+                raise ValueError(f"preferred_style desconhecido: {pref_s!r}")
+            preferred_style = pref_s  # type: ignore[assignment]
+
+        raw_rej = raw.get("rejected_styles")
+        if isinstance(raw_rej, (list, tuple)):
+            rej_list: list[TransitionStyle] = [
+                s for s in dict.fromkeys(str(x) for x in raw_rej) if s in TRANSITION_STYLES  # type: ignore[misc]
+            ]
+        elif winner == "neither":
+            rej_list = list(dict.fromkeys((rule_style, net_style)))  # type: ignore[arg-type]
+        elif winner == "rule":
+            rej_list = [net_style] if net_style != rule_style else []  # type: ignore[list-item]
+        elif winner == "net":
+            rej_list = [rule_style] if rule_style != net_style else []  # type: ignore[list-item]
+        else:
+            rej_list = []
+
+        def _opt_float(val: object) -> float | None:
+            if val is None or val == "":
+                return None
+            return float(val)  # type: ignore[arg-type]
+
+        def _opt_str(val: object) -> str | None:
+            if val is None:
+                return None
+            s = str(val).strip()
+            return s if s else None
+
+        return cls(
+            file_a=file_a,
+            file_b=file_b,
+            cue_out_a=cue_out_a,
+            cue_in_b=cue_in_b,
+            beats=beats,
+            rule_style=rule_style,  # type: ignore[arg-type]
+            net_style=net_style,  # type: ignore[arg-type]
+            winner=winner,  # type: ignore[arg-type]
+            rejected_styles=tuple(rej_list),
+            preferred_style=preferred_style,
+            bpm_a=_opt_float(raw.get("bpm_a")),
+            bpm_b=_opt_float(raw.get("bpm_b")),
+            camelot_score=_opt_float(raw.get("camelot_score")),
+            analysis_a=_opt_str(raw.get("analysis_a")),
+            analysis_b=_opt_str(raw.get("analysis_b")),
+            test_id=str(raw.get("test_id") or ""),
+            model_path=str(raw.get("model_path") or ""),
+            created_at=raw.get("created_at") if raw.get("created_at") is not None else "",
+            voted_at=raw.get("voted_at") if raw.get("voted_at") is not None else "",
+        )
+
+
+def load_listening_feedback(path: str | Path) -> list[ListeningFeedback]:
+    """Lê `listening_tests.jsonl` em ordem cronológica (compatível com linhas v1 sem campos extras)."""
+    src = Path(path)
+    if not src.exists():
+        return []
+    items: list[ListeningFeedback] = []
+    for line in src.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+            if not isinstance(raw, dict):
+                continue
+            items.append(ListeningFeedback.from_dict(raw))
+        except (ValueError, TypeError, KeyError):
+            continue
+    return items
+
+
+def _aggregate_feedback_by_window(feedback: Sequence[ListeningFeedback]) -> list[ListeningFeedback]:
+    """Agrega votos na mesma janela: une `rejected_styles` e mantém o positivo explícito mais recente."""
+    buckets: dict[str, list[ListeningFeedback]] = {}
+    for fb in feedback:
+        buckets.setdefault(fb.key, []).append(fb)
+
+    aggregated: list[ListeningFeedback] = []
+    for group in buckets.values():
+        latest = group[-1]
+        rejected: list[TransitionStyle] = []
+        latest_pos_fb: ListeningFeedback | None = None
+        for item in group:
+            for s in item.rejected_styles:
+                if s not in rejected:
+                    rejected.append(s)
+            if item.positive_style is not None:
+                latest_pos_fb = item
+            elif latest_pos_fb is not None and latest_pos_fb.positive_style in item.rejected_styles:
+                # Voto posterior rejeitou explicitamente o estilo antes aprovado sem escolher substituto
+                latest_pos_fb = None
+
+        pos_style = latest_pos_fb.positive_style if latest_pos_fb is not None else None
+        if pos_style is not None:
+            rejected = [s for s in rejected if s != pos_style]
+
+        # Janela só com empates ("tie"): sem sinal direcional positivo nem negativo
+        if pos_style is None and not rejected:
+            continue
+
+        # Preserva metadados mais ricos disponíveis no grupo (ex.: bpm/camelot/analysis de votos mais novos)
+        def _last_non_none(attr: str, items: Sequence[ListeningFeedback] = group):
+            for it in reversed(items):
+                val = getattr(it, attr)
+                if val is not None:
+                    return val
+            return None
+
+        ref = latest_pos_fb if latest_pos_fb is not None else latest
+        winner: ListeningWinner = ref.winner if pos_style is not None else "neither"
+        aggregated.append(
+            ListeningFeedback(
+                file_a=latest.file_a,
+                file_b=latest.file_b,
+                cue_out_a=latest.cue_out_a,
+                cue_in_b=latest.cue_in_b,
+                beats=latest.beats,
+                rule_style=ref.rule_style,
+                net_style=ref.net_style,
+                winner=winner,
+                rejected_styles=tuple(rejected),
+                preferred_style=pos_style if (winner == "neither" or ref.preferred_style is not None) else None,
+                bpm_a=_last_non_none("bpm_a"),
+                bpm_b=_last_non_none("bpm_b"),
+                camelot_score=_last_non_none("camelot_score"),
+                analysis_a=_last_non_none("analysis_a"),
+                analysis_b=_last_non_none("analysis_b"),
+                test_id=latest.test_id,
+                model_path=latest.model_path,
+                created_at=latest.created_at,
+                voted_at=latest.voted_at,
+            )
+        )
+    return aggregated
+
+
+def pair_feedback_with_analyses(
+    feedback: Sequence[ListeningFeedback],
+    analyses: Iterable[TrackAnalysis],
+    *,
+    load_missing: bool = True,
+) -> tuple[list[tuple[ListeningFeedback, TrackAnalysis, TrackAnalysis]], int]:
+    """Agrega votos A/B por janela de transição e pareia com as análises das duas faixas.
+
+    Linhas antigas (v1) sem `bpm_a`/`bpm_b`/`camelot_score`/`analysis_a`/`analysis_b` resolvem pelo
+    caminho do áudio (biblioteca ativa ou sidecar `.analysis.json`) e completam BPM e Camelot a partir
+    das análises pareadas. Devolve `(pares_agregados, descartados)`.
+    """
+    aggregated = _aggregate_feedback_by_window(feedback)
+    by_file: dict[str, TrackAnalysis] = {_norm(a.file): a for a in analyses}
+    loaded_json: dict[str, TrackAnalysis | None] = {}
+    loaded_sidecar: dict[str, TrackAnalysis | None] = {}
+
+    def _find(audio: str, analysis_path: str | None) -> TrackAnalysis | None:
+        norm_audio = _norm(audio)
+        hit = by_file.get(norm_audio)
+        if hit is not None or not load_missing:
+            return hit
+        if analysis_path:
+            key = _norm(analysis_path)
+            if key not in loaded_json:
+                try:
+                    loaded_json[key] = load_analysis(key) if Path(key).exists() else None
+                except Exception:
+                    loaded_json[key] = None
+            if loaded_json[key] is not None:
+                return loaded_json[key]
+        if norm_audio not in loaded_sidecar:
+            try:
+                p = Path(norm_audio)
+                sidecar = find_sidecar_analysis(p) if p.exists() else None
+                loaded_sidecar[norm_audio] = sidecar[0] if sidecar is not None else None
+            except Exception:
+                loaded_sidecar[norm_audio] = None
+        return loaded_sidecar[norm_audio]
+
+    out: list[tuple[ListeningFeedback, TrackAnalysis, TrackAnalysis]] = []
+    skipped = 0
+    for fb in aggregated:
+        ana_a = _find(fb.file_a, fb.analysis_a)
+        ana_b = _find(fb.file_b, fb.analysis_b)
+        fits = (
+            ana_a is not None
+            and ana_b is not None
+            and fb.cue_out_a - fb.beats >= 0
+            and fb.cue_out_a <= len(ana_a.profile)
+            and fb.cue_in_b >= 0
+            and fb.cue_in_b + fb.beats <= len(ana_b.profile)
+        )
+        if not fits:
+            skipped += 1
+            continue
+        assert ana_a is not None and ana_b is not None
+        bpm_a = fb.bpm_a if fb.bpm_a is not None else float(ana_a.bpm)
+        bpm_b = fb.bpm_b if fb.bpm_b is not None else float(ana_b.bpm)
+        camelot = (
+            fb.camelot_score
+            if fb.camelot_score is not None
+            else float(harmonic_compatibility(ana_a.key, ana_b.key, allow_pitch_shift=False).score)
+        )
+        resolved = ListeningFeedback(
+            file_a=fb.file_a,
+            file_b=fb.file_b,
+            cue_out_a=fb.cue_out_a,
+            cue_in_b=fb.cue_in_b,
+            beats=fb.beats,
+            rule_style=fb.rule_style,
+            net_style=fb.net_style,
+            winner=fb.winner,
+            rejected_styles=fb.rejected_styles,
+            preferred_style=fb.preferred_style,
+            bpm_a=bpm_a,
+            bpm_b=bpm_b,
+            camelot_score=camelot,
+            analysis_a=fb.analysis_a,
+            analysis_b=fb.analysis_b,
+            test_id=fb.test_id,
+            model_path=fb.model_path,
+            created_at=fb.created_at,
+            voted_at=fb.voted_at,
+        )
+        out.append((resolved, ana_a, ana_b))
     return out, skipped

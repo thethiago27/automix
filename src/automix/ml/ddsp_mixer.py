@@ -275,9 +275,13 @@ def build_transition_context(
     cb = _resample_2d(pb.chroma, n_points)
     td = tonnetz_distance(ca, cb).astype(np.float32)
 
-    # Matriz de features (T, 48) para a rede neural
-    fa = _resample_2d(pa.to_feature_matrix().T, n_points).T  # (T, 21)
-    fb = _resample_2d(pb.to_feature_matrix().T, n_points).T  # (T, 21)
+    # Matriz de features (T, 48) para a rede neural — usa referência da faixa inteira para preservar contraste
+    rms_ref_a = float(np.percentile(profile_a.rms, 95)) if len(profile_a.rms) else 1.0
+    rms_ref_b = float(np.percentile(profile_b.rms, 95)) if len(profile_b.rms) else 1.0
+    peak_ref_a = float(np.percentile(profile_a.peak, 95)) if len(profile_a.peak) else 1.0
+    peak_ref_b = float(np.percentile(profile_b.peak, 95)) if len(profile_b.peak) else 1.0
+    fa = _resample_2d(pa.to_feature_matrix(rms_ref=rms_ref_a, peak_ref=peak_ref_a).T, n_points).T  # (T, 21)
+    fb = _resample_2d(pb.to_feature_matrix(rms_ref=rms_ref_b, peak_ref=peak_ref_b).T, n_points).T  # (T, 21)
 
     bpm_ratio = float(np.clip((bpm_b * eff_b_scale) / max(1.0, bpm_a) - 1.0, -0.5, 0.5))
     cross = np.stack([

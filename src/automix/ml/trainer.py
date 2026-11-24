@@ -49,12 +49,22 @@ from scipy.stats import beta as beta_dist
 from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import TRANSITION_STYLES, CreativityLevel, TrackAnalysis, TransitionStyle, harmonic_compatibility
 from .ddsp_mixer import DifferentiableDJMixer, TransitionContext, build_transition_context
-from .losses import PsychoacousticMixLoss, style_weight_table
+from .losses import PsychoacousticMixLoss, drop_style_mask, style_weight_table
 from .policy_net import TransitionPolicyNet
-from .review_dataset import ReviewedTransition, pair_group_key, pair_with_analyses
+from .review_dataset import (
+    ListeningFeedback,
+    ReviewedTransition,
+    pair_feedback_with_analyses,
+    pair_group_key,
+    pair_with_analyses,
+)
 
 _STYLE_IDX: dict[str, int] = {s: i for i, s in enumerate(TRANSITION_STYLES)}
-_CLS_WEIGHT = 0.35
+_CLS_WEIGHT = 2.0
+_LABEL_SMOOTHING = 0.05
+_PREF_PAIRWISE_WEIGHT = 0.5
+_CLASS_WEIGHT_POWER = 0.5
+_CLASS_WEIGHT_MAX = 3.0
 
 # A partir daqui, as revisadas são avaliadas num conjunto separado de pares de músicas (20% para teste:
 # 25 transições de 5 pares dão pelo menos 5 transições e 2 pares que o modelo nunca viu). Abaixo, a
@@ -237,27 +247,54 @@ def balanced_class_weights(
     labels: Sequence[int],
     sample_weights: Sequence[float],
     n_classes: int,
+    *,
+    power: float = _CLASS_WEIGHT_POWER,
+    max_weight: float | None = _CLASS_WEIGHT_MAX,
 ) -> torch.Tensor:
-    """Peso por classe "balanced" com pesos de exemplo, um valor para cada uma das `n_classes`.
+    """Peso por classe temperado (raiz do inverso da frequência, com teto) e média ponderada 1.
 
-    `w_c = N / (C * n_c)` (scikit-learn, `compute_class_weight('balanced')` com `sample_weight`), em que
-    `N` e `n_c` somam os pesos dos exemplos e `C` conta só as classes presentes. Depois os pesos são
-    normalizados para média 1 sobre os exemplos (`Σ s_n w_{y_n} / Σ s_n = 1`): com `reduction="none"` o
-    termo de classe de cada exemplo é multiplicado por `w[y]` sem renormalização, e essa normalização
-    mantém a escala de `_CLS_WEIGHT`. Classes ausentes ficam com 1,0 (nunca entram na perda).
+    Usa `(N / (C * n_c)) ** power` (padrão `power=0.5`, teto `max_weight=3.0`) apenas sobre exemplos
+    com rótulo positivo (`label >= 0`), evitando que classes raras com 1 exemplo recebam peso 12–24× e
+    derrubem o classificador em colapso de modo. Depois aplica water-filling para manter simultaneamente
+    `w[c] <= max_weight` e média ponderada 1 (`Σ s_n w_{y_n} / Σ s_n = 1`). Classes ausentes ficam com 1,0.
     """
     w = torch.ones(n_classes, dtype=torch.float32)
-    lab = np.asarray(list(labels), dtype=np.int64)
-    sw = np.asarray(list(sample_weights), dtype=np.float64)
+    lab_all = np.asarray(list(labels), dtype=np.int64)
+    sw_all = np.asarray(list(sample_weights), dtype=np.float64)
+    valid = (lab_all >= 0) & (lab_all < n_classes) & (sw_all > 0.0)
+    lab = lab_all[valid]
+    sw = sw_all[valid]
     if lab.size == 0:
         return w
     per_class = np.bincount(lab, weights=sw, minlength=n_classes)
     present = per_class > 0
     total = float(sw.sum())
+    if total <= 1e-12 or not present.any():
+        return w
+
     raw = np.ones(n_classes, dtype=np.float64)
-    raw[present] = total / (int(present.sum()) * per_class[present])
-    mean = float((sw * raw[lab]).sum() / max(1e-12, total))
+    raw[present] = (total / (int(present.sum()) * per_class[present])) ** float(power)
+    mean = float((per_class[present] * raw[present]).sum() / total)
     raw[present] /= max(1e-12, mean)
+
+    if max_weight is not None and float(max_weight) > 1.0:
+        cap = float(max_weight)
+        capped = np.zeros(n_classes, dtype=bool)
+        for _ in range(n_classes):
+            over = present & ~capped & (raw > cap + 1e-12)
+            if not over.any():
+                break
+            capped |= over
+            raw[capped] = cap
+            free = present & ~capped
+            if not free.any():
+                break
+            rem_mass = total - float((per_class[capped] * raw[capped]).sum())
+            free_mass = float((per_class[free] * raw[free]).sum())
+            if rem_mass <= 1e-12 or free_mass <= 1e-12:
+                break
+            raw[free] *= rem_mass / free_mass
+
     return torch.tensor(raw, dtype=torch.float32)
 
 
@@ -267,10 +304,12 @@ def balanced_class_weights(
 @dataclass
 class _Sample:
     ctx: TransitionContext
-    label: int
+    label: int  # índice em TRANSITION_STYLES, ou -1 para feedback A/B apenas negativo ("neither")
     rule_label: int
     weight: float = 1.0
     group: str = ""  # par de músicas sem ordem (`pair_group_key`)
+    rejected: tuple[int, ...] = ()  # estilos explicitamente rejeitados pelo usuário (A/B)
+    supervise_curves: bool = True  # False em "neither" puro: não aplica weight_table de estilo rejeitado
 
 
 def _collate_contexts(items: list[TransitionContext], device: torch.device) -> TransitionContext:
@@ -348,6 +387,55 @@ def _reviewed_samples(
         out.append(_Sample(
             ctx=ctx, label=_STYLE_IDX[ex.style], rule_label=_STYLE_IDX[rule], weight=weight, group=ex.pair_key,
         ))
+    return out
+
+
+def _feedback_samples(
+    pairs: Sequence[tuple[ListeningFeedback, TrackAnalysis, TrackAnalysis]],
+    n_points: int,
+    *,
+    pos_weight: float = 5.0,
+    neg_weight: float = 3.5,
+) -> list[_Sample]:
+    """Converte votos A/B agregados (positivos e `neither`) em exemplos de treino."""
+    out: list[_Sample] = []
+    for fb, a, b in pairs:
+        bpm_a = fb.bpm_a if fb.bpm_a is not None else float(a.bpm)
+        bpm_b = fb.bpm_b if fb.bpm_b is not None else float(b.bpm)
+        camelot = (
+            fb.camelot_score
+            if fb.camelot_score is not None
+            else float(harmonic_compatibility(a.key, b.key, allow_pitch_shift=False).score)
+        )
+        ctx = build_transition_context(
+            a.profile, b.profile,
+            cue_out_a=fb.cue_out_a, cue_in_b=fb.cue_in_b, n_beats=fb.beats,
+            bpm_a=bpm_a, bpm_b=bpm_b, camelot_score=camelot,
+            n_points=n_points, device="cpu",
+        )
+        rule = rule_style_for_window(a, b, fb.cue_out_a, fb.cue_in_b, fb.beats, bpm_a=bpm_a, bpm_b=bpm_b)
+        pos = fb.positive_style
+        rej = tuple(_STYLE_IDX[s] for s in fb.rejected_styles if s in _STYLE_IDX and s != pos)
+        if pos is not None and pos in _STYLE_IDX:
+            out.append(_Sample(
+                ctx=ctx,
+                label=_STYLE_IDX[pos],
+                rule_label=_STYLE_IDX[rule],
+                weight=pos_weight,
+                group=fb.pair_key,
+                rejected=rej,
+                supervise_curves=True,
+            ))
+        elif rej:
+            out.append(_Sample(
+                ctx=ctx,
+                label=-1,
+                rule_label=_STYLE_IDX[rule],
+                weight=neg_weight,
+                group=fb.pair_key,
+                rejected=rej,
+                supervise_curves=False,
+            ))
     return out
 
 
@@ -490,22 +578,71 @@ def _forward_batch(
     batch: list[_Sample],
     dev: torch.device,
     class_weight: torch.Tensor | None = None,
+    *,
+    drop_mask: torch.Tensor | None = None,
+    label_smoothing: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Perda total `(B,)`, perda de estilo `(B,)`, logits de estilo, rótulos e pesos dos exemplos.
 
-    Com `class_weight`, o termo de classe de cada exemplo é multiplicado por `class_weight[y]`
-    (`reduction="none"`: o PyTorch não renormaliza; ver `balanced_class_weights`).
+    Suporta três regimes no mesmo lote:
+    1. Exemplo rotulado (`label >= 0`): `mix_loss` com `weight_table[label]` + CE ponderada (com
+       `label_smoothing` opcional) + margem pareada de Bradley-Terry contra `rejected` (votos A/B).
+    2. Feedback A/B negativo puro (`label == -1`, `rejected` não vazio — escolha "neither"/"Nenhuma"):
+       `mix_loss = 0` (`supervise_curves=False`) e NLL complementar limitada `-log(1 - Σ_{r∈R} p_r)`
+       computada em log-space via `logsumexp` (sem `class_weight`, sem explosão de gradiente).
+    3. Degenerado (todos os `C` estilos rejeitados): `cls_loss = 0` para não produzir NaN/Inf.
     """
     ctxs = _collate_contexts([s.ctx for s in batch], dev)
     labels = torch.tensor([s.label for s in batch], dtype=torch.long, device=dev)
     weights = torch.tensor([s.weight for s in batch], dtype=torch.float32, device=dev)
+    curves_mask = torch.tensor([s.supervise_curves for s in batch], dtype=torch.bool, device=dev)
+    has_pos = labels >= 0
+    safe_labels = labels.clamp(min=0)
 
     style_logits, curves = model(ctxs.seq_features, allow_filter=True)
     mix = mixer(ctxs, curves)
-    terms = loss_fn.per_sample_terms(ctxs, curves, mix)
-    # Cada exemplo usa os pesos psicoacústicos do seu estilo, como na otimização DDSP do planner
-    mix_loss = loss_fn.weighted_per_sample(terms, weight_table[labels])
-    cls_loss = F.cross_entropy(style_logits, labels, weight=class_weight, reduction="none")
+    is_drop = (drop_mask[safe_labels] & curves_mask) if drop_mask is not None else None
+    terms = loss_fn.per_sample_terms(ctxs, curves, mix, is_drop_style=is_drop)
+    # Cada exemplo com estilo conhecido usa os pesos psicoacústicos do seu estilo; "neither" puro zera mix_loss
+    mix_loss = loss_fn.weighted_per_sample(terms, weight_table[safe_labels]) * curves_mask.float()
+
+    base_cls = torch.zeros(len(batch), dtype=style_logits.dtype, device=dev)
+    if has_pos.any():
+        pos_cls = F.cross_entropy(
+            style_logits[has_pos],
+            labels[has_pos],
+            weight=class_weight,
+            reduction="none",
+            label_smoothing=label_smoothing,
+        )
+        base_cls = base_cls.masked_scatter(has_pos, pos_cls)
+
+    if any(s.rejected for s in batch):
+        n_styles = style_logits.shape[-1]
+        zero = style_logits.new_zeros(())
+        extras: list[torch.Tensor] = []
+        for idx, s in enumerate(batch):
+            rej_idx = [r for r in s.rejected if 0 <= r < n_styles]
+            if not rej_idx:
+                extras.append(zero)
+                continue
+            if s.label >= 0:
+                rej_t = torch.tensor(rej_idx, dtype=torch.long, device=dev)
+                pref = F.softplus(style_logits[idx, rej_t] - style_logits[idx, s.label]).mean()
+                extras.append(_PREF_PAIRWISE_WEIGHT * pref)
+            else:
+                mask_allowed = torch.ones(n_styles, dtype=torch.bool, device=dev)
+                mask_allowed[rej_idx] = False
+                if mask_allowed.any():
+                    log_probs = F.log_softmax(style_logits[idx], dim=-1)
+                    log_p_allowed = torch.logsumexp(log_probs.masked_fill(~mask_allowed, -1e9), dim=-1)
+                    extras.append(-log_p_allowed)
+                else:
+                    extras.append(zero)
+        cls_loss = base_cls + torch.stack(extras)
+    else:
+        cls_loss = base_cls
+
     return mix_loss + _CLS_WEIGHT * cls_loss, cls_loss, style_logits, labels, weights
 
 
@@ -518,6 +655,8 @@ def _predict(
     samples: Sequence[_Sample],
     dev: torch.device,
     batch_size: int,
+    *,
+    drop_mask: torch.Tensor | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """`(perda total, perda de estilo, estilo previsto)` sem atualizar a rede (sem peso por classe)."""
     model.eval()
@@ -527,7 +666,7 @@ def _predict(
     items = list(samples)
     for i in range(0, len(items), batch_size):
         per_loss, cls_loss, logits, _, _ = _forward_batch(
-            model, mixer, loss_fn, weight_table, items[i : i + batch_size], dev,
+            model, mixer, loss_fn, weight_table, items[i : i + batch_size], dev, drop_mask=drop_mask,
         )
         losses.append(per_loss.detach().cpu().numpy())
         cls_losses.append(cls_loss.detach().cpu().numpy())
@@ -545,13 +684,17 @@ def _evaluate(
     samples: Sequence[_Sample],
     dev: torch.device,
     batch_size: int,
+    *,
+    drop_mask: torch.Tensor | None = None,
 ) -> tuple[float, float]:
     """`(perda média, acerto de estilo)` sem atualizar a rede."""
-    losses, _, preds = _predict(model, mixer, loss_fn, weight_table, samples, dev, batch_size)
+    losses, _, preds = _predict(model, mixer, loss_fn, weight_table, samples, dev, batch_size, drop_mask=drop_mask)
     if losses.size == 0:
         return 0.0, 0.0
     labels = np.asarray([s.label for s in samples])
-    return float(losses.mean()), float((preds == labels).mean())
+    pos = labels >= 0
+    acc = float((preds[pos] == labels[pos]).mean()) if pos.any() else 0.0
+    return float(losses.mean()), acc
 
 
 @dataclass
@@ -573,20 +716,36 @@ def _train_run(
     hidden_dim: int,
     dev: torch.device,
     seed: int,
-    parts: tuple[DifferentiableDJMixer, PsychoacousticMixLoss, torch.Tensor],
+    parts: tuple[DifferentiableDJMixer, PsychoacousticMixLoss, torch.Tensor, torch.Tensor],
     after_epoch: Callable[[int, TransitionPolicyNet, float, float], bool | None] | None = None,
     should_cancel: CancelCheck | None = None,
 ) -> _RunResult:
     """Treina um modelo novo por até `stop_at` rodadas de um agendamento cosseno de `schedule_epochs`."""
-    mixer, loss_fn, weight_table = parts
+    mixer, loss_fn, weight_table, drop_mask = parts
     torch.manual_seed(seed)
     rng = random.Random(seed)
     model = TransitionPolicyNet(in_features=48, hidden_dim=hidden_dim).to(dev)
     class_weight = balanced_class_weights(
         [s.label for s in train_set], [s.weight for s in train_set], len(TRANSITION_STYLES),
     ).to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, schedule_epochs))
+
+    # Grupos separados para evitar que picos iniciais de `mix_loss` esmaguem o gradiente da cabeça de estilo
+    style_params = list(model.attn_pool.parameters()) + list(model.style_head.parameters())
+    curve_params = list(model.curve_head.parameters())
+    backbone_params = [
+        p for n, p in model.named_parameters()
+        if not n.startswith(("attn_pool.", "style_head.", "curve_head."))
+    ]
+    opt = torch.optim.AdamW(
+        [
+            {"params": backbone_params, "lr": lr, "weight_decay": 1e-4},
+            {"params": curve_params, "lr": lr, "weight_decay": 1e-4},
+            {"params": style_params, "lr": lr * 1.2, "weight_decay": 2e-2},
+        ],
+    )
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=max(1, schedule_epochs), eta_min=lr * 0.05,
+    )
 
     items = list(train_set)
     initial_loss = final_loss = final_acc = 0.0
@@ -597,23 +756,37 @@ def _train_run(
         ep_loss = 0.0
         ep_weight = 0.0
         correct = 0
+        n_pos = 0
         for i in range(0, len(items), batch_size):
             batch = items[i : i + batch_size]
             opt.zero_grad()
             per_loss, _, style_logits, labels, weights = _forward_batch(
-                model, mixer, loss_fn, weight_table, batch, dev, class_weight=class_weight,
+                model,
+                mixer,
+                loss_fn,
+                weight_table,
+                batch,
+                dev,
+                class_weight=class_weight,
+                drop_mask=drop_mask,
+                label_smoothing=_LABEL_SMOOTHING,
             )
             loss = (per_loss * weights).sum() / weights.sum()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
+            torch.nn.utils.clip_grad_norm_(backbone_params, max_norm=2.0)
+            torch.nn.utils.clip_grad_norm_(curve_params, max_norm=2.0)
+            torch.nn.utils.clip_grad_norm_(style_params, max_norm=2.0)
             opt.step()
 
             ep_loss += float((per_loss * weights).sum().item())
             ep_weight += float(weights.sum().item())
-            correct += int((style_logits.argmax(dim=-1) == labels).sum().item())
+            pos_mask = labels >= 0
+            if pos_mask.any():
+                correct += int((style_logits[pos_mask].argmax(dim=-1) == labels[pos_mask]).sum().item())
+                n_pos += int(pos_mask.sum().item())
         sched.step()
         avg_loss = ep_loss / max(1e-9, ep_weight)
-        acc = correct / max(1, len(items))
+        acc = correct / max(1, n_pos)
         if ep == 0:
             initial_loss = avg_loss
         final_loss, final_acc = avg_loss, acc
@@ -660,6 +833,9 @@ class TrainReport:
     reviewed_val_rule_only: int = 0
     reviewed_val_neither: int = 0
     class_weights: dict[str, float] = field(default_factory=dict)  # classes presentes no treino final
+    ab_feedback_count: int = 0  # janelas com voto A/B (positivo ou "neither") usadas no treino
+    ab_neither_count: int = 0  # quantas dessas tiveram rejeição dupla ("neither")
+    ab_avoid_rejected_rate: float | None = None  # fração dos votos com rejeição evitados pelo modelo
     notes: list[str] = field(default_factory=list)
 
     def to_metadata(self) -> dict:
@@ -693,16 +869,19 @@ class TrainReport:
             "reviewed_val_rule_only": self.reviewed_val_rule_only,
             "reviewed_val_neither": self.reviewed_val_neither,
             "class_weights": dict(self.class_weights),
+            "ab_feedback_count": self.ab_feedback_count,
+            "ab_neither_count": self.ab_neither_count,
+            "ab_avoid_rejected_rate": self.ab_avoid_rejected_rate,
         }
 
 
 def train_policy_net(
     analyses: list[TrackAnalysis],
     output_path: str | Path | None = None,
-    epochs: int = 30,
+    epochs: int = 36,
     n_pairs: int = 256,
-    batch_size: int = 32,
-    lr: float = 2e-3,
+    batch_size: int = 16,
+    lr: float = 3e-3,
     hidden_dim: int = 64,
     n_points: int = 33,
     device: str = "auto",
@@ -715,11 +894,15 @@ def train_policy_net(
     patience: int | None = 8,
     on_fold_epoch: Callable[[int, int, int, int, float], None] | None = None,
     should_cancel: CancelCheck | None = None,
+    listening_feedback: Sequence[ListeningFeedback] = (),
+    ab_pos_weight: float = 5.0,
+    ab_neg_weight: float = 3.5,
 ) -> tuple[TransitionPolicyNet, TrainReport]:
     """Treina `TransitionPolicyNet` ponta a ponta via DDSP.
 
     `reviewed_examples`: transições revisadas pela IA (ver `load_reviewed_transitions`). Faixas que não
     estão em `analyses` são carregadas do `.analysis.json` guardado no exemplo, quando existe.
+    `listening_feedback`: votos de escuta A/B (incluindo rejeição dupla `neither`, ver `load_listening_feedback`).
     `include_flag_forced`: usa também as trocas de estilo forçadas por bandeira da auditoria.
     `patience`: quantas rodadas sem melhora esperar na parada antecipada sem revisadas (`None` desativa).
     `on_epoch(rodada, total, perda, acerto)`: progresso do treino do modelo salvo.
@@ -739,8 +922,17 @@ def train_policy_net(
     pairs = [p for p in all_pairs if include_flag_forced or p[0].label_origin != "forced"]
     reviewed = _reviewed_samples(pairs, n_points=n_points, weight=reviewed_weight)
 
+    fb_pairs, _ = pair_feedback_with_analyses(list(listening_feedback or ()), analyses)
+    fb_samples = _feedback_samples(
+        fb_pairs, n_points=n_points, pos_weight=ab_pos_weight, neg_weight=ab_neg_weight,
+    )
+    ab_neither_count = sum(
+        1 for fb, _, _ in fb_pairs
+        if fb.winner == "neither" or (fb.positive_style is None and bool(fb.rejected_styles))
+    )
+
     rule_samples = _sample_training_pairs(analyses, n_samples=n_pairs, n_points=n_points, seed=seed)
-    reviewed_groups = frozenset(s.group for s in reviewed)
+    reviewed_groups = frozenset(s.group for s in reviewed) | frozenset(s.group for s in fb_samples)
     rule_train, rule_val = _split_by_group(
         rule_samples, val_fraction, random.Random(seed), exclude_groups=reviewed_groups,
     )
@@ -749,8 +941,9 @@ def train_policy_net(
         DifferentiableDJMixer().to(dev),
         PsychoacousticMixLoss().to(dev),
         style_weight_table().to(dev),
+        drop_style_mask().to(dev),
     )
-    mixer, loss_fn, weight_table = parts
+    mixer, loss_fn, weight_table, drop_mask = parts
     run_kw = {"batch_size": batch_size, "lr": lr, "hidden_dim": hidden_dim, "dev": dev, "parts": parts}
 
     report = TrainReport(
@@ -768,6 +961,8 @@ def train_policy_net(
         reviewed_forced_excluded=0 if include_flag_forced else n_forced,
         reviewed_free=sum(1 for ex, _, _ in pairs if ex.label_origin == "free"),
         reviewed_unknown=sum(1 for ex, _, _ in pairs if ex.label_origin == "unknown"),
+        ab_feedback_count=len(fb_samples),
+        ab_neither_count=ab_neither_count,
     )
 
     # 1. Avaliação das revisadas por par de músicas (cada dobra é um treino completo e independente)
@@ -777,17 +972,21 @@ def train_policy_net(
         curves = np.zeros((len(folds), epochs), dtype=np.float64)
         fold_preds: list[list[np.ndarray]] = []
         for k, fold in enumerate(folds):
-            fold_train = _fold_train_set(rule_train, reviewed, fold)
+            fold_train = _fold_train_set(rule_train, reviewed, fold) + [
+                s for s in fb_samples if s.group not in fold.held
+            ]
             preds_k: list[np.ndarray] = []
 
             def _after(ep: int, model: TransitionPolicyNet, _loss: float, _acc: float, *, k=k, fold=fold,
                        preds_k=preds_k) -> None:
-                _, cls_losses, preds = _predict(model, mixer, loss_fn, weight_table, fold.val, dev, batch_size)
-                val_cls = float(cls_losses.mean())
-                curves[k, ep - 1] = val_cls
+                per_losses, _, preds = _predict(
+                    model, mixer, loss_fn, weight_table, fold.val, dev, batch_size, drop_mask=drop_mask,
+                )
+                val_total = float(per_losses.mean())
+                curves[k, ep - 1] = val_total
                 preds_k.append(preds)
                 if on_fold_epoch is not None:
-                    on_fold_epoch(k + 1, len(folds), ep, epochs, val_cls)
+                    on_fold_epoch(k + 1, len(folds), ep, epochs, val_total)
 
             _train_run(
                 fold_train, schedule_epochs=epochs, stop_at=epochs, seed=seed, after_epoch=_after,
@@ -835,8 +1034,8 @@ def train_policy_net(
             f"{n_forced} troca(s) de estilo forçada(s) por bandeira da auditoria ficaram fora do treino."
         )
 
-    # 2. Modelo salvo: todos os dados (regra de treino + todas as revisadas)
-    final_set = rule_train + reviewed
+    # 2. Modelo salvo: todos os dados (regra de treino + todas as revisadas + feedback A/B)
+    final_set = rule_train + reviewed + fb_samples
     best_state: dict[str, object] = {"loss": float("inf"), "state": None, "epoch": 0, "no_improve": 0}
     use_rule_val = not reviewed and bool(rule_val)
     selection_curve: list[float] = []
@@ -844,7 +1043,9 @@ def train_policy_net(
     def _after_final(ep: int, model: TransitionPolicyNet, loss: float, acc: float) -> bool:
         stop_early = False
         if use_rule_val:
-            v_loss, _ = _evaluate(model, mixer, loss_fn, weight_table, rule_val, dev, batch_size)
+            v_loss, _ = _evaluate(
+                model, mixer, loss_fn, weight_table, rule_val, dev, batch_size, drop_mask=drop_mask,
+            )
             selection_curve.append(round(float(v_loss), 6))
             if v_loss < float(best_state["loss"]) - 1e-4:  # type: ignore[arg-type]
                 best_state.update(
@@ -876,14 +1077,21 @@ def train_policy_net(
         report.final_loss = float(best_state["train_loss"])  # type: ignore[arg-type]
         report.style_accuracy = float(best_state["train_acc"])  # type: ignore[arg-type]
         report.selection_curve = selection_curve
-    present = {s.label for s in final_set}
+    present = {s.label for s in final_set if s.label >= 0}
     report.class_weights = {
         TRANSITION_STYLES[i]: round(float(run.class_weight[i].item()), 4) for i in sorted(present)
     }
     if rule_val:
         report.val_loss, report.val_style_accuracy = _evaluate(
-            model, mixer, loss_fn, weight_table, rule_val, dev, batch_size,
+            model, mixer, loss_fn, weight_table, rule_val, dev, batch_size, drop_mask=drop_mask,
         )
+    rej_samples = [s for s in fb_samples if s.rejected]
+    if rej_samples:
+        _, _, rej_preds = _predict(
+            model, mixer, loss_fn, weight_table, rej_samples, dev, batch_size, drop_mask=drop_mask,
+        )
+        avoided = [int(pred) not in s.rejected for pred, s in zip(rej_preds, rej_samples, strict=True)]
+        report.ab_avoid_rejected_rate = float(np.mean(avoided))
 
     raise_if_cancelled(should_cancel)
     if output_path is not None:

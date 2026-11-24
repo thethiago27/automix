@@ -239,53 +239,66 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert restore.status_code == 200
     assert len(restore.json()["plan"]["tracks"]) == 4
 
-    # 13. Treinamento rápido da Rede Neural com histórico por época
-    tr_res = client.post(
-        "/api/train",
-        json={
-            "output_name": "test_policy.pt",
-            "epochs": 4,
-            "n_pairs": 24,
-            "batch_size": 12,
-            "lr": 0.003,
-            "device": "cpu",
-        },
-    )
-    assert tr_res.status_code == 200
-    tr_job = _wait_job(client, tr_res.json()["job_id"], timeout=45.0)
-    assert tr_job["status"] == "done", tr_job.get("error")
-    assert len(tr_job["result"]["history"]) == 4
-    assert Path(tr_job["result"]["checkpoint_path"]).exists()
-    # Sem revisões por IA ainda: nenhuma transição revisada e sem comparação com a regra
-    assert tr_job["result"]["reviewed_examples"] == 0
-    assert tr_job["result"]["reviewed_val_net_agreement"] is None
-    assert tr_job["result"]["val_style_accuracy"] is not None
+    # 13. Sem treino manual: o modelo embutido vem pronto (igual à regra) e o estado diz o que ele aprendeu
     st_after = client.get("/api/state").json()
-    assert st_after["training_data"] == {
-        "reviewed_transitions": 0, "style_changed": 0, "flag_forced": 0, "free_changes": 0, "unknown_origin": 0,
-    }
-    assert st_after["last_train"]["checkpoint_path"] == tr_job["result"]["checkpoint_path"]
+    assert not ({"training_data", "train_history", "last_train", "models", "listening_tests"} & set(st_after))
+    assert st_after["learning"]["votes"] == 0 and st_after["learning"]["preferences"] == 0
+    assert client.post("/api/train", json={"epochs": 2}).status_code in (404, 405)
 
-    # 14. Teste de escuta às cegas: regra fixa × modelo recém-treinado, na transição 0
-    ckpt = tr_job["result"]["checkpoint_path"]
-    patch = client.patch(f"/api/projects/{st_after['project']['id']}", json={"active_model_path": ckpt})
-    assert patch.status_code == 200
+    # 14. Comparação às cegas na transição 0: o estilo do mix contra outra opção, sem precisar de modelo
     ab = client.post("/api/plan/transitions/0/ab-test")
     assert ab.status_code == 200
     ab_job = _wait_job(client, ab.json()["job_id"], timeout=90.0)
     assert ab_job["status"] == "done", ab_job.get("error")
     ab_res = ab_job["result"]
-    if ab_res["same_style"]:
-        assert ab_res["style"] in health["styles"]
-    else:
-        assert ab_res["a"]["audio_url"] != ab_res["b"]["audio_url"]
-        # Às cegas: nem a resposta nem os arquivos dizem qual versão é a regra e qual é o modelo
-        assert not ({"rule_style", "net_style", "slots"} & set(ab_res))
-        assert all(w not in ab_res[s]["audio_url"] for s in ("a", "b") for w in ("rule", "net", "regra"))
-        assert client.get(ab_res["a"]["audio_url"]).status_code == 200
-        vote = client.post(f"/api/ab-tests/{ab_res['test_id']}/vote", json={"choice": "same"}).json()
-        assert vote["winner"] == "tie" and {vote["a_is"], vote["b_is"]} == {"rule", "net"}
-        assert client.get("/api/state").json()["listening_tests"]["model"]["ties"] == 1
+    assert ab_res["same_style"] is False
+    assert ab_res["a"]["audio_url"] != ab_res["b"]["audio_url"]
+    # Às cegas: nem a resposta nem os arquivos dizem o que é cada versão
+    assert not ({"styles", "roles", "rule_style", "current_style", "model_style", "slots"} & set(ab_res))
+    assert all(
+        w not in ab_res[s]["audio_url"]
+        for s in ("a", "b") for w in ("alternative", "model", "rule", "net", "regra", "mix_")
+    )
+    assert client.get(ab_res["a"]["audio_url"]).status_code == 200
+    # "Nenhuma" + o estilo que usaria: ensina na hora (o escolhido ganha dos dois que tocaram)
+    tr0_style = client.get("/api/plan").json()["plan"]["transitions"][0]["style"]
+    vote = client.post(
+        f"/api/ab-tests/{ab_res['test_id']}/vote", json={"choice": "neither", "preferred_style": "echo_out"},
+    ).json()
+    assert vote["winner"] == "neither" and vote["preferred_style"] == "echo_out"
+    assert {vote["a_style"], vote["b_style"]} != {"echo_out"}
+    assert tr0_style in (vote["a_style"], vote["b_style"])  # um dos lados é o que está no mix
+    assert "mix" in (vote["a_role"], vote["b_role"]) or tr0_style == "echo_out"
+    shown = [vote["a_style"], vote["b_style"]]
+    assert {(x["winner"], x["loser"]) for x in vote["learned"]} == {("echo_out", s) for s in shown if s != "echo_out"}
+    assert vote["learning"]["votes"] == 1
+    assert client.get("/api/state").json()["learning"]["votes"] == 1
+
+    # 14b. Excluir os estilos já rejeitados gera um par novo, sem eles
+    ab2 = client.post("/api/plan/transitions/0/ab-test", json={"exclude_styles": shown})
+    assert ab2.status_code == 200
+    ab2_job = _wait_job(client, ab2.json()["job_id"], timeout=90.0)
+    assert ab2_job["status"] == "done", ab2_job.get("error")
+    ab2_res = ab2_job["result"]
+    assert ab2_res["same_style"] is False
+    vote2 = client.post(f"/api/ab-tests/{ab2_res['test_id']}/vote", json={"choice": "a"}).json()
+    assert vote2["a_style"] != vote2["b_style"]
+    assert vote2["a_style"] not in shown and vote2["b_style"] not in shown
+    assert [(x["winner"], x["loser"]) for x in vote2["learned"]] == [(vote2["a_style"], vote2["b_style"])]
+    assert vote2["learning"]["votes"] == 2
+
+    # 14c. Excluir quase todos os estilos sinaliza opções esgotadas (exhausted=True)
+    ab_ex = client.post("/api/plan/transitions/0/ab-test", json={"exclude_styles": health["styles"][:-1]})
+    assert ab_ex.status_code == 200
+    ab_ex_job = _wait_job(client, ab_ex.json()["job_id"], timeout=45.0)
+    assert ab_ex_job["status"] == "done", ab_ex_job.get("error")
+    assert ab_ex_job["result"]["same_style"] is True
+    assert ab_ex_job["result"]["exhausted"] is True
+
+    # 14d. "Recomeçar do zero" volta à regra sem apagar os votos gravados
+    reset = client.post("/api/learning/reset").json()
+    assert reset["votes"] == 0
+    assert client.get("/api/learning").json()["preferences"] == 0
 
 
 def test_gui_native_launcher_and_server_only(tmp_path: Path, monkeypatch) -> None:
