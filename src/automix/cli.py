@@ -22,7 +22,7 @@ from . import __version__
 from .analysis import ANALYSIS_BACKENDS, analyze_track, load_audio
 from .domain import CREATIVITY_LEVELS, EFFECT_KINDS, MIX_MODES, EffectSpec
 from .dsp import apply_track_effects, normalize_loudness, true_peak_limiter
-from .io import load_mixplan, save_analysis, save_mixplan
+from .io import load_mixplan, save_analysis, save_mixplan, sidecar_analysis_path
 from .ml import load_reviewed_transitions, train_policy_net
 from .planner import AutoMixPlanner, PlanOptions
 from .render import analyze_or_load, render_mix, render_preview, save_audio
@@ -70,8 +70,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             use_stems=args.stems,
             analysis_backend=args.analysis_backend,
         )
-        out = Path(args.output) if (args.output and len(files) == 1) else p.with_suffix(".analysis.json")
-        save_analysis(ana, out)
+        out = Path(args.output) if (args.output and len(files) == 1) else sidecar_analysis_path(p)
+        save_analysis(ana, out, source=p)
         secs = ", ".join(f"{s.label}[{s.start_beat}-{s.end_beat}]" for s in ana.sections)
         print(
             f"{p.name}: {ana.bpm:.1f} BPM | {ana.key} (conf {ana.key_confidence:.2f}) | "

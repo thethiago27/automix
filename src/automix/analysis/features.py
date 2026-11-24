@@ -322,6 +322,28 @@ def analysis_backend_satisfied(cached_backend: str, requested: AnalysisBackend) 
     return cached == "librosa"
 
 
+# Folgas de `analysis_matches_audio`: cobrem o arredondamento do `.analysis.json` (1 ms, 0,01 dB), não outro áudio
+_MATCH_DURATION_TOL_S = 0.01
+_MATCH_LEVEL_TOL_DB = 0.02
+
+
+def analysis_matches_audio(analysis: TrackAnalysis, path: str | Path, sr: int = 44100) -> bool:
+    """Confere pelo conteúdo se `analysis` foi feita a partir do áudio que está em `path` agora.
+
+    Decodifica o áudio como `analyze_track` e compara duração, True Peak e LUFS com os valores gravados.
+    É a validação dos caches antigos, sem impressão digital do arquivo: não depende das datas (um áudio
+    trocado por outro mais antigo passava) e custa uma fração de uma reanálise.
+    """
+    stereo, sr = load_audio(path, sr=sr)
+    if abs(stereo.shape[1] / float(sr) - analysis.duration) > _MATCH_DURATION_TOL_S:
+        return False
+    if abs(measure_true_peak_db(stereo, sr) - analysis.true_peak_db) > _MATCH_LEVEL_TOL_DB:
+        return False
+    if analysis.analysis_backend.startswith("apple_music"):
+        return True  # o LUFS gravado pode ser o medido pela Apple, que não dá para refazer aqui
+    return abs(measure_lufs(stereo, sr) - analysis.lufs) <= _MATCH_LEVEL_TOL_DB
+
+
 def analyze_track(
     path: str | Path,
     sr: int = 44100,

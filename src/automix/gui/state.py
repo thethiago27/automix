@@ -22,7 +22,7 @@ from ..cancellation import CancelCheck, OperationCancelled, raise_if_cancelled
 from ..domain import MixPlan, TempoRamp, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import normalize_loudness, true_peak_limiter
-from ..io import load_analysis, load_mixplan, save_analysis, save_mixplan
+from ..io import find_sidecar_analysis, load_analysis_for, load_mixplan, save_analysis, save_mixplan
 from ..ml import load_reviewed_transitions
 from ..render import save_audio
 from .messages import job_cancelled, job_cancelling, job_failure
@@ -906,7 +906,8 @@ class StudioState:
                 cached_ana = analysis_cache_path(proj_dir, rec.track_id)
                 if not cached_ana.exists():
                     try:
-                        save_analysis(rec.analysis, cached_ana)
+                        # Sem SHA-1: não relê o áudio de cada faixa com o lock do estado preso
+                        save_analysis(rec.analysis, cached_ana, source=rec.path, hash_source=False)
                     except OSError:
                         pass
                 tracks_payload.append({
@@ -1032,24 +1033,29 @@ class StudioState:
         proj_dir: Path,
         explicit_analysis: Path | None = None,
     ) -> tuple[TrackAnalysis, Path | None] | None:
-        tid = self._make_track_id(audio_path)
-        candidates: list[Path] = []
-        if explicit_analysis is not None:
-            candidates.append(explicit_analysis)
-        candidates.append(audio_path.with_suffix(".analysis.json"))
-        candidates.append(analysis_cache_path(proj_dir, tid))
+        """Análise já gravada para `audio_path`: a indicada, a que fica ao lado do áudio ou a cópia do projeto.
 
-        seen: set[Path] = set()
-        for cand in candidates:
-            rp = cand.resolve()
-            if rp in seen or not rp.exists() or not rp.is_file():
-                continue
-            seen.add(rp)
-            try:
-                ana = load_analysis(rp)
-                return ana, rp
-            except Exception:
-                continue
+        Só vale a que foi gerada para este áudio no estado atual do arquivo; senão a faixa volta para a
+        fila de análise (antes `track.flac` herdava a análise de `track.wav`, e áudio trocado, a antiga).
+        Cache antigo, sem impressão digital, também vai para a fila: conferir exige decodificar o áudio,
+        o que não cabe aqui (lock do estado preso); `analyze_or_load` confere no job e reaproveita o cache.
+        """
+        if explicit_analysis is not None:
+            ana = load_analysis_for(audio_path, explicit_analysis)
+            if ana is not None:
+                return ana, explicit_analysis.resolve()
+        hit = find_sidecar_analysis(audio_path)
+        if hit is not None:
+            return hit[0], hit[1].resolve()
+        project_copy = analysis_cache_path(proj_dir, self._make_track_id(audio_path))
+        ana = load_analysis_for(audio_path, project_copy)
+        if ana is not None:
+            return ana, project_copy.resolve()
+        try:
+            # Cópia que não vale mais para este áudio: sai, para o `save_project` regravar após a reanálise
+            project_copy.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
 
     def _hydrate_render_artifact(self, raw: Any, proj_dir: Path, project_id: str) -> dict[str, Any] | None:

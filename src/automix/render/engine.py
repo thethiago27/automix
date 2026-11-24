@@ -12,6 +12,7 @@ Executa:
 
 from __future__ import annotations
 
+import logging
 import math
 import shutil
 import subprocess
@@ -27,6 +28,7 @@ from scipy import signal
 from ..analysis import (
     AnalysisBackend,
     analysis_backend_satisfied,
+    analysis_matches_audio,
     analyze_track,
     comb_phase_offset,
     kick_onset_envelope,
@@ -67,7 +69,9 @@ from ..dsp import (
     true_peak_limiter,
     warp_to_tempo_ramp,
 )
-from ..io import load_analysis
+from ..io import find_sidecar_analysis, load_analysis, save_analysis, sidecar_analysis_path
+
+logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[str], None]
 
@@ -164,11 +168,10 @@ def _load_track_grid(entry: TrackEntry, audio: np.ndarray, sr: int, base_dir: Pa
             ana: TrackAnalysis = load_analysis(ap)
             return ana.grid
 
-    # Se não houver analysis JSON salvo, detecta batidas rapidamente ou usa grade regular
-    audio_path = _resolve(entry.file, base_dir)
-    sidecar = audio_path.with_suffix(".analysis.json")
-    if sidecar.exists():
-        return load_analysis(sidecar).grid
+    # Sem analysis JSON no plano, usa o cache ao lado do áudio (só se for mesmo deste áudio) ou grade regular
+    hit = find_sidecar_analysis(_resolve(entry.file, base_dir), verify_legacy=analysis_matches_audio)
+    if hit is not None:
+        return hit[0].grid
 
     # Reconstrói grade regular compatível com o BPM do plano se a análise não foi fornecida
     dur = audio.shape[1] / float(sr)
@@ -1529,21 +1532,27 @@ def analyze_or_load(
     use_stems: bool = False,
     analysis_backend: AnalysisBackend = "auto",
 ) -> tuple[TrackAnalysis, Path]:
-    """Carrega `.analysis.json` existente ou executa `analyze_track` e salva em cache."""
-    from ..io import save_analysis
+    """Carrega o `.analysis.json` ao lado do áudio ou executa `analyze_track` e salva em cache.
 
+    O cache só vale se foi gerado para este áudio no estado atual do arquivo: cache de outro arquivo de
+    mesmo nome-base, desatualizado ou corrompido conta como ausente e é refeito. Cache antigo, sem
+    impressão digital, é conferido uma vez pelo conteúdo do áudio (`analysis_matches_audio`).
+    """
     p = Path(audio_path)
-    jpath = p.with_suffix(".analysis.json")
-    if cache_json and jpath.exists():
-        cached = load_analysis(jpath)
-        if analysis_backend_satisfied(cached.analysis_backend, analysis_backend):
-            return cached, jpath
+    hit = find_sidecar_analysis(p, verify_legacy=analysis_matches_audio) if cache_json else None
+    if hit is not None and analysis_backend_satisfied(hit[0].analysis_backend, analysis_backend):
+        return hit
     ana = analyze_track(
         p,
         prefer_neural_beats=prefer_neural_beats,
         use_stems=use_stems,
         analysis_backend=analysis_backend,
     )
+    jpath = hit[1] if hit is not None else sidecar_analysis_path(p)
     if cache_json:
-        save_analysis(ana, jpath)
+        try:
+            save_analysis(ana, jpath, source=p)
+        except OSError as exc:
+            # Pasta somente leitura, disco cheio: a análise vale mesmo sem ficar em cache
+            logger.warning("Não foi possível gravar o cache de análise em %s: %s", jpath, exc)
     return ana, jpath

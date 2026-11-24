@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import tracemalloc
+
 import numpy as np
+import pytest
 
 from automix.domain import BeatGrid, EffectSpec, LoopSpec, TempoRamp
 from automix.dsp import (
@@ -223,6 +226,66 @@ def test_ebu_r128_normalization_and_true_peak_limiter() -> None:
     limited = true_peak_limiter(hot, sr, ceiling_db=-1.0)
     tp_after = measure_true_peak_db(limited, sr)
     assert tp_after <= -0.95, f"True peak escapou do teto: {tp_after:.2f} dBTP"
+
+
+def _peak_traced_bytes(fn) -> int:
+    """Pico de memória alocada (bytes) durante `fn()`; o tracemalloc enxerga os buffers do numpy."""
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_true_peak_master_memory_does_not_scale_with_oversampled_set() -> None:
+    """Regressão: o master fazia oversampling 4× em float64 do set inteiro de uma vez (~18× o áudio)."""
+    sr = 44100
+    rng = np.random.default_rng(3)
+    hot = (0.9 * rng.standard_normal((2, sr * 120))).astype(np.float32)
+    true_peak_limiter(hot[:, :sr], sr)  # aquece o kernel numba fora da medição
+
+    limiter_peak = _peak_traced_bytes(lambda: true_peak_limiter(hot, sr, ceiling_db=-1.0))
+    meter_peak = _peak_traced_bytes(lambda: measure_true_peak_db(hot, sr))
+
+    # A saída do limiter custa 1× o áudio; todo o resto é trabalho em blocos de tamanho fixo
+    assert limiter_peak < 2.0 * hot.nbytes, f"limiter alocou {limiter_peak / hot.nbytes:.1f}x o áudio"
+    assert meter_peak < 0.5 * hot.nbytes, f"medidor alocou {meter_peak / hot.nbytes:.1f}x o áudio"
+
+
+def test_true_peak_master_result_is_independent_of_block_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Processar em blocos não pode mudar o áudio: look-ahead e envelope atravessam as emendas."""
+    import automix.dsp.mastering as mastering_mod
+
+    sr = 44100
+    rng = np.random.default_rng(11)
+    n = sr * 3 + 77
+    swell = 0.3 + 1.5 * np.abs(np.sin(2 * np.pi * 0.9 * np.arange(n) / sr))
+    hot = (rng.standard_normal((2, n)) * swell).astype(np.float32)
+
+    monkeypatch.setattr(mastering_mod, "_MASTER_BLOCK", 1 << 30)
+    whole = true_peak_limiter(hot, sr, ceiling_db=-1.0)
+    tp_whole = measure_true_peak_db(hot, sr)
+
+    for block in (1000, 4096):
+        monkeypatch.setattr(mastering_mod, "_MASTER_BLOCK", block)
+        chunked = true_peak_limiter(hot, sr, ceiling_db=-1.0)
+        assert chunked.shape == whole.shape and chunked.dtype == np.float32
+        assert float(np.max(np.abs(chunked - whole))) < 1e-6
+        assert abs(measure_true_peak_db(hot, sr) - tp_whole) < 1e-6
+
+    assert measure_true_peak_db(whole, sr) <= -0.95
+
+
+def test_true_peak_limiter_leaves_audio_below_ceiling_untouched() -> None:
+    sr = 44100
+    rng = np.random.default_rng(5)
+    quiet = (0.05 * rng.standard_normal((2, sr * 2))).astype(np.float32)
+
+    out = true_peak_limiter(quiet, sr, ceiling_db=-1.0)
+
+    assert out is not quiet and not np.shares_memory(out, quiet)
+    assert np.array_equal(out, quiet)
 
 
 def test_tempo_ramp_warp_and_kick_phase_alignment() -> None:

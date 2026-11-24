@@ -37,6 +37,7 @@ from .apple_music import (
 from .beats import comb_phase_offset, detect_beats_and_downbeats, kick_onset_envelope, refine_beat_grid
 from .features import (
     analysis_backend_satisfied,
+    analysis_matches_audio,
     analyze_track,
     compute_timbre_embedding,
     estimate_key_from_chroma,
@@ -76,6 +77,7 @@ __all__ = [
     "AppleTimedValue",
     "Stems",
     "analysis_backend_satisfied",
+    "analysis_matches_audio",
     "analyze_audio_with_apple_music",
     "analyze_batch_with_apple_music",
     "analyze_track",

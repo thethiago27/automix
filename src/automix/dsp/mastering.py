@@ -23,6 +23,11 @@ except ImportError:  # pragma: no cover
 
 CrossfadeLaw = Literal["equal_power", "linear", "s_curve"]
 
+# True-Peak em blocos: memória de trabalho fixa (~12 MB), independente da duração do set
+_MASTER_BLOCK = 1 << 16
+# Contexto por lado no oversampling de um bloco; o FIR do `resample_poly` alcança ±10 amostras de entrada
+_OS_CONTEXT = 32
+
 
 def crossfade_gains(n_samples: int, law: CrossfadeLaw = "equal_power") -> tuple[np.ndarray, np.ndarray]:
     """Retorna curvas de ganho `(gain_a, gain_b)` de comprimento `n_samples`."""
@@ -127,17 +132,36 @@ def measure_lufs(audio: np.ndarray, sr: int) -> float:
     return loudness
 
 
+def _true_peak_env(x: np.ndarray, start: int, stop: int, oversample: int) -> np.ndarray:
+    """Envelope de True-Peak das amostras `[start, stop)` de `x`: máximo entre canais e sub-amostras.
+
+    Faz o oversampling só do trecho pedido, com `_OS_CONTEXT` amostras de contexto de cada lado para o
+    FIR polifásico. O resultado é o mesmo do oversampling do sinal inteiro, sem alocar o set todo em
+    4× float64 (que custava dezenas de vezes o tamanho do áudio).
+    """
+    if oversample <= 1:
+        return np.max(np.abs(x[:, start:stop]), axis=0).astype(np.float64)
+    lo = max(0, start - _OS_CONTEXT)
+    hi = min(x.shape[1], stop + _OS_CONTEXT)
+    up = signal.resample_poly(x[:, lo:hi].astype(np.float64), oversample, 1, axis=1)
+    up = up[:, (start - lo) * oversample : (stop - lo) * oversample]
+    np.abs(up, out=up)
+    return np.max(up, axis=0).reshape(-1, oversample).max(axis=1)
+
+
 def measure_true_peak_db(audio: np.ndarray, sr: int = 44100, oversample: int = 4) -> float:
     """Mede True Peak (dBTP) via oversampling polifásico 4× (captura picos inter-amostra)."""
     del sr  # taxa não altera a razão de oversampling polifásico
-    x = ensure_stereo(audio).astype(np.float64)
-    if x.shape[1] == 0:
+    x = ensure_stereo(audio)
+    n = x.shape[1]
+    if n == 0:
         return -120.0
-    if oversample > 1 and x.shape[1] >= 16:
-        up = signal.resample_poly(x, oversample, 1, axis=1)
-        peak = float(np.max(np.abs(up)))
-    else:
-        peak = float(np.max(np.abs(x)))
+    if n < 16:
+        oversample = 1
+    peak = 0.0
+    for start in range(0, n, _MASTER_BLOCK):
+        env = _true_peak_env(x, start, min(n, start + _MASTER_BLOCK), oversample)
+        peak = max(peak, float(np.max(env)))
     if peak <= 1e-9:
         return -120.0
     return float(20.0 * math.log10(peak))
@@ -165,10 +189,12 @@ def _limiter_envelope_kernel(
     ceiling: float,
     attack_coeff: float,
     release_coeff: float,
-) -> np.ndarray:
+    env0: float,
+) -> tuple[np.ndarray, float]:
+    """Curva de ganho do bloco e o estado final do envelope (`env0` é o estado herdado do bloco anterior)."""
     n = peak_curve.shape[0]
     gain = np.ones(n, dtype=np.float32)
-    env = 1.0
+    env = env0
     for i in range(n):
         p = peak_curve[i]
         target = ceiling / p if p > ceiling else 1.0
@@ -179,7 +205,7 @@ def _limiter_envelope_kernel(
         if p * env > ceiling:
             env = ceiling / p
         gain[i] = np.float32(env)
-    return gain
+    return gain, env
 
 
 def true_peak_limiter(
@@ -197,42 +223,40 @@ def true_peak_limiter(
     if n < 16:
         return x.copy()
 
+    from scipy.ndimage import maximum_filter1d
+
     ceiling = float(10.0 ** (ceiling_db / 20.0))
-
-    # Estima envelope de True-Peak no domínio 4× oversampled, reduzindo pelo máximo a cada 4 amostras
-    if oversample > 1:
-        up = signal.resample_poly(x.astype(np.float64), oversample, 1, axis=1)
-        abs_up = np.max(np.abs(up), axis=0)
-        # Máximo por amostra original
-        usable = (len(abs_up) // oversample) * oversample
-        peak_env = np.max(abs_up[:usable].reshape(-1, oversample), axis=1)
-        if len(peak_env) < n:
-            peak_env = np.pad(peak_env, (0, n - len(peak_env)), mode="edge")
-        else:
-            peak_env = peak_env[:n]
-    else:
-        peak_env = np.max(np.abs(x), axis=0).astype(np.float64)
-
-    if float(np.max(peak_env)) <= ceiling:
-        return x.copy()
-
-    # Máximo em janela deslizante de look-ahead para antecipar transientes sem distorção
     la_samples = max(1, int(round(sr * lookahead_ms * 1e-3)))
-    if la_samples > 1:
-        from scipy.ndimage import maximum_filter1d
-
-        # Desloca para frente (origin negativo olha futuro)
-        peak_env = maximum_filter1d(peak_env, size=la_samples, origin=-(la_samples // 2), mode="nearest")
-
     att_c = math.exp(-1.0 / max(1.0, sr * attack_ms * 1e-3))
     rel_c = math.exp(-1.0 / max(1.0, sr * release_ms * 1e-3))
-    gain_curve = _limiter_envelope_kernel(peak_env.astype(np.float64), ceiling, att_c, rel_c)
 
-    out = (x * gain_curve[None, :]).astype(np.float32)
+    # Processa em blocos, carregando o estado do envelope de um bloco para o seguinte: a memória de
+    # trabalho não cresce com a duração do set e o resultado é o mesmo do processamento de uma vez só.
+    out = np.empty_like(x)
+    env = 1.0
+    engaged = False
+    for start in range(0, n, _MASTER_BLOCK):
+        stop = min(n, start + _MASTER_BLOCK)
+        # Envelope de True-Peak no domínio 4× oversampled (máximo por amostra original), do bloco mais o look-ahead
+        peak_env = _true_peak_env(x, start, min(n, stop + la_samples - 1), oversample)
+        if la_samples > 1:
+            # Máximo em janela deslizante de look-ahead para antecipar transientes sem distorção
+            # (origin negativo olha o futuro)
+            peak_env = maximum_filter1d(peak_env, size=la_samples, origin=-(la_samples // 2), mode="nearest")
+        peak_env = peak_env[: stop - start]
+        if env == 1.0 and float(np.max(peak_env)) <= ceiling:
+            out[:, start:stop] = x[:, start:stop]  # nada a limitar neste bloco
+            continue
+        engaged = True
+        gain_curve, env = _limiter_envelope_kernel(peak_env, ceiling, att_c, rel_c, env)
+        np.multiply(x[:, start:stop], gain_curve[None, :], out=out[:, start:stop])
+
+    if not engaged:
+        return out
 
     # Garantia final absoluta contra qualquer pico inter-amostra residual pós-suavização
     final_tp = measure_true_peak_db(out, sr, oversample=oversample)
     if final_tp > ceiling_db + 0.05:
         trim = 10.0 ** ((ceiling_db - final_tp) / 20.0)
-        out = (out * np.float32(trim)).astype(np.float32)
+        out *= np.float32(trim)
     return out

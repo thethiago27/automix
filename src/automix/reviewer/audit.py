@@ -190,10 +190,8 @@ def load_plan_analyses(
                 ana = load_analysis(ap)
         if ana is None:
             audio_path = _resolve_path(entry.file, base_dir)
-            sidecar = audio_path.with_suffix(".analysis.json")
-            if sidecar.exists():
-                ana = load_analysis(sidecar)
-            elif audio_path.exists():
+            # `analyze_or_load` só reaproveita o cache ao lado do áudio se ele for mesmo deste áudio
+            if audio_path.exists():
                 ana, _ = analyze_or_load(
                     audio_path,
                     cache_json=True,
