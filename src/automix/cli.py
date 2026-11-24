@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .analysis import analyze_track, load_audio
+from .analysis import ANALYSIS_BACKENDS, analyze_track, load_audio
 from .domain import CREATIVITY_LEVELS, EFFECT_KINDS, MIX_MODES, EffectSpec
 from .dsp import apply_track_effects, normalize_loudness, true_peak_limiter
 from .io import load_mixplan, save_analysis, save_mixplan
@@ -68,13 +68,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             duration=args.duration,
             prefer_neural_beats=not args.no_neural,
             use_stems=args.stems,
+            analysis_backend=args.analysis_backend,
         )
         out = Path(args.output) if (args.output and len(files) == 1) else p.with_suffix(".analysis.json")
         save_analysis(ana, out)
         secs = ", ".join(f"{s.label}[{s.start_beat}-{s.end_beat}]" for s in ana.sections)
         print(
             f"{p.name}: {ana.bpm:.1f} BPM | {ana.key} (conf {ana.key_confidence:.2f}) | "
-            f"{ana.lufs:.1f} LUFS | drop={ana.drop} | {len(ana.grid)} batidas"
+            f"{ana.lufs:.1f} LUFS | drop={ana.drop} | {len(ana.grid)} batidas | backend={ana.analysis_backend}"
         )
         print(f"  seções: {secs}")
         print(f"  cue_in={list(ana.cue_in_candidates[:3])} | cue_out={list(ana.cue_out_candidates[:3])} -> {out}")
@@ -97,6 +98,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
             cache_json=not args.reanalyze,
             prefer_neural_beats=not args.no_neural,
             use_stems=args.stems,
+            analysis_backend=args.analysis_backend,
         )
         analyses.append(ana)
         ana_paths[ana.file] = str(jpath)
@@ -319,7 +321,12 @@ def cmd_preview(args: argparse.Namespace) -> int:
 
 def cmd_fx(args: argparse.Namespace) -> int:
     src = Path(args.audio)
-    ana, _ = analyze_or_load(src, cache_json=True, prefer_neural_beats=not args.no_neural)
+    ana, _ = analyze_or_load(
+        src,
+        cache_json=True,
+        prefer_neural_beats=not args.no_neural,
+        analysis_backend=args.analysis_backend,
+    )
     audio, sr = load_audio(src, sr=44100)
 
     default_at = float(ana.drop - args.beats) if (ana.drop and ana.drop >= args.beats) else 16.0
@@ -375,7 +382,12 @@ def cmd_train(args: argparse.Namespace) -> int:
     analyses = []
     for idx, p in enumerate(files, 1):
         print(f"[{idx}/{len(files)}] Carregando análise de {p.name}...")
-        ana, _ = analyze_or_load(p, cache_json=True, prefer_neural_beats=not args.no_neural)
+        ana, _ = analyze_or_load(
+            p,
+            cache_json=True,
+            prefer_neural_beats=not args.no_neural,
+            analysis_backend=args.analysis_backend,
+        )
         analyses.append(ana)
 
     reviewed = load_reviewed_transitions(args.training_data) if args.training_data else []
@@ -467,7 +479,17 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("-o", "--output", help="caminho do JSON (apenas quando há 1 arquivo)")
     a.add_argument("--duration", type=float, help="analisa apenas os primeiros N segundos")
     a.add_argument("--stems", action="store_true", help="usa separação de stems para atividade vocal exata")
-    a.add_argument("--no-neural", action="store_true", help="desativa beat_this e usa librosa")
+    a.add_argument(
+        "--analysis-backend",
+        default="auto",
+        choices=list(ANALYSIS_BACKENDS),
+        help="backend de análise: auto (Apple MusicUnderstanding -> beat_this -> librosa), apple, neural ou librosa",
+    )
+    a.add_argument(
+        "--no-neural",
+        action="store_true",
+        help="desativa beat_this (com --analysis-backend auto, pula beat_this mantendo compatibilidade)",
+    )
     a.set_defaults(func=cmd_analyze)
 
     # auto
@@ -490,7 +512,17 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--no-fx", action="store_true", help="não agenda efeitos DJ solo")
     au.add_argument("--no-loops", action="store_true", help="desativa loops automáticos (Loop-Out / Loop-In / solo)")
     au.add_argument("--no-cuts", action="store_true", help="desativa cortes internos em trechos parados")
-    au.add_argument("--no-neural", action="store_true", help="usa detector de batidas librosa")
+    au.add_argument(
+        "--analysis-backend",
+        default="auto",
+        choices=list(ANALYSIS_BACKENDS),
+        help="backend de análise: auto (Apple MusicUnderstanding -> beat_this -> librosa), apple, neural ou librosa",
+    )
+    au.add_argument(
+        "--no-neural",
+        action="store_true",
+        help="desativa beat_this (com --analysis-backend auto, pula beat_this mantendo compatibilidade)",
+    )
     au.add_argument("--reanalyze", action="store_true", help="ignora .analysis.json em cache")
     au.add_argument("--review", action="store_true",
                     help="executa revisão e correção automática com LLM via Vercel AI Gateway antes de renderizar")
@@ -581,7 +613,17 @@ def build_parser() -> argparse.ArgumentParser:
     fx.add_argument("--feedback", type=float, default=0.55, help="feedback para echo_out")
     fx.add_argument("--band", default="low", choices=["low", "mid", "high"], help="banda para eq_kill")
     fx.add_argument("--lufs", type=float, default=-14.0)
-    fx.add_argument("--no-neural", action="store_true")
+    fx.add_argument(
+        "--analysis-backend",
+        default="auto",
+        choices=list(ANALYSIS_BACKENDS),
+        help="backend de análise: auto (Apple MusicUnderstanding -> beat_this -> librosa), apple, neural ou librosa",
+    )
+    fx.add_argument(
+        "--no-neural",
+        action="store_true",
+        help="desativa beat_this (com --analysis-backend auto, pula beat_this mantendo compatibilidade)",
+    )
     fx.add_argument("-o", "--output", help="arquivo de saída")
     fx.set_defaults(func=cmd_fx)
 
@@ -598,7 +640,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="usa as transições revisadas pela IA guardadas neste .jsonl como exemplos extras")
     tr.add_argument("--include-flag-forced", action="store_true",
                     help="usa também as trocas de estilo forçadas por bandeira da auditoria (fora por padrão)")
-    tr.add_argument("--no-neural", action="store_true")
+    tr.add_argument(
+        "--analysis-backend",
+        default="auto",
+        choices=list(ANALYSIS_BACKENDS),
+        help="backend de análise: auto (Apple MusicUnderstanding -> beat_this -> librosa), apple, neural ou librosa",
+    )
+    tr.add_argument(
+        "--no-neural",
+        action="store_true",
+        help="desativa beat_this (com --analysis-backend auto, pula beat_this mantendo compatibilidade)",
+    )
     tr.set_defaults(func=cmd_train)
 
     # gui

@@ -54,6 +54,11 @@ def _section_at(track: TrackAnalysis, beat: int) -> str:
     return track.sections[0].label
 
 
+def _near_phrase(track: TrackAnalysis, beat: int, tol: int = 1) -> bool:
+    """True se `beat` cai a até `tol` batidas de uma fronteira de frase da Apple (`phrase_boundaries`)."""
+    return any(abs(int(beat) - int(pb)) <= tol for pb in track.phrase_boundaries)
+
+
 def _snap_p2_bars(target: int, max_beats: int, bpb: int) -> int:
     if bpb == 4:
         cap = min(target, max_beats)
@@ -384,6 +389,8 @@ def select_cue_pair(
 
         a_phrase_dist = abs(cue_out - a.grid.snap_to_phrase(cue_out, phrase_bars=4))
         a_bar_aligned = ((cue_out - a.grid.downbeat_phase) % bpb_a) == 0
+        # Frase musical real detectada pela Apple (não só múltiplos de 16 batidas); 0 sem esses dados
+        a_apple_phrase = 0.03 if (a.phrase_boundaries and _near_phrase(a, cue_out)) else 0.0
 
         for idx_b, cue_in in enumerate(in_cands):
             pb = b.profile.slice_beats(cue_in, cue_in + n_beats)
@@ -405,6 +412,11 @@ def select_cue_pair(
             phrase_bonus = (0.04 if a_phrase_dist <= 1 else (0.02 if a_bar_aligned else 0.0)) + (
                 0.04 if (b_phrase_dist <= 1 or deliver_dist <= 1) else (0.02 if b_bar_aligned else 0.0)
             )
+            if a_apple_phrase or b.phrase_boundaries:
+                phrase_bonus += a_apple_phrase + (0.03 if (b.phrase_boundaries and _near_phrase(b, cue_in)) else 0.0)
+            # Baixo dos dois decks juntos NÃO entra na nota: testado em 2026-11-23, uma penalidade de 0,08
+            # empurrava a saída de A para buildups/breakdowns sem baixo e o DDSP piorava (Guess -> Bizarre:
+            # +86% -> -245%). O grave duplo é papel do bass swap/DDSP; `bass_overlap` fica como métrica.
 
             drop_delivery_bonus = 0.0
             if deliver_dist == 0:
@@ -623,6 +635,10 @@ def find_best_loop_out(
         prox = max(0.0, 1.0 - dist / max(32.0, float(len(track.profile)) * 0.5))
         vbc_bonus = 0.25 * vbc if vbc >= 0.55 else -0.30 * (0.55 - vbc)
         sc = lc.score + 0.25 * prox - 0.35 * lc.vocal_mean + vbc_bonus
+        # Groove de verdade = bateria tocando (Apple); loop sem bateria soa como pad travado
+        drum_m = track.instrument_mean("drum", lc.start_beat, lc.start_beat + lc.length_beats)
+        if drum_m is not None:
+            sc += 0.20 * drum_m
         if sc > best_score:
             best_score = sc
             best_cand = lc
@@ -653,6 +669,9 @@ def find_best_loop_out(
         p = float(np.mean(track.profile.percussive_ratio[b : b + loop_len]))
         vbc = vocal_boundary_cleanliness(track.profile, b, loop_len)
         cost = v - 0.25 * p - (0.45 * vbc if vbc >= 0.55 else 0.15 * vbc)
+        drum_m = track.instrument_mean("drum", b, b + loop_len)
+        if drum_m is not None:
+            cost -= 0.20 * drum_m
         if cost < best_v:
             best_v = cost
             best_b = b
@@ -706,6 +725,10 @@ def find_best_loop_in(
     )
 
     if not ((e_win >= 0.10 and perc_win >= 0.18 and vbc >= 0.45) or clean_cand_near):
+        return None
+    # Sem bateria na entrada de B não há groove para "provocar" com o loop (só com dados Apple)
+    drum_win = track.instrument_mean("drum", cue_in, end_b)
+    if drum_win is not None and drum_win < 0.20:
         return None
 
     mode = _choose_loop_mode("loop_in", creativity, perc_win, voc_win, low_win, transition_beats)

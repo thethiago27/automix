@@ -482,6 +482,20 @@ private final class ConsoleMeterCollector: @unchecked Sendable {
 
 // MARK: - Deck Channel Nodes
 
+private final class ConsoleLoudnessThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: CFAbsoluteTime = 0
+
+    func shouldEmit(minInterval: CFAbsoluteTime = 0.1) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        guard now - last >= minInterval else { return false }
+        last = now
+        return true
+    }
+}
+
 private final class ConsoleWeakBox<T: AnyObject>: @unchecked Sendable {
     weak var value: T?
     init(_ value: T) { self.value = value }
@@ -588,6 +602,12 @@ public final class DJConsoleEngine {
     public private(set) var vuA: (Float, Float) = (0, 0)
     public private(set) var vuB: (Float, Float) = (0, 0)
     public private(set) var vuMaster: (Float, Float) = (0, 0)
+    /// Volume percebido do master (LUFS momentâneo/3 s) medido pelo Apple MusicUnderstanding.
+    /// Fica `.empty` fora do macOS 27 ou sem SDK com o framework.
+    public private(set) var masterLoudness: LiveLoudnessSnapshot = .empty
+
+    /// True quando dá para medir LUFS ao vivo neste Mac (macOS 27+).
+    public var supportsLoudnessMetering: Bool { LiveLoudnessMonitor.isSupported }
 
     public var deckA: DeckState { state.decks[.A] ?? DeckState(id: .A) }
     public var deckB: DeckState { state.decks[.B] ?? DeckState(id: .B) }
@@ -602,6 +622,8 @@ public final class DJConsoleEngine {
     private let canonicalFormat: AVAudioFormat
     private let meterCollector = ConsoleMeterCollector()
     private let cleanupResources = ConsoleCleanupResources()
+    private let loudnessMonitor = LiveLoudnessMonitor()
+    private let loudnessThrottle = ConsoleLoudnessThrottle()
 
     private let masterDryMixer = AVAudioMixerNode()
     private let fxInputMixer = AVAudioMixerNode()
@@ -681,6 +703,7 @@ public final class DJConsoleEngine {
     }
 
     deinit {
+        loudnessMonitor.stop()
         cleanupResources.cleanupAll(engine: engine)
     }
 
@@ -949,8 +972,11 @@ public final class DJConsoleEngine {
             tapNodes.append(graphB.channelFaderMixer)
             stopNodes.append(graphB.noisePlayer)
         }
+        let monitor = loudnessMonitor
         masterLimiter.installTap(onBus: 0, bufferSize: 512, format: format) { buffer, _ in
             collector.update(slot: 2, buffer: buffer, onDispatch: dispatchBlock)
+            // LUFS precisa de todo o áudio (sem o descarte de 33 Hz do VU); `feed` copia o buffer
+            monitor.feed(buffer)
         }
         tapNodes.append(masterLimiter)
 
@@ -962,6 +988,7 @@ public final class DJConsoleEngine {
             engine.prepare()
             try? engine.start()
         }
+        startLoudnessMeteringIfNeeded()
         if engine.isRunning && !noisePlayersStarted, let nBuf = noiseBuffer {
             for id in DeckId.allCases {
                 if let player = deckGraphs[id]?.noisePlayer {
@@ -1931,6 +1958,19 @@ public final class DJConsoleEngine {
                         d.currentTime = d.duration
                     }
                 }
+            }
+        }
+    }
+
+    private func startLoudnessMeteringIfNeeded() {
+        guard engine.isRunning, LiveLoudnessMonitor.isSupported, !loudnessMonitor.isRunning else { return }
+        let weakSelf = ConsoleWeakBox(self)
+        let throttle = loudnessThrottle
+        loudnessMonitor.start { snapshot in
+            // A sessão pode emitir a cada buffer; a tela só precisa de ~10 atualizações por segundo
+            guard throttle.shouldEmit() else { return }
+            Task { @MainActor in
+                weakSelf.value?.masterLoudness = snapshot
             }
         }
     }

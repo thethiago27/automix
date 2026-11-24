@@ -268,6 +268,9 @@ class TrackRecord:
             "risers": [list(r) for r in a.risers],
             "hits": list(a.hits[:24]),
             "has_waveform": self.waveform is not None,
+            "analysis_backend": a.analysis_backend,
+            "mean_pace": round(a.mean_pace, 2) if a.mean_pace is not None else None,
+            "key_changes": max(0, len(a.key_segments) - 1),
         }
 
 

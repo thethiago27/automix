@@ -1970,10 +1970,15 @@ private struct MixerCenterView: View {
             .frame(maxWidth: .infinity)
 
             // Ponte VU Estéreo em cavidade recuada `studioWell`
-            HStack(spacing: 8) {
-                vuChannelColumn(label: "A", color: .studioWellAccent, left: console.vuA.0, right: console.vuA.1)
-                vuChannelColumn(label: "MST", color: .studioWellOK, left: console.vuMaster.0, right: console.vuMaster.1)
-                vuChannelColumn(label: "B", color: .studioWellDeckB, left: console.vuB.0, right: console.vuB.1)
+            VStack(spacing: 4) {
+                HStack(spacing: 8) {
+                    vuChannelColumn(label: "A", color: .studioWellAccent, left: console.vuA.0, right: console.vuA.1)
+                    vuChannelColumn(label: "MST", color: .studioWellOK, left: console.vuMaster.0, right: console.vuMaster.1)
+                    vuChannelColumn(label: "B", color: .studioWellDeckB, left: console.vuB.0, right: console.vuB.1)
+                }
+                if console.supportsLoudnessMetering {
+                    masterLoudnessReadout
+                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -2008,6 +2013,16 @@ private struct MixerCenterView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 9)
         .studioCard(cornerRadius: 8)
+    }
+
+    /// Volume percebido do master nos últimos 3 s (LUFS short-term, Apple MusicUnderstanding).
+    private var masterLoudnessReadout: some View {
+        let shortTerm = console.masterLoudness.shortTermLUFS.flatMap { $0 > -70 ? $0 : nil }
+        return Text(shortTerm.map { String(format: "%.1f LUFS", $0) } ?? "— LUFS")
+            .studioNumericFont(.caption2, weight: .medium)
+            .foregroundStyle(Color.studioWellMuted)
+            .help("Volume percebido do master nos últimos 3 segundos. Referência de streaming: −14 LUFS.")
+            .accessibilityLabel("Volume percebido do master")
     }
 
     private func vuChannelColumn(label: String, color: Color, left: Float, right: Float) -> some View {

@@ -462,8 +462,17 @@ public struct TrackSummary: Codable, Hashable, Sendable, Identifiable {
     public var risers: [[Int]]
     public var hits: [Int]
     public var hasWaveform: Bool
+    /// `apple_music` quando batidas, tom, estrutura e instrumentos vieram do Apple MusicUnderstanding.
+    public var analysisBackend: String
+    /// Ritmo percebido médio em eventos/min (Apple `pace`); nil em análises sem esse dado.
+    public var meanPace: Double?
+    /// Quantas vezes a música muda de tom (Apple `key_segments`).
+    public var keyChanges: Int
 
     public var id: String { trackId }
+
+    /// True quando a análise veio do Apple MusicUnderstanding (inclui grade de fallback).
+    public var isAppleAnalysis: Bool { analysisBackend.hasPrefix("apple_music") }
 
     private enum CodingKeys: String, CodingKey {
         case trackId = "track_id"
@@ -491,6 +500,9 @@ public struct TrackSummary: Codable, Hashable, Sendable, Identifiable {
         case risers
         case hits
         case hasWaveform = "has_waveform"
+        case analysisBackend = "analysis_backend"
+        case meanPace = "mean_pace"
+        case keyChanges = "key_changes"
     }
 
     public init(
@@ -518,7 +530,10 @@ public struct TrackSummary: Codable, Hashable, Sendable, Identifiable {
         highlights: [HighlightSegment]? = nil,
         risers: [[Int]] = [],
         hits: [Int] = [],
-        hasWaveform: Bool = false
+        hasWaveform: Bool = false,
+        analysisBackend: String = "librosa",
+        meanPace: Double? = nil,
+        keyChanges: Int = 0
     ) {
         self.trackId = trackId
         self.name = name
@@ -545,6 +560,9 @@ public struct TrackSummary: Codable, Hashable, Sendable, Identifiable {
         self.risers = risers
         self.hits = hits
         self.hasWaveform = hasWaveform
+        self.analysisBackend = analysisBackend
+        self.meanPace = meanPace
+        self.keyChanges = keyChanges
     }
 
     public init(from decoder: Decoder) throws {
@@ -574,6 +592,70 @@ public struct TrackSummary: Codable, Hashable, Sendable, Identifiable {
         risers = try c.decodeIfPresent([[Int]].self, forKey: .risers) ?? []
         hits = try c.decodeIfPresent([Int].self, forKey: .hits) ?? []
         hasWaveform = try c.decodeIfPresent(Bool.self, forKey: .hasWaveform) ?? false
+        analysisBackend = try c.decodeIfPresent(String.self, forKey: .analysisBackend) ?? "librosa"
+        meanPace = try c.decodeIfPresent(Double.self, forKey: .meanPace)
+        keyChanges = try c.decodeIfPresent(Int.self, forKey: .keyChanges) ?? 0
+    }
+}
+
+/// Trecho com tonalidade própria (modulação detectada pelo Apple MusicUnderstanding), em batidas.
+public struct KeySegmentInfo: Codable, Hashable, Sendable {
+    public var startBeat: Int
+    public var endBeat: Int
+    /// Camelot (ex.: "8A").
+    public var key: String
+    public var keyName: String
+
+    private enum CodingKeys: String, CodingKey {
+        case startBeat = "start_beat"
+        case endBeat = "end_beat"
+        case key
+        case keyName = "key_name"
+    }
+
+    public init(startBeat: Int, endBeat: Int, key: String, keyName: String = "") {
+        self.startBeat = startBeat
+        self.endBeat = endBeat
+        self.key = key
+        self.keyName = keyName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        startBeat = try c.decodeIfPresent(Int.self, forKey: .startBeat) ?? 0
+        endBeat = try c.decodeIfPresent(Int.self, forKey: .endBeat) ?? 0
+        key = try c.decodeIfPresent(String.self, forKey: .key) ?? ""
+        keyName = try c.decodeIfPresent(String.self, forKey: .keyName) ?? ""
+    }
+}
+
+/// Presença por batida (0...1) de voz, bateria, baixo e outros (Apple `instrumentActivity`).
+/// Listas vazias quando a análise não veio da Apple.
+public struct InstrumentLanes: Codable, Hashable, Sendable {
+    public var vocal: [Double]
+    public var drum: [Double]
+    public var bass: [Double]
+    public var other: [Double]
+
+    public init(vocal: [Double] = [], drum: [Double] = [], bass: [Double] = [], other: [Double] = []) {
+        self.vocal = vocal
+        self.drum = drum
+        self.bass = bass
+        self.other = other
+    }
+
+    public var isEmpty: Bool { drum.isEmpty && bass.isEmpty && other.isEmpty }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vocal = try c.decodeIfPresent([Double].self, forKey: .vocal) ?? []
+        drum = try c.decodeIfPresent([Double].self, forKey: .drum) ?? []
+        bass = try c.decodeIfPresent([Double].self, forKey: .bass) ?? []
+        other = try c.decodeIfPresent([Double].self, forKey: .other) ?? []
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case vocal, drum, bass, other
     }
 }
 
@@ -642,8 +724,34 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
     public var loopCandidates: [LoopCandidate]?
     public var highlights: [HighlightSegment]?
     public var spectral: TrackSpectralProfile
+    public var analysisBackend: String
+    public var instruments: InstrumentLanes
+    /// Ritmo percebido por batida (eventos/min, Apple `pace`).
+    public var pace: [Double]
+    public var keySegments: [KeySegmentInfo]
+    /// Fronteiras de frase musical em batidas (Apple `structure.phrases`).
+    public var phraseBoundaries: [Int]
+    public var loudnessShortTerm: [Double]
 
     public var id: String { trackId }
+
+    public var isAppleAnalysis: Bool { analysisBackend.hasPrefix("apple_music") }
+
+    /// Batidas por compasso pelo espaçamento mediano dos downbeats (4 quando não dá para saber).
+    public var beatsPerBar: Int {
+        guard downbeats.count >= 3 else { return 4 }
+        let diffs = zip(downbeats.dropFirst(), downbeats).map { $0 - $1 }.filter { $0 >= 2 && $0 <= 7 }.sorted()
+        guard !diffs.isEmpty else { return 4 }
+        return diffs[diffs.count / 2]
+    }
+
+    /// `pace` (eventos/min) dividido pela taxa de compassos: 0...1 e comparável entre BPMs.
+    /// O teto observado na Apple é um evento por compasso (medido em 2026-11-23).
+    public var paceIntensity: [Double] {
+        guard bpm > 0 else { return [] }
+        let barRate = bpm / Double(max(1, beatsPerBar))
+        return pace.map { v in v.isFinite ? max(0, min(1, v / barRate)) : 0 }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case trackId = "track_id"
@@ -666,6 +774,12 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         case loopCandidates = "loop_candidates"
         case highlights
         case spectral
+        case analysisBackend = "analysis_backend"
+        case instruments
+        case pace
+        case keySegments = "key_segments"
+        case phraseBoundaries = "phrase_boundaries"
+        case loudnessShortTerm = "loudness_short_term"
     }
 
     public init(
@@ -688,7 +802,13 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         cueOutCandidates: [Int] = [],
         loopCandidates: [LoopCandidate]? = nil,
         highlights: [HighlightSegment]? = nil,
-        spectral: TrackSpectralProfile = TrackSpectralProfile()
+        spectral: TrackSpectralProfile = TrackSpectralProfile(),
+        analysisBackend: String = "librosa",
+        instruments: InstrumentLanes = InstrumentLanes(),
+        pace: [Double] = [],
+        keySegments: [KeySegmentInfo] = [],
+        phraseBoundaries: [Int] = [],
+        loudnessShortTerm: [Double] = []
     ) {
         self.trackId = trackId
         self.name = name
@@ -710,6 +830,12 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         self.loopCandidates = loopCandidates
         self.highlights = highlights
         self.spectral = spectral
+        self.analysisBackend = analysisBackend
+        self.instruments = instruments
+        self.pace = pace
+        self.keySegments = keySegments
+        self.phraseBoundaries = phraseBoundaries
+        self.loudnessShortTerm = loudnessShortTerm
     }
 
     public init(from decoder: Decoder) throws {
@@ -734,6 +860,12 @@ public struct TrackWaveformData: Codable, Hashable, Sendable, Identifiable {
         loopCandidates = try c.decodeIfPresent([LoopCandidate].self, forKey: .loopCandidates)
         highlights = try c.decodeIfPresent([HighlightSegment].self, forKey: .highlights)
         spectral = try c.decodeIfPresent(TrackSpectralProfile.self, forKey: .spectral) ?? TrackSpectralProfile()
+        analysisBackend = try c.decodeIfPresent(String.self, forKey: .analysisBackend) ?? "librosa"
+        instruments = try c.decodeIfPresent(InstrumentLanes.self, forKey: .instruments) ?? InstrumentLanes()
+        pace = try c.decodeIfPresent([Double].self, forKey: .pace) ?? []
+        keySegments = try c.decodeIfPresent([KeySegmentInfo].self, forKey: .keySegments) ?? []
+        phraseBoundaries = try c.decodeIfPresent([Int].self, forKey: .phraseBoundaries) ?? []
+        loudnessShortTerm = try c.decodeIfPresent([Double].self, forKey: .loudnessShortTerm) ?? []
     }
 }
 

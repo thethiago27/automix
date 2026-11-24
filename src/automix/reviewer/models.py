@@ -172,6 +172,11 @@ class TrackAudit(pydantic.BaseModel):
     solo_loops: list[dict[str, Any]] = pydantic.Field(default_factory=list)
     cuts: list[dict[str, Any]] = pydantic.Field(default_factory=list)
     fx_in_solo_bounds: bool = True
+    # Camada Apple MusicUnderstanding (vazia/None em análises antigas ou de outro backend)
+    analysis_backend: str = "librosa"
+    mean_pace_intensity: float | None = None  # 0..1: pace normalizado pela taxa de compassos
+    key_segments: list[dict[str, Any]] = pydantic.Field(default_factory=list)  # modulações (batidas + Camelot)
+    instrument_presence: dict[str, float] = pydantic.Field(default_factory=dict)  # média 0..1 de vocal/drum/bass/other
 
 
 class TransitionAudit(pydantic.BaseModel):
@@ -222,6 +227,16 @@ class TransitionAudit(pydantic.BaseModel):
     loop_b: dict[str, Any] | None = None
     fx_bounds_ok: bool = True
     score: float
+    # Camada Apple MusicUnderstanding nas janelas da virada (None sem esses dados)
+    local_key_a: str | None = None  # tom de A na janela de saída, quando A modula (já com pitch-shift)
+    local_key_b: str | None = None  # tom de B na janela de entrada, quando B modula (já com pitch-shift)
+    drum_a_mean: float | None = None
+    drum_b_mean: float | None = None
+    bass_a_mean: float | None = None
+    bass_b_mean: float | None = None
+    bass_overlap: float | None = None  # baixo dos dois decks ao mesmo tempo (0..1), antes das curvas de EQ
+    pace_a: float | None = None  # intensidade rítmica 0..1 na janela de A
+    pace_b: float | None = None
 
 
 class MixAudit(pydantic.BaseModel):

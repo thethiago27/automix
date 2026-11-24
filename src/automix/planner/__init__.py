@@ -9,7 +9,15 @@ from .cue_selector import (
     select_cue_pair,
     select_internal_cuts,
 )
-from .sequencer import bpm_compatibility, effective_bpm_ratio, sequence_tracks, timbre_similarity, transition_edge_score
+from .sequencer import (
+    bpm_compatibility,
+    edge_harmonic_score,
+    effective_bpm_ratio,
+    sequence_tracks,
+    timbre_similarity,
+    track_energy,
+    transition_edge_score,
+)
 
 __all__ = [
     "AutoMixPlanner",
@@ -17,6 +25,7 @@ __all__ = [
     "PlanOptions",
     "bpm_compatibility",
     "choose_transition_length",
+    "edge_harmonic_score",
     "effective_bpm_ratio",
     "find_best_loop_in",
     "find_best_loop_out",
@@ -24,5 +33,6 @@ __all__ = [
     "select_internal_cuts",
     "sequence_tracks",
     "timbre_similarity",
+    "track_energy",
     "transition_edge_score",
 ]

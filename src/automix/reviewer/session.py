@@ -314,6 +314,9 @@ class ReviewSession:
             result["phrase_boundaries_8bar"] = list(ana.grid.phrase_boundaries(8))
             result["key_name"] = ana.key.name
             result["key_confidence"] = round(float(ana.key_confidence), 3)
+            if ana.phrase_boundaries:
+                # Frases musicais reais detectadas pela Apple (batidas), melhores âncoras para cues
+                result["phrase_boundaries_apple"] = list(ana.phrase_boundaries)
         return result
 
     def inspect_transition_window(
@@ -360,12 +363,24 @@ class ReviewSession:
         td = tonnetz_distance(pa.chroma, pb.chroma)
         voc_ov = pa.vocal_activity * pb.vocal_activity
 
+        # Presença real de bateria/baixo (Apple), alinhada às janelas; None sem esses dados
+        inst: dict[str, np.ndarray] = {}
+        if ana_a.has_instrument_activity and ana_b.has_instrument_activity:
+            inst = {
+                "drum_a": np.asarray(ana_a.drum_activity[c_out - n_beats : c_out], dtype=np.float64),
+                "drum_b": np.asarray(ana_b.drum_activity[c_in : c_in + n_beats], dtype=np.float64),
+                "bass_a": np.asarray(ana_a.bass_activity[c_out - n_beats : c_out], dtype=np.float64),
+                "bass_b": np.asarray(ana_b.bass_activity[c_in : c_in + n_beats], dtype=np.float64),
+            }
+
         # Agrupa por compassos de 4 batidas para leitura clara pelo LLM
         bpb = max(1, ana_a.grid.beats_per_bar)
         bars: list[dict[str, Any]] = []
         for start in range(0, n_beats, bpb):
             end = min(n_beats, start + bpb)
+            extra = {k: round(float(np.mean(v[start:end])), 2) for k, v in inst.items() if len(v[start:end])}
             bars.append({
+                **extra,
                 "bar": start // bpb + 1,
                 "beats": f"{start}-{end}",
                 "low_a_db": round(float(np.mean(pa.low_db[start:end])), 1),

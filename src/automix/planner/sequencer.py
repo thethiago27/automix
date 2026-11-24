@@ -5,6 +5,10 @@ Combina:
 - Compatibilidade harmônica na Roda de Camelot;
 - Similaridade timbral por embeddings espectrais;
 - Arco de energia desejado ao longo do set (`warmup_peak_cooldown`, `ascending`, `club_peak`, `chill`).
+
+Com análise Apple MusicUnderstanding, a energia também considera a intensidade rítmica (`pace`) e a
+harmonia usa o tom real das pontas (fim de A, começo de B) quando a faixa modula. Sem esses dados
+o cálculo é exatamente o de antes.
 """
 
 from __future__ import annotations
@@ -45,6 +49,34 @@ def timbre_similarity(emb_a: tuple[float, ...], emb_b: tuple[float, ...]) -> flo
     return float(np.clip(0.5 * (cos + 1.0), 0.0, 1.0))
 
 
+# Janela das pontas usada para o tom local (16 compassos de 4/4): a virada acontece ali
+_EDGE_KEY_BEATS = 64
+
+
+def track_energy(a: TrackAnalysis) -> float:
+    """Energia [0, 1] para o arco do set: `mean_energy`, misturada com o `pace` da Apple quando existe.
+
+    `mean_energy` vem de RMS/LUFS/percussão e não separa um breakdown calmo de um drop no mesmo
+    volume; a intensidade rítmica (`pace` normalizado pela taxa de compassos) separa.
+    """
+    pace = a.mean_pace_intensity
+    if pace is None:
+        return a.mean_energy
+    return 0.65 * a.mean_energy + 0.35 * pace
+
+
+def edge_harmonic_score(a: TrackAnalysis, b: TrackAnalysis, allow_pitch_shift: bool = True) -> float:
+    """Compatibilidade harmônica A -> B; com modulação, metade do peso vai para o tom das pontas."""
+    s_global = harmonic_compatibility(a.key, b.key, allow_pitch_shift=allow_pitch_shift).score
+    if not (a.has_modulation or b.has_modulation):
+        return s_global
+    na, nb = len(a.profile), len(b.profile)
+    key_a_tail = a.key_at_range(max(0, na - _EDGE_KEY_BEATS), na)
+    key_b_head = b.key_at_range(0, min(nb, _EDGE_KEY_BEATS))
+    s_edge = harmonic_compatibility(key_a_tail, key_b_head, allow_pitch_shift=allow_pitch_shift).score
+    return 0.5 * s_global + 0.5 * s_edge
+
+
 def transition_edge_score(
     a: TrackAnalysis,
     b: TrackAnalysis,
@@ -52,9 +84,9 @@ def transition_edge_score(
 ) -> float:
     """Qualidade global [0, 1] da transição direcionada A -> B sem punir lifts positivos em drops."""
     s_bpm = bpm_compatibility(a.bpm, b.bpm)
-    s_harm = harmonic_compatibility(a.key, b.key, allow_pitch_shift=allow_pitch_shift).score
+    s_harm = edge_harmonic_score(a, b, allow_pitch_shift=allow_pitch_shift)
     s_timbre = timbre_similarity(a.embedding, b.embedding)
-    e_jump = b.mean_energy - a.mean_energy
+    e_jump = track_energy(b) - track_energy(a)
     if e_jump >= 0.0:
         # Lift energético positivo (ex.: entrada em drop) é desejável e não é penalizado
         s_energy = max(0.75, 1.0 - max(0.0, e_jump - 0.45) * 0.5)
@@ -196,7 +228,7 @@ def sequence_tracks(
                 edge_cost[i, j] = 1.0 - score
 
     # Normaliza energias relativas da playlist para encaixar no arco desejado
-    energies = np.array([a.mean_energy for a in analyses], dtype=np.float64)
+    energies = np.array([track_energy(a) for a in analyses], dtype=np.float64)
     e_min, e_max = float(np.min(energies)), float(np.max(energies))
     if e_max - e_min > 1e-4:
         e_rel = 0.25 + 0.70 * (energies - e_min) / (e_max - e_min)

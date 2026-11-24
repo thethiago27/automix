@@ -25,6 +25,8 @@ import soundfile as sf
 from scipy import signal
 
 from ..analysis import (
+    AnalysisBackend,
+    analysis_backend_satisfied,
     analyze_track,
     comb_phase_offset,
     kick_onset_envelope,
@@ -1525,6 +1527,7 @@ def analyze_or_load(
     cache_json: bool = True,
     prefer_neural_beats: bool = True,
     use_stems: bool = False,
+    analysis_backend: AnalysisBackend = "auto",
 ) -> tuple[TrackAnalysis, Path]:
     """Carrega `.analysis.json` existente ou executa `analyze_track` e salva em cache."""
     from ..io import save_analysis
@@ -1532,8 +1535,15 @@ def analyze_or_load(
     p = Path(audio_path)
     jpath = p.with_suffix(".analysis.json")
     if cache_json and jpath.exists():
-        return load_analysis(jpath), jpath
-    ana = analyze_track(p, prefer_neural_beats=prefer_neural_beats, use_stems=use_stems)
+        cached = load_analysis(jpath)
+        if analysis_backend_satisfied(cached.analysis_backend, analysis_backend):
+            return cached, jpath
+    ana = analyze_track(
+        p,
+        prefer_neural_beats=prefer_neural_beats,
+        use_stems=use_stems,
+        analysis_backend=analysis_backend,
+    )
     if cache_json:
         save_analysis(ana, jpath)
     return ana, jpath

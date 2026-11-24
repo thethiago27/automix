@@ -16,6 +16,8 @@ public struct TrackDetailView: View {
     @State private var draftGainDb: Double = 0.0
     @State private var isEditingGain = false
 
+    @AppStorage("automix.track.showInstrumentLanes") private var showInstrumentLanes = false
+
     public init(store: StudioStore, index: Int) {
         self.store = store
         self.index = index
@@ -119,6 +121,15 @@ public struct TrackDetailView: View {
                     if let drop = entry.drop {
                         BadgePill("Drop B\(drop)", color: .studioCue, icon: "flame.fill")
                     }
+                    if summary?.isAppleAnalysis == true {
+                        Label("Análise Apple", systemImage: "waveform.badge.magnifyingglass")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                            .help(
+                                "Batidas, tom, estrutura e instrumentos detectados neste Mac pelo "
+                                    + "Apple MusicUnderstanding (macOS 27)."
+                            )
+                    }
                 }
 
                 Text(entry.name)
@@ -127,7 +138,9 @@ public struct TrackDetailView: View {
                     .lineLimit(2)
 
                 let keyDesc = (summary?.keyName).flatMap { $0.isEmpty ? nil : "\($0) · " } ?? ""
-                Text("\(keyDesc)toca \(MusicMetadata.formatTime(entry.playableSec)) de \(MusicMetadata.formatTime(entry.durationSec))")
+                let keyChanges = summary?.keyChanges ?? 0
+                let modDesc = keyChanges > 0 ? "muda de tom \(keyChanges)× · " : ""
+                Text("\(keyDesc)\(modDesc)toca \(MusicMetadata.formatTime(entry.playableSec)) de \(MusicMetadata.formatTime(entry.durationSec))")
                     .studioNumericFont(.caption)
                     .foregroundStyle(Color.studioSubtle)
             }
@@ -225,6 +238,35 @@ public struct TrackDetailView: View {
                         }
                     }
                 )
+
+                if wf.isAppleAnalysis && !wf.instruments.isEmpty {
+                    DisclosureGroup(isExpanded: $showInstrumentLanes) {
+                        InstrumentLanesView(
+                            lanes: wf.instruments,
+                            paceIntensity: wf.paceIntensity,
+                            bpm: wf.bpm,
+                            keySegments: wf.keySegments.count > 1 ? wf.keySegments : [],
+                            beats: wf.beats,
+                            duration: max(0.1, wf.duration),
+                            currentTime: playheadSec,
+                            onSeek: { sec in
+                                if let summary {
+                                    store.playTrack(summary, at: sec)
+                                }
+                            }
+                        )
+                        .padding(.top, 6)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Avançado")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.studioMuted)
+                            Text("voz, bateria, baixo, ritmo e tom")
+                                .font(.caption)
+                                .foregroundStyle(Color.studioSubtle)
+                        }
+                    }
+                }
             } else {
                 HStack(spacing: 8) {
                     Spacer()

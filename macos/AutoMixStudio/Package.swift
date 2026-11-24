@@ -15,6 +15,10 @@ let package = Package(
             name: "AutoMixStudio",
             targets: ["AutoMixStudio"]
         ),
+        .executable(
+            name: "AutoMixAnalyzer",
+            targets: ["AutoMixAnalyzer"]
+        ),
     ],
     targets: [
         .target(
@@ -25,6 +29,11 @@ let package = Package(
             name: "AutoMixStudio",
             dependencies: ["AutoMixCore"],
             path: "Sources/AutoMixStudio"
+        ),
+        .executableTarget(
+            name: "AutoMixAnalyzer",
+            dependencies: ["AutoMixCore"],
+            path: "Sources/AutoMixAnalyzer"
         ),
         .testTarget(
             name: "AutoMixStudioTests",

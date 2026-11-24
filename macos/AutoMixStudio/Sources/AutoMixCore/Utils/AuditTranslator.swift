@@ -103,6 +103,10 @@ public enum AuditTranslator {
             title: "Todas as transições iguais",
             fix: "Variar o estilo em algumas transições deixa o set mais vivo."
         ),
+        "KEY_CHANGE_IN_TRANSITION": AuditIssueText(
+            title: "Música muda de tom na transição",
+            fix: "Uma das músicas está em outro tom nesse trecho. A compatibilidade já considera isso; se soar desafinado, mude a entrada ou a saída."
+        ),
     ]
 
     public static let levelLabel: [IssueSeverity: String] = [

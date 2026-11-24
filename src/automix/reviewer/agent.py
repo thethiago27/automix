@@ -170,6 +170,13 @@ tudo o que for necessário para deixar o set **impecável** — digno de um DJ p
 ### Protocolo rigoroso de revisão (siga nesta ordem)
 1. **Analise a auditoria inicial** (e a imagem espectral `mix_diagnostic.png`, se anexada):
    - Confira `overall_score`, issues `critical`/`warning`/`info`, métricas por transição e por faixa.
+   - Faixas com `analysis_backend="apple_music"` (Apple MusicUnderstanding) trazem sinais extras, todos 0..1:
+     `instrument_presence` (vocal/drum/bass/other) e, por transição, `drum_a_mean`/`drum_b_mean`,
+     `bass_a_mean`/`bass_b_mean` e `bass_overlap` (baixo dos dois decks juntos, antes do EQ); `mean_pace_intensity`
+     e `pace_a`/`pace_b` medem intensidade rítmica independente de BPM e volume (breakdown calmo ~0.3, drop ~1.0);
+     `key_segments` e `local_key_a`/`local_key_b` indicam modulação (a compatibilidade já usa o tom da janela).
+     Use-os: `bass_overlap` alto pede `bass_swap`; `stem_mode="drum_swap"` só com bateria nos dois lados (>= 0.25);
+     prefira cues em `phrase_boundaries_apple` (`inspect_track_structure`). Sem esses campos, siga como antes.
 2. **Priorize problemas críticos e graves primeiro**:
    - `BASS_CLASH_HIGH` / `BASS_CLASH_MODERATE`: prefira `bass_swap`, ajuste duração/cues e re-otimize DDSP
      (140–180 passos).

@@ -7,6 +7,8 @@ permitindo testes unitários determinísticos em milissegundos.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 
 from ..domain import BeatGrid, BeatSpectralProfile, HighlightSegment, LoopCandidate, Section, SectionLabel
@@ -249,11 +251,24 @@ def _rbf_ssm(features: np.ndarray) -> np.ndarray:
     return np.exp(-d2 / (2.0 * sigma2))
 
 
+def _opt_beat_array(arr: np.ndarray | Sequence[float] | None, n: int) -> np.ndarray | None:
+    if arr is None or len(arr) != n:
+        return None
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim != 1 or not np.any(np.isfinite(a)):
+        return None
+    return np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+
+
 def segment_structure(
     profile: BeatSpectralProfile,
     grid: BeatGrid,
     drop_beat: int | None = None,
     drops: tuple[int, ...] | None = None,
+    section_boundaries: Sequence[int] | None = None,
+    pace_by_beat: np.ndarray | Sequence[float] | None = None,
+    bass_activity: np.ndarray | Sequence[float] | None = None,
+    drum_activity: np.ndarray | Sequence[float] | None = None,
 ) -> tuple[Section, ...]:
     """Segmenta a música em seções funcionais usando SSM geométrica (RMS × MFCC) e fraseamento de 4/8 compassos."""
     n = len(profile)
@@ -300,7 +315,7 @@ def segment_structure(
     raw_peaks = _pick_novelty_peaks(novelty, min_distance=max(8, bpb * 2), threshold=0.22)
 
     # Alinhamento à frase de 4 compassos dentro de ±1 compasso, preservando inícios irregulares agudos (EDM-CUE)
-    snapped = {0, n}
+    ssm_snapped: set[int] = set()
     for p in raw_peaks:
         b_bar = grid.snap_to_bar(p)
         b_phrase = grid.snap_to_phrase(p, phrase_bars=4)
@@ -310,29 +325,67 @@ def segment_structure(
         else:
             b = b_bar
         if 4 <= b <= n - 4:
-            snapped.add(b)
+            ssm_snapped.add(b)
 
     all_drops = drops if drops is not None else detect_all_drops(profile, grid)
     drop_anchors = set(all_drops)
     if drop_beat is not None:
         drop_anchors.add(drop_beat)
+    snapped_drops: set[int] = set()
     for d in drop_anchors:
         db = grid.snap_to_bar(d)
         if 4 <= db <= n - 4:
-            snapped.add(db)
+            snapped_drops.add(db)
 
-    bounds = sorted(snapped)
-    # Funde seções muito curtas (< 2 compassos) com a vizinha
     min_sec = bpb * 2
-    merged = [bounds[0]]
-    for b in bounds[1:-1]:
-        if b - merged[-1] >= min_sec and (bounds[-1] - b) >= min_sec:
-            merged.append(b)
-    merged.append(bounds[-1])
+    if section_boundaries:
+        apple_anchors: set[int] = set()
+        for sb in section_boundaries:
+            ab = grid.snap_to_bar(int(sb))
+            if min_sec <= ab <= n - min_sec:
+                apple_anchors.add(ab)
+
+        # Prioriza âncoras de drop e seções Apple antes de incorporar picos SSM adicionais distantes
+        chosen: list[int] = []
+        for b in sorted(snapped_drops):
+            if min_sec <= b <= n - min_sec and all(abs(b - prev) >= min_sec for prev in chosen):
+                chosen.append(b)
+        for b in sorted(apple_anchors):
+            if all(abs(b - prev) >= min_sec for prev in chosen):
+                chosen.append(b)
+        for b in sorted(ssm_snapped):
+            if min_sec <= b <= n - min_sec and all(abs(b - prev) >= min_sec for prev in chosen):
+                chosen.append(b)
+        merged = [0, *sorted(chosen), n]
+    else:
+        snapped = {0, n} | ssm_snapped | snapped_drops
+        bounds = sorted(snapped)
+        # Funde seções muito curtas (< 2 compassos) com a vizinha
+        merged = [bounds[0]]
+        for b in bounds[1:-1]:
+            if b - merged[-1] >= min_sec and (bounds[-1] - b) >= min_sec:
+                merged.append(b)
+        merged.append(bounds[-1])
 
     low_lin = 10.0 ** (profile.low_db / 20.0)
     low_norm = low_lin / (float(np.percentile(low_lin, 90)) + 1e-8)
     global_e = float(np.mean(e_norm))
+
+    pace_arr = _opt_beat_array(pace_by_beat, n)
+    global_pace = (
+        float(np.mean(pace_arr[pace_arr > 0]))
+        if (pace_arr is not None and np.any(pace_arr > 0))
+        else (float(np.mean(pace_arr)) if pace_arr is not None else 0.0)
+    )
+    bass_arr = _opt_beat_array(bass_activity, n)
+    if bass_arr is not None:
+        bass_arr = np.clip(bass_arr, 0.0, 1.0)
+    global_bass = float(np.mean(bass_arr)) if bass_arr is not None else 0.0
+
+    drum_arr = _opt_beat_array(drum_activity, n)
+    if drum_arr is not None:
+        drum_arr = np.clip(drum_arr, 0.0, 1.0)
+    global_drum = float(np.mean(drum_arr)) if drum_arr is not None else 0.0
 
     sections: list[Section] = []
     n_secs = len(merged) - 1
@@ -341,21 +394,76 @@ def segment_structure(
         seg_e = float(np.mean(e_norm[s0:s1]))
         seg_low = float(np.mean(low_norm[s0:s1]))
         seg_slope = float(e_norm[s1 - 1] - e_norm[s0]) if (s1 - s0) >= 4 else 0.0
-        next_e = float(np.mean(e_norm[merged[i + 1] : merged[i + 2]])) if i + 1 < n_secs else seg_e
+        next_s0, next_s1 = (merged[i + 1], merged[i + 2]) if i + 1 < n_secs else (s0, s1)
+        next_e = float(np.mean(e_norm[next_s0:next_s1])) if i + 1 < n_secs else seg_e
         has_drop = any(s0 <= d < s1 for d in drop_anchors)
+
+        seg_pace = float(np.mean(pace_arr[s0:s1])) if pace_arr is not None else None
+        next_pace = float(np.mean(pace_arr[next_s0:next_s1])) if (pace_arr is not None and i + 1 < n_secs) else None
+        pace_slope = 0.0
+        if pace_arr is not None and (s1 - s0) >= 4 and global_pace > 1e-6:
+            mid_idx = (s0 + s1) // 2
+            pace_slope = (float(np.mean(pace_arr[mid_idx:s1])) - float(np.mean(pace_arr[s0:mid_idx]))) / global_pace
+
+        seg_bass = float(np.mean(bass_arr[s0:s1])) if bass_arr is not None else None
+        next_bass = float(np.mean(bass_arr[next_s0:next_s1])) if (bass_arr is not None and i + 1 < n_secs) else None
+        seg_drum = float(np.mean(drum_arr[s0:s1])) if drum_arr is not None else None
+
+        no_rhythm_section = (
+            seg_bass is not None and seg_drum is not None and seg_bass < 0.20 and seg_drum < 0.20
+        )
+        apple_drop = (
+            seg_bass is not None
+            and seg_drum is not None
+            and seg_bass >= max(0.55, global_bass * 1.15)
+            and seg_drum >= max(0.55, global_drum * 1.10)
+            and seg_e >= global_e * 1.00
+            and (seg_pace is None or global_pace <= 1e-6 or seg_pace >= global_pace * 0.95)
+        )
+        apple_buildup = i < n_secs - 1 and (
+            pace_slope > 0.10
+            or (
+                next_bass is not None
+                and seg_bass is not None
+                and (next_bass - seg_bass) >= 0.30
+                and seg_drum is not None
+                and seg_drum >= 0.30
+            )
+            or (
+                next_pace is not None
+                and seg_pace is not None
+                and global_pace > 1e-6
+                and (next_pace - seg_pace) / global_pace >= 0.18
+                and next_pace >= global_pace * 0.95
+                and next_e >= seg_e
+                and seg_e >= global_e * 0.65
+            )
+        )
+        apple_breakdown = (
+            seg_drum is not None
+            and seg_drum < 0.28
+            and (seg_bass is None or seg_bass < 0.30)
+            and seg_e < global_e * 0.98
+        ) or (
+            seg_pace is not None
+            and global_pace > 1e-6
+            and seg_pace < global_pace * 0.78
+            and seg_e < global_e * 0.92
+            and (seg_drum is None or seg_drum < 0.45)
+        )
 
         label: SectionLabel
         if i == 0 and (seg_e < global_e * 0.95 or s1 <= min(64, int(n * 0.25))):
             label = "intro"
         elif i == n_secs - 1 and (seg_e < global_e * 0.95 or (n - s0) <= min(64, int(n * 0.25))):
             label = "outro"
-        elif has_drop and seg_e >= global_e * 0.90:
+        elif has_drop and seg_e >= global_e * 0.90 and not (apple_buildup and seg_bass is not None and seg_bass < 0.25):
             label = "drop"
-        elif seg_e >= global_e * 1.08 and seg_low >= 0.72:
+        elif (not no_rhythm_section and seg_e >= global_e * 1.08 and seg_low >= 0.72) or apple_drop:
             label = "drop"
-        elif (seg_slope > 0.12 or next_e > seg_e * 1.25) and i < n_secs - 1:
+        elif ((seg_slope > 0.12 or next_e > seg_e * 1.25) and i < n_secs - 1) or apple_buildup:
             label = "buildup"
-        elif seg_e < global_e * 0.78 and seg_low < 0.65:
+        elif (seg_e < global_e * 0.78 and seg_low < 0.65) or apple_breakdown:
             label = "breakdown"
         else:
             label = "verse"
@@ -371,11 +479,12 @@ def find_cue_candidates(
     grid: BeatGrid,
     transition_beats: int = 16,
     max_candidates: int = 5,
+    phrase_boundaries: Sequence[int] | None = None,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Ranqueia os melhores pontos candidatos de Cue-In (entrada) e Cue-Out (saída) em batidas.
 
     Critérios musicais & de engenharia de som:
-    - Alinhamento a início de compasso/frase (múltiplos de 4/8/16 batidas).
+    - Alinhamento a início de compasso/frase (múltiplos de 4/8/16 batidas ou `phrase_boundaries` da Apple).
     - Baixa atividade vocal na janela de entrada/saída (evita vocal clash!).
     - Presença rítmica (percussive_ratio) facilita beatmatching limpo.
     - Preferência por seções `intro`/`verse` para Cue-In e `outro`/`breakdown`/fim de `drop` para Cue-Out.
@@ -393,6 +502,15 @@ def find_cue_candidates(
         for b in range(sec.start_beat, min(n, sec.end_beat)):
             sec_label[b] = sec.label
 
+    apple_phrase_set: set[int] = set()
+    if phrase_boundaries:
+        for pb in phrase_boundaries:
+            pb_int = int(pb)
+            apple_phrase_set.add(pb_int)
+            snapped_pb = grid.snap_to_bar(pb_int)
+            if abs(snapped_pb - pb_int) <= 1:
+                apple_phrase_set.add(snapped_pb)
+
     # Candidatos de Cue-In: primeira metade da música, alinhados ao compasso
     in_limit = max(bpb * 2, min(n - win - bpb, int(n * 0.45)))
     in_scored: list[tuple[float, int]] = []
@@ -406,6 +524,7 @@ def find_cue_candidates(
         if w_e < 0.06:
             continue
         is_phrase = 1.0 if ((b - grid.downbeat_phase) % (bpb * 4) == 0) else 0.0
+        is_apple_phrase = 1.0 if (apple_phrase_set and b in apple_phrase_set) else 0.0
         is_sec = 1.0 if b in sec_starts else 0.0
         lbl_bonus = 0.25 if sec_label[b] == "intro" else (0.12 if sec_label[b] in ("verse", "buildup") else 0.0)
         early_bonus = 0.20 * (1.0 - b / max(1.0, float(in_limit)))
@@ -413,6 +532,7 @@ def find_cue_candidates(
             0.35 * (1.0 - w_voc)
             + 0.20 * w_perc
             + 0.15 * is_phrase
+            + 0.18 * is_apple_phrase
             + 0.20 * is_sec
             + lbl_bonus
             + early_bonus
@@ -442,6 +562,9 @@ def find_cue_candidates(
         if w_e < 0.05:
             continue
         is_phrase = 1.0 if ((b - grid.downbeat_phase) % (bpb * 4) == 0) else 0.0
+        is_apple_phrase = (
+            1.0 if (apple_phrase_set and (b in apple_phrase_set or (b - win) in apple_phrase_set)) else 0.0
+        )
         is_sec = 1.0 if (b in sec_starts or (b - win) in sec_starts) else 0.0
         lbl = sec_label[min(n - 1, max(0, b - 1))]
         lbl_bonus = 0.30 if lbl == "outro" else (0.18 if lbl == "breakdown" else 0.05)
@@ -452,6 +575,7 @@ def find_cue_candidates(
             0.35 * (1.0 - w_voc)
             + 0.15 * w_perc
             + 0.15 * is_phrase
+            + 0.18 * is_apple_phrase
             + 0.20 * is_sec
             + lbl_bonus
             + max(0.0, pos_bonus)

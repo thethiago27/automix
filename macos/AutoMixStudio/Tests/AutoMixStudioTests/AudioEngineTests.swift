@@ -406,4 +406,46 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertNil(console.deckA.trickActive)
         XCTAssertNil(console.deckB.trickActive)
     }
+
+    /// Medidor de LUFS do master da Mesa de DJ (Apple MusicUnderstanding em streaming, macOS 27+).
+    func testDJConsoleMasterLoudnessMeterStreamsWhilePlaying() async throws {
+        let console = DJConsoleEngine(fileCache: makeTestCache())
+        defer { console.clearCache() }
+        guard console.supportsLoudnessMetering else {
+            throw XCTSkip("Medição de LUFS ao vivo requer macOS 27+ com MusicUnderstanding")
+        }
+        XCTAssertNil(console.masterLoudness.shortTermLUFS)
+
+        let wavURL = try createTestWAV(filename: "lufs_tone.wav", durationSec: 8.0, sampleRate: 44100, freqHz: 220)
+        let track = TrackSummary(
+            trackId: "trk-lufs", name: "LUFS Tone", filename: "lufs_tone.wav", path: wavURL.path,
+            bpm: 120.0, duration: 8.0, key: "8A", keyName: "A minor", keyShort: "Am", keyConfidence: 0.9,
+            lufs: -12.0, truePeakDb: -1.0, meanEnergy: 0.7, vocalDensity: 0.0, beatsCount: 16, downbeatsCount: 4
+        )
+        await console.loadTrack(.A, track: track, startSec: 0.0, cueSec: 0.0)
+
+        var usage0 = rusage()
+        getrusage(RUSAGE_SELF, &usage0)
+        let wall0 = CFAbsoluteTimeGetCurrent()
+        console.playDeck(.A)
+
+        // Toca 3 s (uma janela short-term inteira) e lê o último valor publicado
+        try await Task.sleep(for: .seconds(3.2))
+        let shortTerm = console.masterLoudness.shortTermLUFS.flatMap { $0 > -70 ? $0 : nil }
+        var usage1 = rusage()
+        getrusage(RUSAGE_SELF, &usage1)
+        let wall = CFAbsoluteTimeGetCurrent() - wall0
+        func cpuSeconds(_ u: rusage) -> Double {
+            Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6
+        }
+        let cpuPct = 100.0 * (cpuSeconds(usage1) - cpuSeconds(usage0)) / max(0.001, wall)
+        print(String(format: "LUFS ao vivo: short-term=%@ após %.1f s, CPU do processo %.0f%%",
+                     shortTerm.map { String(format: "%.1f", $0) } ?? "nil", wall, cpuPct))
+        console.pauseAllDecks()
+
+        let value = try XCTUnwrap(shortTerm, "o medidor não publicou LUFS short-term com o deck tocando")
+        XCTAssertGreaterThan(value, -40.0)
+        XCTAssertLessThan(value, 3.0)
+        XCTAssertNotNil(console.masterLoudness.momentaryLUFS)
+    }
 }

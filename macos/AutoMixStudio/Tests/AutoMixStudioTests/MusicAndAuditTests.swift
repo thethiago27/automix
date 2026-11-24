@@ -120,7 +120,7 @@ final class MusicAndAuditTests: XCTestCase {
         XCTAssertEqual(MusicMetadata.formatTimePrecise(.nan), "0:00.0")
     }
 
-    func testAuditTranslatorAll18Codes() {
+    func testAuditTranslatorAll19Codes() {
         let expectedCodes = [
             "BASS_CLASH_HIGH",
             "BASS_CLASH_MODERATE",
@@ -140,8 +140,9 @@ final class MusicAndAuditTests: XCTestCase {
             "PITCH_SHIFT_EXCESSIVE",
             "ENERGY_ARC_MISMATCH",
             "REPETITIVE_STYLES",
+            "KEY_CHANGE_IN_TRANSITION",
         ]
-        XCTAssertEqual(AuditTranslator.issueText.count, 18)
+        XCTAssertEqual(AuditTranslator.issueText.count, 19)
         for code in expectedCodes {
             let entry = AuditTranslator.issueText[code]
             XCTAssertNotNil(entry, "Missing AuditTranslator entry for \(code)")

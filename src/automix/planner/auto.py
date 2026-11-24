@@ -27,6 +27,7 @@ from ..domain import (
     TransitionStyle,
     harmonic_compatibility,
     tiv_beatwise_similarity,
+    transition_bass_overlap,
 )
 from ..ml import (
     TransitionPolicyNet,
@@ -83,6 +84,36 @@ def _rel_path(path: str, base_dir: Path | None) -> str:
         return Path(os.path.relpath(os.path.abspath(path), os.path.abspath(base_dir))).as_posix()
     except ValueError:
         return Path(path).as_posix()
+
+
+def _apple_window_metrics(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    win_a: tuple[int, int],
+    win_b: tuple[int, int],
+) -> dict[str, float]:
+    """Presença de bateria/baixo e intensidade rítmica nas janelas da virada (só com dados Apple).
+
+    Devolve `{}` sem esses dados, para o plano de análises antigas sair idêntico ao de antes.
+    """
+    out: dict[str, float] = {}
+    if a.has_instrument_activity and b.has_instrument_activity:
+        for name, val in (
+            ("drum_a", a.instrument_mean("drum", *win_a)),
+            ("drum_b", b.instrument_mean("drum", *win_b)),
+            ("bass_a", a.instrument_mean("bass", *win_a)),
+            ("bass_b", b.instrument_mean("bass", *win_b)),
+            # Baixo dos dois decks ao mesmo tempo, batida a batida (0 = nunca, 1 = sempre cheio)
+            ("bass_overlap", transition_bass_overlap(a, b, win_a[1], win_b[0], win_a[1] - win_a[0])),
+        ):
+            if val is not None:
+                out[name] = float(val)
+    pace_a = a.pace_intensity_at_range(*win_a)
+    pace_b = b.pace_intensity_at_range(*win_b)
+    if pace_a is not None and pace_b is not None:
+        out["pace_a"] = float(pace_a)
+        out["pace_b"] = float(pace_b)
+    return out
 
 
 def _in_cut(at_beat: float, end_beat: float, cuts: tuple[BeatCut, ...]) -> bool:
@@ -317,6 +348,23 @@ class AutoMixPlanner:
             cue_ins[i + 1] = cue_dec.cue_in_b
             n_beats = cue_dec.transition_beats
 
+            # Faixa que modula (Apple `key_segments`): o que soa junto é o tom DAS JANELAS escolhidas,
+            # não o tom global. Recalcula compatibilidade e pitch-shift de B sobre elas.
+            win_a = (cue_outs[i] - n_beats, cue_outs[i])
+            win_b = (cue_ins[i + 1], cue_ins[i + 1] + n_beats)
+            if a.has_modulation or b.has_modulation:
+                eff_key_a = a.key_at_range(*win_a).transpose(pitch_shifts[i])
+                hm = harmonic_compatibility(
+                    eff_key_a, b.key_at_range(*win_b), allow_pitch_shift=self.opt.allow_pitch_shift,
+                )
+                pitch_shifts[i + 1] = hm.pitch_shift if self.opt.allow_pitch_shift else 0
+
+            # Presença de bateria nas janelas (Apple `instrumentActivity`); None sem esses dados.
+            # Troca de bateria só faz sentido com bateria tocando nos dois decks
+            drum_a = a.instrument_mean("drum", *win_a)
+            drum_b = b.instrument_mean("drum", *win_b)
+            drums_in_both = drum_a is None or drum_b is None or (drum_a >= 0.25 and drum_b >= 0.25)
+
             # Turrell et al. (2025): se esta transição entregou um drop em B, sustenta >= 32 batidas antes de sair
             drops_b = sorted(
                 set(detect_all_drops(b.profile, b.grid)) | ({b.drop} if b.drop is not None else set())
@@ -537,7 +585,7 @@ class AutoMixPlanner:
             va_mean = float(np.mean(pa.vocal_activity))
             if style == "stem_vocal_bridge":
                 use_stems = True
-                if va_mean < 0.10 and vb_mean < 0.10 and (tiv_sim < 0.65 or rhythm_align < 0.65):
+                if drums_in_both and va_mean < 0.10 and vb_mean < 0.10 and (tiv_sim < 0.65 or rhythm_align < 0.65):
                     stem_mode = "drum_swap"
                 else:
                     stem_mode = "vocal_bridge_a" if vb_mean < 0.20 else "vocal_duck_a"
@@ -545,7 +593,7 @@ class AutoMixPlanner:
                 if cue_dec.vocal_overlap > 0.22 and loop_a is None:
                     use_stems = True
                     stem_mode = "vocal_duck_a" if vb_mean >= 0.20 else "vocal_bridge_a"
-                elif self.opt.creativity != "subtle" and (
+                elif drums_in_both and self.opt.creativity != "subtle" and (
                     tiv_sim < 0.68
                     or hm.score < 0.72
                     or rhythm_align < 0.62
@@ -603,6 +651,7 @@ class AutoMixPlanner:
                     "ddsp_improvement_pct": ddsp_metrics["improvement_pct"],
                     # 1.0 = estilo escolhido pela TransitionPolicyNet; 0.0 = regra fixa.
                     "style_from_model": 1.0 if self._policy_net is not None else 0.0,
+                    **_apple_window_metrics(a, b, win_a, win_b),
                 },
             ))
 
@@ -616,7 +665,8 @@ class AutoMixPlanner:
             tag_str = f" [{' · '.join(extra_tags)}]" if extra_tags else ""
             notes.append(
                 f"{t_id_a}->{t_id_b}: {style}{tag_str} ({n_beats} batidas, {a.bpm:.1f}->{b.bpm:.1f} BPM, "
-                f"{eff_key_a.camelot}->{b.key.transpose(pitch_shifts[i + 1]).camelot} [{hm.relation}], "
+                f"{eff_key_a.camelot}->{b.key_at_range(*win_b).transpose(pitch_shifts[i + 1]).camelot} "
+                f"[{hm.relation}], "
                 f"DDSP {ddsp_metrics['improvement_pct']:+.1f}% vs equal-power)."
             )
 

@@ -39,11 +39,13 @@ from .mixplan import (
 from .track import (
     BeatSpectralProfile,
     HighlightSegment,
+    KeySegment,
     LoopCandidate,
     LoopCandidateKind,
     Section,
     SectionLabel,
     TrackAnalysis,
+    transition_bass_overlap,
 )
 
 __all__ = [
@@ -59,6 +61,7 @@ __all__ = [
     "EnergyArc",
     "HarmonicMatch",
     "HighlightSegment",
+    "KeySegment",
     "LOOP_MODES",
     "LOOP_ROLES",
     "LoopCandidate",
@@ -78,6 +81,7 @@ __all__ = [
     "TRANSITION_STYLES",
     "TempoRamp",
     "TrackAnalysis",
+    "transition_bass_overlap",
     "TrackEntry",
     "TransitionSpec",
     "TransitionStyle",

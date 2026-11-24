@@ -29,6 +29,7 @@ from ..domain import (
     TrackEntry,
     TransitionSpec,
     harmonic_compatibility,
+    transition_bass_overlap,
 )
 from ..dsp import (
     design_lr4_3band,
@@ -42,7 +43,7 @@ from ..dsp import (
 from ..io import load_analysis
 from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp
 from ..planner.cue_selector import find_best_loop_out
-from ..planner.sequencer import bpm_compatibility, effective_bpm_ratio, target_energy_curve
+from ..planner.sequencer import bpm_compatibility, effective_bpm_ratio, target_energy_curve, track_energy
 from ..render import (
     TimelinePart,
     analyze_or_load,
@@ -104,6 +105,52 @@ def _resolve_path(path_str: str, base_dir: Path | None) -> Path:
     if p.is_absolute() or base_dir is None:
         return p.resolve()
     return (base_dir / p).resolve()
+
+
+def _apple_track_fields(ana: TrackAnalysis | None) -> dict[str, Any]:
+    """Campos Apple MusicUnderstanding de `TrackAudit` (vazio sem análise ou sem esses dados)."""
+    if ana is None:
+        return {}
+    out: dict[str, Any] = {"analysis_backend": ana.analysis_backend}
+    pace = ana.mean_pace_intensity
+    if pace is not None:
+        out["mean_pace_intensity"] = round(pace, 3)
+    if ana.key_segments:
+        out["key_segments"] = [ks.to_dict() for ks in ana.key_segments]
+    if ana.has_instrument_activity:
+        n = len(ana.profile)
+        presence = {name: ana.instrument_mean(name, 0, n) for name in ("vocal", "drum", "bass", "other")}
+        out["instrument_presence"] = {k: round(v, 3) for k, v in presence.items() if v is not None}
+    return out
+
+
+def _apple_transition_fields(
+    ana_a: TrackAnalysis | None,
+    ana_b: TrackAnalysis | None,
+    cue_out_a: int,
+    cue_in_b: int,
+    beats: int,
+) -> dict[str, Any]:
+    """Presença de bateria/baixo e `pace` nas janelas da virada (só os campos com dados Apple)."""
+    if ana_a is None or ana_b is None:
+        return {}
+    win_a = (cue_out_a - beats, cue_out_a)
+    win_b = (cue_in_b, cue_in_b + beats)
+    out: dict[str, Any] = {}
+    for key, val in (
+        ("drum_a_mean", ana_a.instrument_mean("drum", *win_a)),
+        ("drum_b_mean", ana_b.instrument_mean("drum", *win_b)),
+        ("bass_a_mean", ana_a.instrument_mean("bass", *win_a)),
+        ("bass_b_mean", ana_b.instrument_mean("bass", *win_b)),
+        ("pace_a", ana_a.pace_intensity_at_range(*win_a)),
+        ("pace_b", ana_b.pace_intensity_at_range(*win_b)),
+    ):
+        if val is not None:
+            out[key] = round(float(val), 3)
+    bass_ov = transition_bass_overlap(ana_a, ana_b, cue_out_a, cue_in_b, beats)
+    if bass_ov is not None:
+        out["bass_overlap"] = round(bass_ov, 3)
+    return out
 
 
 def _lookup_analysis(
@@ -230,6 +277,7 @@ def audit_mix_plan(
             loop_sec = sum(lp.extra_beats * grid.period for lp in entry.loops)
             playable_sec = max(0.0, base_sec - cut_sec + loop_sec)
             mean_e = float(ana.mean_energy)
+            arc_e = float(track_energy(ana))  # = mean_energy sem `pace` da Apple (mesma conta do sequenciador)
             voc_d = float(ana.vocal_density)
             drop = ana.drop
             risers = [list(r) for r in ana.risers]
@@ -244,6 +292,7 @@ def audit_mix_plan(
             phase = 0
             playable_sec = playable_beats * (60.0 / max(1.0, entry.bpm))
             mean_e = 0.65
+            arc_e = mean_e
             voc_d = 0.0
             drop = None
             risers = []
@@ -254,7 +303,7 @@ def audit_mix_plan(
             highlights = []
 
         total_playable_sec += playable_sec
-        energies.append(mean_e)
+        energies.append(arc_e)
 
         key_obj = MusicalKey.parse(entry.key)
         eff_key = key_obj.transpose(entry.pitch_shift_semitones)
@@ -380,6 +429,7 @@ def audit_mix_plan(
             solo_loops=[lp.to_dict() for lp in entry.loops],
             cuts=[c.to_dict() for c in entry.cuts],
             fx_in_solo_bounds=fx_ok,
+            **_apple_track_fields(ana),
         ))
 
     # 2. Auditoria por transição
@@ -395,9 +445,40 @@ def audit_mix_plan(
         ana_b = resolved_analyses[idx + 1]
 
         ka = MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones)
-        kb = MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones)
+        kb_base = MusicalKey.parse(eb.key)
+        # Faixa que modula (Apple `key_segments`): o que soa junto é o tom das janelas da virada
+        local_key_a: str | None = None
+        local_key_b: str | None = None
+        modulating: list[str] = []
+        if ana_a is not None and ana_a.has_modulation:
+            k_loc = ana_a.key_at_range(ea.cue_out - tr.beats, ea.cue_out)
+            local_key_a = k_loc.transpose(ea.pitch_shift_semitones).camelot
+            if k_loc.camelot != MusicalKey.parse(ea.key).camelot:
+                modulating.append(f"{ea.id} está em {k_loc.camelot} na saída (tom geral {ea.key})")
+            ka = k_loc.transpose(ea.pitch_shift_semitones)
+        if ana_b is not None and ana_b.has_modulation:
+            k_loc = ana_b.key_at_range(eb.cue_in, eb.cue_in + tr.beats)
+            local_key_b = k_loc.transpose(eb.pitch_shift_semitones).camelot
+            if k_loc.camelot != kb_base.camelot:
+                modulating.append(f"{eb.id} está em {k_loc.camelot} na entrada (tom geral {eb.key})")
+            kb_base = k_loc
+        kb = kb_base.transpose(eb.pitch_shift_semitones)
         hm_cur = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
-        hm_opt = harmonic_compatibility(ka, MusicalKey.parse(eb.key), allow_pitch_shift=True)
+        hm_opt = harmonic_compatibility(ka, kb_base, allow_pitch_shift=True)
+        if modulating:
+            issues.append(AuditIssue(
+                severity="info",
+                target=f"transition:{idx}",
+                code="KEY_CHANGE_IN_TRANSITION",
+                message=(
+                    f"Modulação na transição #{idx}: " + "; ".join(modulating)
+                    + f". Compatibilidade medida no tom das janelas ({ka.camelot}->{kb.camelot})."
+                ),
+                suggestion=(
+                    "Se a virada soar desafinada, mova cue_out/cue_in para um trecho no tom geral "
+                    "(veja key_segments em inspect_track_structure) ou use pitch_shift ±1."
+                ),
+            ))
 
         bpm_ratio = effective_bpm_ratio(ea.bpm, eb.bpm)
         bpm_diff_pct = (math.exp(bpm_ratio) - 1.0) * 100.0
@@ -779,6 +860,9 @@ def audit_mix_plan(
             loop_b=tr.loop_b.to_dict() if tr.loop_b else None,
             fx_bounds_ok=fx_bounds_ok,
             score=round(t_score, 1),
+            local_key_a=local_key_a,
+            local_key_b=local_key_b,
+            **_apple_transition_fields(ana_a, ana_b, ea.cue_out, eb.cue_in, int(tr.beats)),
         ))
 
     # 3. Auditoria de arco de energia e variedade do setlist

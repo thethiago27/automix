@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from pathlib import Path
 
@@ -9,11 +10,32 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from ..domain import BeatGrid, BeatSpectralProfile, MusicalKey, TrackAnalysis
+from ..domain import BeatGrid, BeatSpectralProfile, KeySegment, MusicalKey, TrackAnalysis
 from ..dsp.crossover import split_3band
 from ..dsp.mastering import measure_lufs, measure_true_peak_db
 from ..dsp.stretch import ensure_stereo
-from .beats import detect_beats_and_downbeats
+from .apple_music import (
+    ANALYSIS_BACKENDS,
+    AnalysisBackend,
+    AppleMusicResult,
+    analyze_audio_with_apple_music,
+    apple_rhythm_problem,
+    beat_grid_from_apple,
+    dejitter_grid,
+    is_apple_music_available,
+    normalize_grid_octave,
+    project_key_segments,
+    project_ranged_values_to_beats,
+    project_structure_boundaries,
+    project_timed_series_to_beats,
+    trim_silent_beat_edges,
+)
+from .beats import (
+    _infer_downbeat_phase,
+    _map_downbeat_times,
+    _try_beat_this,
+    detect_beats_and_downbeats,
+)
 from .stems import separate_stems
 from .structure import (
     detect_all_drops,
@@ -23,6 +45,8 @@ from .structure import (
     find_loop_candidates,
     segment_structure,
 )
+
+logger = logging.getLogger(__name__)
 
 # Perfis tonais (Sha'ath + Krumhansl-Schmuckler + Temperley) para máxima robustez em EDM/Pop/MPB
 _SHAATH_MAJ = np.array([6.6, 2.0, 3.5, 2.3, 4.6, 4.0, 2.5, 5.2, 2.4, 3.7, 2.3, 3.4], dtype=np.float64)
@@ -161,9 +185,23 @@ def extract_beat_profile(
     vocal_stem: np.ndarray | None = None,
     low_hz: float = 250.0,
     high_hz: float = 2500.0,
+    vocal_override: np.ndarray | None = None,
 ) -> BeatSpectralProfile:
     """Extrai o perfil espectral completo sincronizado à grade de batidas."""
     import librosa
+
+    n_beats = len(grid)
+    use_vocal_override = vocal_stem is None and vocal_override is not None
+    voc_override_arr: np.ndarray | None = None
+    if use_vocal_override:
+        voc_override_arr = np.asarray(vocal_override, dtype=np.float32)
+        if voc_override_arr.shape != (n_beats,):
+            raise ValueError(f"vocal_override tem forma {voc_override_arr.shape}, esperado ({n_beats},)")
+        voc_override_arr = np.clip(
+            np.nan_to_num(voc_override_arr, nan=0.0, posinf=1.0, neginf=0.0),
+            0.0,
+            1.0,
+        ).astype(np.float32)
 
     x = ensure_stereo(stereo)
     mono = 0.5 * (x[0] + x[1])
@@ -187,15 +225,17 @@ def extract_beat_profile(
     # Croma CQT (melhor resolução em graves/médios que STFT) sobre parte harmônica (evita ruído de bateria!)
     chroma_f = librosa.feature.chroma_cqt(y=y_harm, sr=sr, hop_length=hop)
     mfcc_f = librosa.feature.mfcc(y=mono, sr=sr, n_mfcc=13, hop_length=hop)
-    vocal_f = _estimate_vocal_envelope(x, sr, vocal_stem=vocal_stem)
+    vocal_f = None if use_vocal_override else _estimate_vocal_envelope(x, sr, vocal_stem=vocal_stem)
 
-    m = min(
+    m_candidates = [
         len(rms_f), len(oenv_f), len(cent_f), len(flat_f), len(perc_ratio_f),
-        chroma_f.shape[1], mfcc_f.shape[1], len(vocal_f),
-    )
+        chroma_f.shape[1], mfcc_f.shape[1],
+    ]
+    if vocal_f is not None:
+        m_candidates.append(len(vocal_f))
+    m = min(m_candidates)
     ft = librosa.frames_to_time(np.arange(m), sr=sr, hop_length=hop)
 
-    n_beats = len(grid)
     edges = list(grid.times) + [grid.times[-1] + grid.period]
 
     rms_b = np.zeros(n_beats, dtype=np.float32)
@@ -206,7 +246,7 @@ def extract_beat_profile(
     cent_b = np.zeros(n_beats, dtype=np.float32)
     flat_b = np.zeros(n_beats, dtype=np.float32)
     perc_b = np.zeros(n_beats, dtype=np.float32)
-    voc_b = np.zeros(n_beats, dtype=np.float32)
+    voc_b = voc_override_arr.copy() if voc_override_arr is not None else np.zeros(n_beats, dtype=np.float32)
     chroma_b = np.zeros((12, n_beats), dtype=np.float32)
     mfcc_b = np.zeros((13, n_beats), dtype=np.float32)
 
@@ -230,7 +270,8 @@ def extract_beat_profile(
         cent_b[i] = float(np.mean(cent_f[:m][sel]))
         flat_b[i] = float(np.mean(flat_f[:m][sel]))
         perc_b[i] = float(np.mean(perc_ratio_f[:m][sel]))
-        voc_b[i] = float(np.mean(vocal_f[:m][sel]))
+        if vocal_f is not None:
+            voc_b[i] = float(np.mean(vocal_f[:m][sel]))
         chroma_b[:, i] = np.mean(chroma_f[:, :m][:, sel], axis=1)
         mfcc_b[:, i] = np.mean(mfcc_f[:, :m][:, sel], axis=1)
 
@@ -262,6 +303,25 @@ def compute_timbre_embedding(profile: BeatSpectralProfile) -> tuple[float, ...]:
     return tuple(float(v) for v in (vec / norm))
 
 
+def analysis_backend_satisfied(cached_backend: str, requested: AnalysisBackend) -> bool:
+    """Diz se uma análise em cache (`analysis_backend` gravado) atende ao backend pedido agora.
+
+    `auto` aceita qualquer cache (não reanalisa a biblioteca inteira só porque a Apple ficou
+    disponível). Um backend explícito só força nova análise quando ele está disponível de fato,
+    senão a mesma faixa seria reanalisada a cada chamada sem nunca mudar de backend.
+    """
+    cached = str(cached_backend or "librosa")
+    if requested == "auto":
+        return True
+    if requested == "apple":
+        return cached.startswith("apple_music") or not is_apple_music_available()
+    if requested == "neural":
+        import importlib.util
+
+        return cached == "beat_this" or importlib.util.find_spec("beat_this") is None
+    return cached == "librosa"
+
+
 def analyze_track(
     path: str | Path,
     sr: int = 44100,
@@ -269,8 +329,12 @@ def analyze_track(
     prefer_neural_beats: bool = True,
     use_stems: bool = False,
     stem_cache_dir: str | Path | None = ".automix-cache/stems",
+    analysis_backend: AnalysisBackend = "auto",
 ) -> TrackAnalysis:
     """Executa o pipeline completo de análise musical (BPM, grade, Camelot, LUFS, estrutura, cues)."""
+    if analysis_backend not in ANALYSIS_BACKENDS:
+        raise ValueError(f"backend de análise desconhecido: {analysis_backend!r}")
+
     p = Path(path)
     stereo, sr = load_audio(p, sr=sr, duration=duration)
     dur = stereo.shape[1] / float(sr)
@@ -278,26 +342,159 @@ def analyze_track(
         raise ValueError(f"a faixa {p.name!r} é curta demais para análise ({dur:.1f}s, mínimo 4s)")
 
     mono = 0.5 * (stereo[0] + stereo[1])
-    grid = detect_beats_and_downbeats(
-        mono, sr, audio_path=p if duration is None else None, prefer_neural=prefer_neural_beats,
-    )
 
+    # 1. Resolução de backend (Apple MusicUnderstanding -> beat_this -> librosa).
+    # A Apple recebe o MESMO PCM decodificado aqui (WAV temporário), não o arquivo original: assim as
+    # batidas ficam na linha do tempo que o render toca, para qualquer formato e com `duration`.
+    apple_res: AppleMusicResult | None = None
+    if analysis_backend == "apple" or (analysis_backend == "auto" and is_apple_music_available()):
+        apple_res = analyze_audio_with_apple_music(stereo, sr, source_path=p)
+        if apple_res is None and analysis_backend == "apple":
+            logger.warning("Apple MusicUnderstanding indisponível ou falhou para %s; usando fallback.", p.name)
+
+    grid: BeatGrid | None = None
+    grid_source = "librosa"
+
+    if apple_res is not None:
+        # A Apple às vezes erra o ritmo de forma detectável (meio tempo, `bpm` incoerente com as
+        # batidas): refaz só o ritmo até 2 vezes; persiste fora da faixa -> corrige a oitava;
+        # persiste incoerente -> grade do caminho antigo (o resto da análise Apple continua valendo).
+        rhythm = apple_res.rhythm
+        problem = apple_rhythm_problem(rhythm)
+        for _ in range(2):
+            if problem not in ("inconsistent", "out_of_range"):
+                break
+            retry = analyze_audio_with_apple_music(stereo, sr, source_path=p, analyses=["rhythm"])
+            retry_problem = apple_rhythm_problem(retry.rhythm if retry is not None else None)
+            # Aceita a nova tentativa se veio boa, ou se trocou "incoerente" por "só oitava errada" (corrigível)
+            better = retry_problem is None or (problem, retry_problem) == ("inconsistent", "out_of_range")
+            if retry is not None and better:
+                rhythm, problem = retry.rhythm, retry_problem
+        if problem is not None:
+            logger.warning("Ritmo da Apple pouco confiável para %s (%s).", p.name, problem)
+        apple_grid = beat_grid_from_apple(rhythm, duration=dur) if problem in (None, "out_of_range") else None
+        if apple_grid is not None and problem == "out_of_range":
+            apple_grid = normalize_grid_octave(apple_grid, mono, sr)
+        if apple_grid is not None:
+            apple_grid = dejitter_grid(trim_silent_beat_edges(apple_grid, mono, sr))
+            if not apple_grid.downbeats:
+                inferred_db = _infer_downbeat_phase(
+                    mono, sr, np.asarray(apple_grid.times, dtype=np.float64), beats_per_bar=apple_grid.beats_per_bar,
+                )
+                apple_grid = BeatGrid(
+                    times=apple_grid.times,
+                    downbeats=inferred_db,
+                    beats_per_bar=apple_grid.beats_per_bar,
+                )
+            grid = apple_grid
+            grid_source = "apple_music"
+
+    if grid is None:
+        try_neural = (analysis_backend == "neural") or (analysis_backend in ("auto", "apple") and prefer_neural_beats)
+        if try_neural and duration is None:
+            neural = _try_beat_this(p)
+            if neural is not None:
+                beats_arr, db_arr = neural
+                beats_arr = np.unique(np.round(beats_arr, 4))
+                if len(beats_arr) >= 2:
+                    downbeats = _map_downbeat_times(beats_arr, db_arr)
+                    if not downbeats:
+                        downbeats = _infer_downbeat_phase(mono, sr, beats_arr, beats_per_bar=4)
+                    grid = BeatGrid(
+                        times=tuple(float(t) for t in beats_arr),
+                        downbeats=downbeats,
+                        beats_per_bar=4,
+                    )
+                    grid_source = "beat_this"
+        if grid is None:
+            grid = detect_beats_and_downbeats(mono, sr, audio_path=None, prefer_neural=False)
+            grid_source = "librosa"
+
+    # `apple_music` só quando a grade também veio da Apple; senão registra de onde vieram as batidas
+    if apple_res is None:
+        effective_backend = grid_source
+    elif grid_source == "apple_music":
+        effective_backend = "apple_music"
+    else:
+        effective_backend = f"apple_music+{grid_source}"
+
+    # 2. Stems / atividade de instrumentos
     vocal_stem = None
     if use_stems:
         stems = separate_stems(stereo, sr=sr, cache_dir=stem_cache_dir)
         vocal_stem = stems.vocals
 
-    profile = extract_beat_profile(stereo, sr, grid, vocal_stem=vocal_stem)
-    key, key_conf = estimate_key_from_chroma(profile.chroma)
+    vocal_override: np.ndarray | None = None
+    drum_arr: np.ndarray | None = None
+    bass_arr: np.ndarray | None = None
+    other_arr: np.ndarray | None = None
+    if apple_res is not None and apple_res.instrument_activity is not None:
+        ia = apple_res.instrument_activity.activity
+        if not use_stems and ia.get("vocal"):
+            vocal_override = project_timed_series_to_beats(ia["vocal"], grid, default=0.0, clip_range=(0.0, 1.0))
+        if ia.get("drum"):
+            drum_arr = project_timed_series_to_beats(ia["drum"], grid, default=0.0, clip_range=(0.0, 1.0))
+        if ia.get("bass"):
+            bass_arr = project_timed_series_to_beats(ia["bass"], grid, default=0.0, clip_range=(0.0, 1.0))
+        if ia.get("other"):
+            other_arr = project_timed_series_to_beats(ia["other"], grid, default=0.0, clip_range=(0.0, 1.0))
+
+    profile = extract_beat_profile(stereo, sr, grid, vocal_stem=vocal_stem, vocal_override=vocal_override)
+
+    # 3. Tonalidade & segmentos de modulação
+    key_segments: tuple[KeySegment, ...] = ()
+    if apple_res is not None and apple_res.key is not None and apple_res.key.ranges:
+        key, key_conf, key_segments = project_key_segments(apple_res.key.ranges, grid, profile.chroma)
+    else:
+        key, key_conf = estimate_key_from_chroma(profile.chroma)
+
+    # 4. Loudness & True Peak (True Peak sempre 4× oversampled; LUFS usa Apple se válido ou pyloudnorm)
     lufs = measure_lufs(stereo, sr)
     true_peak = measure_true_peak_db(stereo, sr)
+    loudness_short_term: tuple[float, ...] = ()
+    if apple_res is not None and apple_res.loudness is not None:
+        apple_lufs = apple_res.loudness.integrated
+        if apple_lufs is not None and math.isfinite(apple_lufs) and -60.0 <= apple_lufs <= 0.0:
+            lufs = float(apple_lufs)
+        if apple_res.loudness.short_term:
+            st_arr = project_timed_series_to_beats(
+                apple_res.loudness.short_term, grid, default=lufs, clip_range=(-70.0, 6.0),
+            )
+            loudness_short_term = tuple(float(v) for v in st_arr)
 
+    # 5. Pace e fronteiras estruturais/frasais Apple
+    pace_arr: np.ndarray | None = None
+    pace_by_beat: tuple[float, ...] = ()
+    if apple_res is not None and apple_res.pace is not None and apple_res.pace.ranges:
+        pace_arr = project_ranged_values_to_beats(apple_res.pace.ranges, grid, default=0.0)
+        pace_by_beat = tuple(float(v) for v in pace_arr)
+
+    apple_sections: tuple[int, ...] = ()
+    phrase_boundaries: tuple[int, ...] = ()
+    if apple_res is not None and apple_res.structure is not None:
+        apple_sections, phrase_boundaries = project_structure_boundaries(apple_res.structure, grid)
+
+    # 6. Eventos, seções, cues, loops e highlights
     hits, risers, drop = detect_events(profile)
     drops = detect_all_drops(profile, grid)
     if drop is None and drops:
         drop = drops[0]
-    sections = segment_structure(profile, grid, drop_beat=drop, drops=drops)
-    cue_in, cue_out = find_cue_candidates(profile, sections, grid)
+    sections = segment_structure(
+        profile,
+        grid,
+        drop_beat=drop,
+        drops=drops,
+        section_boundaries=apple_sections or None,
+        pace_by_beat=pace_arr,
+        bass_activity=bass_arr,
+        drum_activity=drum_arr,
+    )
+    cue_in, cue_out = find_cue_candidates(
+        profile,
+        sections,
+        grid,
+        phrase_boundaries=phrase_boundaries or None,
+    )
     loop_cands = find_loop_candidates(profile, sections, grid)
     highlights = find_highlights(profile, sections, grid, drop_beat=drop, drops=drops)
     emb = compute_timbre_embedding(profile)
@@ -320,4 +517,12 @@ def analyze_track(
         loop_candidates=loop_cands,
         highlights=highlights,
         embedding=emb,
+        analysis_backend=effective_backend,
+        key_segments=key_segments,
+        phrase_boundaries=phrase_boundaries,
+        pace_by_beat=pace_by_beat,
+        drum_activity=tuple(float(v) for v in drum_arr) if drum_arr is not None else (),
+        bass_activity=tuple(float(v) for v in bass_arr) if bass_arr is not None else (),
+        other_activity=tuple(float(v) for v in other_arr) if other_arr is not None else (),
+        loudness_short_term=loudness_short_term,
     )

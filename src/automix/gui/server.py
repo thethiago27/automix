@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .. import __version__
-from ..analysis import load_audio, strong_weak_beat_alignment_score
+from ..analysis import AnalysisBackend, load_audio, strong_weak_beat_alignment_score
 from ..cancellation import OperationCancelled, raise_if_cancelled
 from ..domain import (
     CREATIVITY_LEVELS,
@@ -140,6 +140,8 @@ class ImportTracksRequest(BaseModel):
     reanalyze: bool = False
     use_stems: bool = False
     no_neural: bool = True  # librosa por padrão é imediato; neural opcional
+    # auto = Apple MusicUnderstanding (macOS 27+) quando disponível, senão o caminho antigo
+    analysis_backend: AnalysisBackend = "auto"
 
 
 class AutoPlanRequest(BaseModel):
@@ -612,6 +614,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         reanalyze: bool = False,
         use_stems: bool = False,
         prefer_neural: bool = False,
+        analysis_backend: AnalysisBackend = "auto",
     ) -> dict[str, Any]:
         added: list[dict[str, Any]] = []
         total = len(paths)
@@ -630,6 +633,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 cache_json=not reanalyze,
                 prefer_neural_beats=prefer_neural,
                 use_stems=use_stems,
+                analysis_backend=analysis_backend,
             )
             if job.should_cancel():
                 studio.save_project()
@@ -1018,6 +1022,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "analyze",
             lambda j: _analyze_paths_job(
                 j, paths, reanalyze=req.reanalyze, use_stems=req.use_stems, prefer_neural=not req.no_neural,
+                analysis_backend=req.analysis_backend,
             ),
         )
         return {"job_id": job.id, "count": len(paths)}
@@ -1106,6 +1111,18 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 "mid_db": [round(float(x), 1) for x in p.mid_db],
                 "high_db": [round(float(x), 1) for x in p.high_db],
             },
+            # Camada Apple MusicUnderstanding (listas vazias em análises antigas / outros backends)
+            "analysis_backend": a.analysis_backend,
+            "instruments": {
+                "vocal": [round(float(x), 3) for x in p.vocal_activity] if a.drum_activity else [],
+                "drum": [round(float(x), 3) for x in a.drum_activity],
+                "bass": [round(float(x), 3) for x in a.bass_activity],
+                "other": [round(float(x), 3) for x in a.other_activity],
+            },
+            "pace": [round(float(x), 2) for x in a.pace_by_beat],
+            "key_segments": [ks.to_dict() for ks in a.key_segments],
+            "phrase_boundaries": list(a.phrase_boundaries),
+            "loudness_short_term": [round(float(x), 2) for x in a.loudness_short_term],
         }
 
     # --- Streaming de Áudio (Range Requests via FileResponse) ---
