@@ -2,8 +2,10 @@
 
 from .auto import AutoMixPlanner, PlanOptions
 from .cue_selector import (
+    DROP_ARCHETYPES,
     CuePairDecision,
     choose_transition_length,
+    drop_delivery_beat,
     find_best_loop_in,
     find_best_loop_out,
     select_cue_pair,
@@ -20,11 +22,13 @@ from .sequencer import (
 )
 
 __all__ = [
+    "DROP_ARCHETYPES",
     "AutoMixPlanner",
     "CuePairDecision",
     "PlanOptions",
     "bpm_compatibility",
     "choose_transition_length",
+    "drop_delivery_beat",
     "edge_harmonic_score",
     "effective_bpm_ratio",
     "find_best_loop_in",

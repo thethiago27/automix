@@ -39,6 +39,30 @@ class CuePairDecision:
     tiv_similarity: float = 0.7
 
 
+DROP_DELIVERY_TOLERANCE = 2  # batidas entre o drop de B e o ponto de troca (o drop é alinhado ao compasso)
+DROP_ARCHETYPES: tuple[str, ...] = ("drop_outro_x_buildup_drop", "drop_x_drop")
+
+
+def drop_delivery_beat(cue_in_b: int, n_beats: int) -> int:
+    """Batida de B em que a virada entrega o drop: o meio da virada (`cue_in_b + n_beats // 2`).
+
+    É onde os estilos com troca trocam o grave (templates do DDSP em u = 0,5), onde o riser termina e
+    onde o `sub_drop` dispara. Antes o drop de B caía no fim da virada, 8 batidas depois da troca.
+    """
+    return int(cue_in_b) + int(n_beats) // 2
+
+
+def _drop_delivery_fits(n_track: int, drop_beat: int, n_beats: int) -> bool:
+    """Cabe entregar o drop em `drop_beat` e ainda sair de B depois?
+
+    Faixa longa: o drop sustenta 32 batidas (Turrell et al. 2025) antes da virada de saída, de até
+    `n_beats` batidas. Faixa curta (< 80 batidas): só a virada de saída depois do fim da entrada.
+    Sem isso, um drop no fim de B deixava a virada de saída colada na de entrada (solo negativo).
+    """
+    need = 32 + n_beats if n_track >= 80 else n_beats // 2 + n_beats + 4
+    return drop_beat - n_beats // 2 >= 0 and n_track - drop_beat >= need
+
+
 def _track_drops(track: TrackAnalysis) -> list[int]:
     """Drops da faixa; `track.drop` só entra se estiver longe dos outros (análise antiga ou editada à mão)."""
     n = len(track.profile)
@@ -191,17 +215,19 @@ def _smart_excerpt_candidates(
     # 1. Candidatos guiados por múltiplos drops (Arquétipos Drop->Outro x Buildup->Drop e Drop x Drop)
     for d in drops:
         d_bar = track.grid.snap_to_bar(d)
-        # Entrega exata do drop ao fim da transição: cue_in_b + n_beats == drop_b
-        c_deliver = d_bar - n_beats
-        if 0 <= c_deliver <= n - n_beats - 4 and (n - d_bar >= 32):
+        # Entrega do drop no ponto de troca, o meio da virada: cue_in_b + n_beats // 2 == drop_b. Vale também
+        # para Drop x Drop (antes B entrava direto no drop e a troca vinha n/2 batidas depois dele).
+        c_deliver = d_bar - n_beats // 2
+        if 0 <= c_deliver <= n - n_beats - 4 and _drop_delivery_fits(n, d_bar, n_beats):
             hl_in.append(c_deliver)
-        # Entrega alinhada à frase mais próxima (4 compassos) quando próximo do buildup
+        # Entrega alinhada à frase mais próxima (4 compassos) quando o ponto de troca continua no drop
         c_phrase = track.grid.snap_to_phrase(max(0, c_deliver), phrase_bars=4)
-        if 0 <= c_phrase <= n - n_beats - 4 and abs((c_phrase + n_beats) - d_bar) <= bpb:
+        if (
+            0 <= c_phrase <= n - n_beats - 4
+            and abs(drop_delivery_beat(c_phrase, n_beats) - d_bar) <= bpb
+            and _drop_delivery_fits(n, d_bar, n_beats)
+        ):
             hl_in.append(c_phrase)
-        # Entrada direta no drop (Drop x Drop) respeitando sustentação >= 32 batidas
-        if 0 <= d_bar <= n - n_beats - 4 and (n - d_bar >= 32):
-            hl_in.append(d_bar)
         # Saída após sustentação mínima de 32 batidas no drop/core (Turrell et al. 2025)
         for sustain in (32 + n_beats, 48 + n_beats, 32):
             c_out_d = track.grid.snap_to_bar(min(n, d_bar + sustain), "floor")
@@ -247,6 +273,50 @@ def _smart_excerpt_candidates(
     return merged_in, merged_out
 
 
+def _misplaced_drops(cue_in_b: int, n_beats: int, drops_b: list[int]) -> list[int]:
+    """Drops de B dentro da virada (±2 batidas) que não caem no ponto de troca."""
+    mid = drop_delivery_beat(cue_in_b, n_beats)
+    return [
+        d for d in drops_b
+        if cue_in_b - 2 <= d <= cue_in_b + n_beats + 2 and abs(d - mid) > DROP_DELIVERY_TOLERANCE
+    ]
+
+
+def _deliver_drops_at_swap(track: TrackAnalysis, cands: list[int], n_beats: int, drops: list[int]) -> list[int]:
+    """Entradas de B com um drop dentro da virada passam a entregá-lo no ponto de troca (meio da virada).
+
+    Vale para todo candidato (seções, highlights, cues da análise): um drop de B no começo ou no fim da
+    virada soaria fora da troca de qualquer estilo. A entrada que não dá para ajustar sai da lista.
+    """
+    n = len(track.profile)
+
+    def _fits(c: int) -> bool:
+        mid = drop_delivery_beat(c, n_beats)
+        delivered = [d for d in drops if abs(d - mid) <= DROP_DELIVERY_TOLERANCE]
+        return not delivered or _drop_delivery_fits(n, mid, n_beats)
+
+    out: list[int] = []
+    for c in cands:
+        misplaced = _misplaced_drops(c, n_beats, drops)
+        if not misplaced:
+            if _fits(c):
+                out.append(c)
+            continue
+        mid = drop_delivery_beat(c, n_beats)
+        target = min(misplaced, key=lambda d: (abs(d - mid), d))
+        shifted = track.grid.snap_to_bar(target) - n_beats // 2
+        if 0 <= shifted <= n - n_beats - 4 and not _misplaced_drops(shifted, n_beats, drops) and _fits(shifted):
+            out.append(shifted)
+    if out:
+        return list(dict.fromkeys(out))
+    # Nenhuma entrada serviu: a primeira, em compasso, sem drop de B dentro da virada
+    bpb = max(1, track.grid.beats_per_bar)
+    for c in range(track.grid.downbeat_phase, max(track.grid.downbeat_phase + 1, n - n_beats - 3), bpb):
+        if not any(c - 2 <= d <= c + n_beats + 2 for d in drops):
+            return [c]
+    return list(cands)
+
+
 def _classify_archetype(
     a: TrackAnalysis,
     b: TrackAnalysis,
@@ -258,36 +328,29 @@ def _classify_archetype(
 ) -> tuple[str, int, bool]:
     """Classifica o par `(cue_out_a, cue_in_b)` num dos 4 arquétipos empíricos de Kim (2024, §5.3.5).
 
-    Retorna `(archetype, dist_to_delivered_drop_b, b_delivers_or_enters_drop)`.
+    Os dois arquétipos de drop exigem um drop de B no ponto de troca (`drop_delivery_beat`, ±2 batidas):
+    `drop_x_drop` quando A ainda está no drop dele nesse ponto, `drop_outro_x_buildup_drop` quando A já saiu.
+    Retorna `(archetype, distância do drop de B ao ponto de troca, B entrega um drop)`.
     """
-    bpb_b = max(1, b.grid.beats_per_bar)
     sec_a = _section_at(a, max(0, cue_out_a - max(1, n_beats // 2)))
     sec_a_start = _section_at(a, max(0, cue_out_a - n_beats))
     sec_b_in = _section_at(b, cue_in_b)
     sec_b_mid = _section_at(b, min(len(b.profile) - 1, cue_in_b + max(0, n_beats // 2)))
-    sec_b_end = _section_at(b, min(len(b.profile) - 1, cue_in_b + n_beats))
 
-    deliver_dists = [abs((cue_in_b + n_beats) - d) for d in drops_b]
-    deliver_dist = min(deliver_dists, default=999)
-    exact_deliver = deliver_dist <= 1
+    delivery = drop_delivery_beat(cue_in_b, n_beats)
+    deliver_dist = min((abs(delivery - d) for d in drops_b), default=999)
+    delivers_drop = deliver_dist <= DROP_DELIVERY_TOLERANCE
 
-    b_direct_drop = any(abs(cue_in_b - d) <= min(2, bpb_b) for d in drops_b) or (
-        sec_b_in == "drop" and not exact_deliver
-    )
     a_from_drop = (
         sec_a == "drop"
         or sec_a_start == "drop"
         or any(d <= cue_out_a - max(1, n_beats // 2) and cue_out_a <= d + 64 for d in drops_a)
     )
 
-    if b_direct_drop and (a_from_drop or sec_a in ("drop", "verse")):
-        return "drop_x_drop", deliver_dist, True
-    if exact_deliver or (sec_b_in == "buildup" and sec_b_end == "drop"):
-        return "drop_outro_x_buildup_drop", deliver_dist, True
+    if delivers_drop:
+        return ("drop_x_drop" if sec_a == "drop" else "drop_outro_x_buildup_drop"), deliver_dist, True
     if a_from_drop and (sec_b_in in ("intro", "buildup", "verse") or sec_b_mid in ("intro", "buildup")):
         return "drop_x_intro_buildup", deliver_dist, False
-    if b_direct_drop:
-        return "drop_x_drop", deliver_dist, True
     return "outro_x_intro", deliver_dist, False
 
 
@@ -345,6 +408,12 @@ def select_cue_pair(
     in_cands = [c for c in in_cands if 0 <= c <= max(0, nb - n_beats - 4)]
     if not in_cands:
         in_cands = [min(b.grid.downbeat_phase, max(0, nb - n_beats))]
+    in_cands = _deliver_drops_at_swap(b, in_cands, n_beats, drops_b)
+    # Entrada tardia demais não deixa lugar para a virada de saída de B (do mesmo tamanho): as duas viradas
+    # se sobreporiam (solo negativo). Só vale quando sobra alguma entrada com espaço.
+    roomy = [c for c in in_cands if nb - (c + n_beats) >= n_beats + 4]
+    if roomy:
+        in_cands = roomy
 
     best: CuePairDecision | None = None
     ea_full = a.profile.energy_normalized()
@@ -437,8 +506,7 @@ def select_cue_pair(
             # em faixas curtas (< 80 batidas), evita cue_in tardio demais que comprima o trecho solo futuro
             sustain_penalty = 0.0
             if nb >= 80 and enters_drop_b:
-                drop_at_b = cue_in + n_beats if deliver_dist <= 2 else cue_in
-                if nb - drop_at_b < 32:
+                if not _drop_delivery_fits(nb, drop_delivery_beat(cue_in, n_beats), n_beats):
                     sustain_penalty = 0.42
             elif nb >= 36 and nb < 80 and (nb - cue_in) < (n_beats + 24):
                 sustain_penalty = 0.28

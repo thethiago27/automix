@@ -37,7 +37,9 @@ from ..ml import (
 )
 from ..render import resolve_tempo_scale
 from .cue_selector import (
+    DROP_ARCHETYPES,
     _track_drops,
+    drop_delivery_beat,
     find_best_loop_in,
     find_best_loop_out,
     select_cue_pair,
@@ -377,8 +379,9 @@ class AutoMixPlanner:
                 d for d in drops_b
                 if cue_ins[i + 1] - 2 <= d <= cue_ins[i + 1] + n_beats + 4
             ]
-            if cue_dec.archetype in ("drop_outro_x_buildup_drop", "drop_x_drop") and delivered_drops_b:
-                anchor = cue_ins[i + 1] if cue_dec.archetype == "drop_x_drop" else cue_ins[i + 1] + n_beats
+            delivers_drop_b = cue_dec.archetype in DROP_ARCHETYPES and bool(delivered_drops_b)
+            if delivers_drop_b:
+                anchor = drop_delivery_beat(cue_ins[i + 1], n_beats)
                 target_drop_b = min(delivered_drops_b, key=lambda d: abs(d - anchor))
                 min_sustain_until_a = target_drop_b + 32
             elif delivered_drops_b and cue_dec.archetype != "drop_x_intro_buildup":
@@ -391,7 +394,8 @@ class AutoMixPlanner:
             if b_scale == 0.5 and (len(b.profile) < 4 or cue_ins[i + 1] + 2 * n_beats > len(b.profile)):
                 b_scale = 1.0
 
-            # Verifica candidatos limpos de Loop-Out (A) e Loop-In Tease (B)
+            # Verifica candidatos limpos de Loop-Out (A) e Loop-In Tease (B). Sem teaser quando a virada entrega
+            # um drop de B: o loop-in atrasa B em 4 a 16 batidas e o drop sairia do ponto de troca.
             loop_out_cand = (
                 find_best_loop_out(a, cue_outs[i], n_beats, creativity=self.opt.creativity)
                 if self.opt.allow_loops
@@ -399,7 +403,7 @@ class AutoMixPlanner:
             )
             loop_in_cand = (
                 find_best_loop_in(b, cue_ins[i + 1], n_beats, creativity=self.opt.creativity)
-                if self.opt.allow_loops
+                if self.opt.allow_loops and not delivers_drop_b
                 else None
             )
 
@@ -561,7 +565,9 @@ class AutoMixPlanner:
                     )
 
             # Loops de transição: Loop-Out (A), Active Loop-In Tease (B) e Dual-Loop em blends estendidos
-            allow_loop_b = self.opt.allow_loops and self.opt.creativity != "subtle" and n_beats >= 12
+            allow_loop_b = (
+                self.opt.allow_loops and self.opt.creativity != "subtle" and n_beats >= 12 and not delivers_drop_b
+            )
             if style == "loop_out_blend":
                 loop_a = loop_out_cand or find_best_loop_out(
                     a, cue_outs[i], n_beats, creativity=self.opt.creativity,

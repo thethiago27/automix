@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import torch
 
@@ -361,8 +363,9 @@ def test_transition_lengths_archetypes_drop_sustain_and_sequencer_wave() -> None
 
     dec_ab = select_cue_pair(a, b, camelot_score=1.0, mix_mode="club", creativity="festival")
     assert dec_ab.archetype in ("drop_outro_x_buildup_drop", "drop_x_drop", "drop_x_intro_buildup", "outro_x_intro")
-    if dec_ab.archetype == "drop_outro_x_buildup_drop":
-        assert min(abs((dec_ab.cue_in_b + dec_ab.transition_beats) - d) for d in (64, 144)) <= 1
+    if dec_ab.archetype in ("drop_outro_x_buildup_drop", "drop_x_drop"):
+        # Entrega do drop de B no ponto de troca: o meio da virada
+        assert min(abs((dec_ab.cue_in_b + dec_ab.transition_beats // 2) - d) for d in (64, 144)) <= 2
     # Turrell (2025): se A tiver drop em 64, não pode sair antes de 64 + 32 = 96
     dec_sustain = select_cue_pair(
         a, b, camelot_score=0.95, min_cue_in_a=48, requested_beats=16,
@@ -378,9 +381,47 @@ def test_transition_lengths_archetypes_drop_sustain_and_sequencer_wave() -> None
     assert float(np.ptp(wave)) > 0.18
 
 
-def test_track_drops_never_returns_near_duplicates() -> None:
-    import dataclasses
+def test_drop_of_b_lands_on_the_swap_point_of_drop_transitions() -> None:
+    from automix.planner import DROP_ARCHETYPES, drop_delivery_beat
+    from automix.planner.cue_selector import _classify_archetype, _track_drops
 
+    tracks = [
+        _make_structured_long_track("w1.wav", 124.0, "8A", 0.55, n_beats=224),
+        _make_structured_long_track("w2.wav", 124.5, "8A", 0.62, n_beats=224, drop_at=72, second_drop=152),
+        _make_structured_long_track("w3.wav", 125.0, "9A", 0.70, n_beats=224, drop_at=56, second_drop=136),
+        _make_structured_long_track("w4.wav", 125.5, "9A", 0.78, n_beats=224),
+    ]
+    by_file = {t.file: t for t in tracks}
+    n_drop_tr = 0
+    for mode, creativity in (("club", "club"), ("club", "festival"), ("festival", "festival")):
+        plan = AutoMixPlanner(PlanOptions(
+            energy_arc="keep_order", mix_mode=mode, creativity=creativity, ddsp_steps=2,  # type: ignore[arg-type]
+        )).plan(tracks)
+        for i, tr in enumerate(plan.transitions):
+            ea, eb = plan.tracks[i], plan.tracks[i + 1]
+            a, b = by_file[ea.file], by_file[eb.file]
+            arch, _, _ = _classify_archetype(a, b, ea.cue_out, eb.cue_in, tr.beats, _track_drops(a), _track_drops(b))
+            if arch not in DROP_ARCHETYPES:
+                continue
+            n_drop_tr += 1
+            mid = drop_delivery_beat(eb.cue_in, tr.beats)
+            assert min(abs(mid - d) for d in _track_drops(b)) <= 2, (mode, creativity, eb.cue_in, tr.beats)
+            assert tr.loop_b is None  # o teaser atrasaria B e tiraria o drop do ponto de troca
+            half = float(tr.beats // 2)
+            if tr.style == "riser_drop_swap":
+                assert tr.fx_out is not None and abs(tr.fx_out.at_beat + tr.fx_out.duration_beats - half) < 1e-6
+                if tr.fx_in is not None:
+                    assert tr.fx_in.kind == "sub_drop" and abs(tr.fx_in.at_beat - half) < 1e-6
+            if tr.style in ("drop_swap", "riser_drop_swap") and tr.curves is not None:
+                c = tr.curves
+                b_low = np.asarray(c.gain_b) * np.asarray(c.eq_b_low)
+                a_low = np.asarray(c.gain_a) * np.asarray(c.eq_a_low)
+                swap_u = float(np.asarray(c.u)[int(np.argmax(b_low >= a_low))])
+                assert 0.45 <= swap_u <= 0.55, (tr.style, swap_u)
+    assert n_drop_tr >= 2, "os sets de teste deviam ter viradas que entregam drop"
+
+
+def test_track_drops_never_returns_near_duplicates() -> None:
     from automix.planner.cue_selector import _track_drops
 
     a = _make_structured_long_track("dd.wav", 124.0, "8A", 0.55, n_beats=224)
@@ -430,9 +471,26 @@ def test_loop_modes_loop_in_dual_loop_creativity_diversity_and_drum_swap(tmp_pat
     for k in range(len(styles) - 2):
         assert not (styles[k] == styles[k + 1] == styles[k + 2]), f"3 idênticos seguidos: {styles}"
 
-    # Verifica ativação de drum_swap em contraste harmônico (8A -> 3B) e Dual-Loop / Loop-In Tease
+    # Verifica ativação de drum_swap em contraste harmônico (8A -> 3B)
     assert any(tr.stem_mode == "drum_swap" and tr.use_stems for tr in plan_div.transitions)
-    assert any(tr.loop_b is not None for tr in plan_div.transitions)
+
+    # Loop-In Tease (e Dual-Loop) só quando a virada não entrega um drop de B: aqui todas entregam
+    def _without_drops(t: TrackAnalysis) -> TrackAnalysis:
+        n = len(t.profile)
+        flat = dataclasses.replace(
+            t.profile,
+            rms=np.full(n, float(np.median(t.profile.rms)), dtype=np.float32),
+            low_db=np.full(n, -8.0, dtype=np.float32),
+        )
+        return dataclasses.replace(t, profile=flat, drop=None)
+
+    assert all(tr.loop_b is None for tr in plan_div.transitions)
+    plan_tease = AutoMixPlanner(PlanOptions(
+        mix_mode="club", creativity="festival", use_stems=True, ddsp_steps=2, model_path=ckpt,
+        energy_arc="keep_order",
+    )).plan([a, _without_drops(b), c])
+    assert plan_tease.transitions[0].loop_b is not None
+    assert plan_tease.transitions[0].loop_a is not None
 
     # Política prevendo sempre "stem_vocal_bridge" com vocal_overlap=0 não deve gerar use_stems=False
     stem_net = TransitionPolicyNet()
