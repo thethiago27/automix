@@ -496,11 +496,9 @@ def analyze_track(
     if apple_res is not None and apple_res.structure is not None:
         apple_sections, phrase_boundaries = project_structure_boundaries(apple_res.structure, grid)
 
-    # 6. Eventos, seções, cues, loops e highlights
-    hits, risers, drop = detect_events(profile)
+    # 6. Eventos, seções, cues, loops e highlights (um só conjunto de drops: o principal é um deles)
     drops = detect_all_drops(profile, grid)
-    if drop is None and drops:
-        drop = drops[0]
+    hits, risers, drop = detect_events(profile, grid=grid, drops=drops)
     sections = segment_structure(
         profile,
         grid,

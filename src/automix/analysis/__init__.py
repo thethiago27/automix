@@ -46,6 +46,7 @@ from .features import (
 )
 from .stems import Stems, separate_stems, separate_stems_dsp
 from .structure import (
+    DROP_MIN_SEPARATION,
     checkerboard_kernel,
     detect_all_drops,
     detect_events,
@@ -56,12 +57,14 @@ from .structure import (
     segment_structure,
     self_similarity_matrix,
     strong_weak_beat_alignment_score,
+    strongest_drop,
     vocal_boundary_cleanliness,
 )
 
 __all__ = [
     "ALL_APPLE_ANALYSES",
     "ANALYSIS_BACKENDS",
+    "DROP_MIN_SEPARATION",
     "AnalysisBackend",
     "AppleInstrumentActivityResult",
     "AppleKeyRange",
@@ -114,6 +117,7 @@ __all__ = [
     "separate_stems",
     "separate_stems_dsp",
     "strong_weak_beat_alignment_score",
+    "strongest_drop",
     "tonic_to_pitch_class",
     "trim_silent_beat_edges",
     "vocal_boundary_cleanliness",

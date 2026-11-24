@@ -6,7 +6,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..analysis import detect_all_drops, strong_weak_beat_alignment_score, vocal_boundary_cleanliness
+from ..analysis import (
+    DROP_MIN_SEPARATION,
+    detect_all_drops,
+    strong_weak_beat_alignment_score,
+    vocal_boundary_cleanliness,
+)
 from ..domain import (
     BeatCut,
     CreativityLevel,
@@ -35,10 +40,12 @@ class CuePairDecision:
 
 
 def _track_drops(track: TrackAnalysis) -> list[int]:
+    """Drops da faixa; `track.drop` só entra se estiver longe dos outros (análise antiga ou editada à mão)."""
     n = len(track.profile)
     drops = list(detect_all_drops(track.profile, track.grid))
-    if track.drop is not None and 0 <= track.drop < n and track.drop not in drops:
-        drops.append(track.drop)
+    extra = track.drop
+    if extra is not None and 0 <= extra < n and all(abs(extra - d) >= DROP_MIN_SEPARATION for d in drops):
+        drops.append(extra)
     return sorted(set(drops))
 
 

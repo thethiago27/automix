@@ -378,6 +378,20 @@ def test_transition_lengths_archetypes_drop_sustain_and_sequencer_wave() -> None
     assert float(np.ptp(wave)) > 0.18
 
 
+def test_track_drops_never_returns_near_duplicates() -> None:
+    import dataclasses
+
+    from automix.planner.cue_selector import _track_drops
+
+    a = _make_structured_long_track("dd.wav", 124.0, "8A", 0.55, n_beats=224)
+    # `drop` da análise antiga a 2 batidas de um drop detectado: não vira um segundo drop
+    near = _track_drops(dataclasses.replace(a, drop=66))
+    assert near == [64, 144]
+    assert all(b - x >= 32 for x, b in zip(near, near[1:]))
+    # Longe dos outros (análise editada à mão), entra
+    assert _track_drops(dataclasses.replace(a, drop=104)) == [64, 104, 144]
+
+
 def test_loop_modes_loop_in_dual_loop_creativity_diversity_and_drum_swap(tmp_path) -> None:
     # Faixas com intro real mais suave (e_win ~ 0.12, perc_win ~ 0.22) e contraste tonal
     a = _make_structured_long_track("s1.wav", 124.0, "8A", 0.55, n_beats=192, intro_energy=0.28, intro_perc=0.22)

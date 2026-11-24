@@ -57,16 +57,40 @@ def foote_novelty(ssm: np.ndarray, half_width: int = 8) -> np.ndarray:
     return nov / m if m > 1e-8 else nov
 
 
+# --- Drops ---
+# Yadati, Larson, Liem & Hanjalic (ISMIR 2014): o drop vem depois de um trecho de tensão (buildup) e traz de
+# volta o grave cheio; o anotador deles pulava 30 s depois de cada drop por ser improvável outro tão perto, e
+# o conjunto de EDM tinha 1,9 drop por faixa. Antes bastava uma subida de 12% no RMS (ou +4 dB no grave): em
+# 27 faixas reais saíam 5 drops por faixa (mediana), até 11. Agora o drop exige as três coisas abaixo, mais
+# a separação mínima e o piso relativo de `detect_all_drops`. Calibração e números em
+# docs/research/2026-11-23-drops-voz-bpm-regra-da-rede.md.
+DROP_WINDOW_BEATS = 8
+# 1. Trecho calmo nas 8 batidas anteriores: RMS abaixo de 0,75 × p85 da faixa OU grave abaixo de 0,5 × p90
+#    (breakdown, ou buildup em que o grave sai e a caixa sobe).
+DROP_CALM_RMS = 0.75
+DROP_CALM_LOW = 0.50
+# 2. As 8 batidas seguintes chegam ao topo da faixa: RMS >= 0,85 × p85 E grave >= 0,6 × p90.
+DROP_TOP_RMS = 0.85
+DROP_TOP_LOW = 0.60
+# 3. Salto de verdade: RMS × 1,25 OU grave +6 dB (4 batidas antes × 4 depois).
+DROP_MIN_RMS_JUMP = 1.25
+DROP_MIN_LOW_JUMP_DB = 6.0
+DROP_MIN_SCORE = 1.20
+DROP_MIN_SEPARATION = 32  # batidas entre dois drops
+DROP_RELATIVE_FLOOR = 0.60  # nota mínima em relação ao drop mais forte da faixa
+
+
 def _score_drop_candidates(
     profile: BeatSpectralProfile,
     grid: BeatGrid | None = None,
 ) -> np.ndarray:
-    """Pontua cada batida da faixa inteira como candidata a `drop` (RMS + aparição brusca de sub-grave)."""
+    """Pontua cada batida como candidata a `drop`: trecho calmo antes, topo da faixa depois e salto real."""
     n = len(profile)
     scores = np.zeros(n, dtype=np.float64)
     if n < 24:
         return scores
 
+    w = DROP_WINDOW_BEATS
     rms = profile.rms.astype(np.float64)
     low_lin = 10.0 ** (np.clip(profile.low_db, -80.0, 0.0) / 20.0)
     p85_rms = float(np.percentile(rms, 85)) + 1e-8
@@ -74,13 +98,13 @@ def _score_drop_candidates(
     bpb = max(1, grid.beats_per_bar) if grid is not None else 4
     phase = grid.downbeat_phase if grid is not None else 0
 
-    for b in range(8, n - 8):
-        prev_rms = float(np.mean(rms[b - 8 : b])) + 1e-8
-        post_rms = float(np.mean(rms[b : b + 8]))
+    for b in range(w, n - w):
+        prev_rms = float(np.mean(rms[b - w : b])) + 1e-8
+        post_rms = float(np.mean(rms[b : b + w]))
         rms_ratio = post_rms / prev_rms
 
-        prev_low = float(np.mean(low_lin[b - 8 : b])) + 1e-8
-        post_low = float(np.mean(low_lin[b : b + 8]))
+        prev_low = float(np.mean(low_lin[b - w : b])) + 1e-8
+        post_low = float(np.mean(low_lin[b : b + w]))
         low_ratio = post_low / prev_low
 
         imm_prev_low = float(np.mean(low_lin[b - 4 : b])) + 1e-8
@@ -88,9 +112,10 @@ def _score_drop_candidates(
         sharp_low_ratio = imm_post_low / imm_prev_low
         low_db_jump = float(np.mean(profile.low_db[b : b + 4])) - float(np.mean(profile.low_db[b - 4 : b]))
 
-        if post_rms < 0.55 * p85_rms and post_low < 0.45 * p90_low:
-            continue
-        if rms_ratio < 1.12 and low_db_jump < 4.0:
+        calm_before = prev_rms <= DROP_CALM_RMS * p85_rms or prev_low <= DROP_CALM_LOW * p90_low
+        top_after = post_rms >= DROP_TOP_RMS * p85_rms and post_low >= DROP_TOP_LOW * p90_low
+        real_jump = rms_ratio >= DROP_MIN_RMS_JUMP or low_db_jump >= DROP_MIN_LOW_JUMP_DB
+        if not (calm_before and top_after and real_jump):
             continue
 
         score = (
@@ -100,30 +125,57 @@ def _score_drop_candidates(
         )
         if grid is not None and (b - phase) % bpb == 0:
             score += 0.03
-        if score >= 1.20:
+        if score >= DROP_MIN_SCORE:
             scores[b] = score
     return scores
+
+
+def _ranked_drops(
+    profile: BeatSpectralProfile,
+    grid: BeatGrid | None,
+    min_separation: int,
+) -> tuple[tuple[int, ...], np.ndarray]:
+    """Drops escolhidos (em ordem de batida) e a nota de cada batida."""
+    n = len(profile)
+    scores = _score_drop_candidates(profile, grid=grid)
+    if n < 24:
+        return (), scores
+    ranked = sorted(
+        (b for b in range(DROP_WINDOW_BEATS, n - DROP_WINDOW_BEATS) if scores[b] > 0.0),
+        key=lambda b: (-scores[b], b),
+    )
+    if not ranked:
+        return (), scores
+    floor = DROP_RELATIVE_FLOOR * float(scores[ranked[0]])
+    chosen: list[int] = []
+    for b in ranked:
+        if float(scores[b]) < floor:
+            break
+        if all(abs(b - prev) >= min_separation for prev in chosen):
+            chosen.append(b)
+    return tuple(sorted(chosen)), scores
 
 
 def detect_all_drops(
     profile: BeatSpectralProfile,
     grid: BeatGrid | None = None,
-    min_separation: int = 16,
+    min_separation: int = DROP_MIN_SEPARATION,
 ) -> tuple[int, ...]:
-    """Detecta TODOS os drops significativos ao longo de toda a faixa (TimeCues / Raveform)."""
-    n = len(profile)
-    if n < 24:
-        return ()
+    """Detecta os drops da faixa inteira: cada um a pelo menos `min_separation` batidas dos outros."""
+    return _ranked_drops(profile, grid, min_separation)[0]
+
+
+def strongest_drop(
+    profile: BeatSpectralProfile,
+    drops: Sequence[int],
+    grid: BeatGrid | None = None,
+) -> int | None:
+    """O drop de maior nota entre `drops` (empate: o mais cedo); `None` sem drops."""
+    if not drops:
+        return None
     scores = _score_drop_candidates(profile, grid=grid)
-    ranked = sorted(
-        (b for b in range(8, n - 8) if scores[b] > 0.0),
-        key=lambda b: (-scores[b], b),
-    )
-    chosen: list[int] = []
-    for b in ranked:
-        if all(abs(b - prev) >= min_separation for prev in chosen):
-            chosen.append(b)
-    return tuple(sorted(chosen))
+    n = len(scores)
+    return int(max(drops, key=lambda b: (float(scores[b]) if 0 <= b < n else 0.0, -b)))
 
 
 def detect_events(
@@ -131,8 +183,15 @@ def detect_events(
     rise: float = 1.12,
     peak_factor: float = 1.15,
     riser_brightness: float = 1.05,
+    *,
+    grid: BeatGrid | None = None,
+    drops: Sequence[int] | None = None,
 ) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...], int | None]:
-    """Detecta impactos (`hits`), subidas Gestalt 4-16b (`risers`) e o `drop` principal em toda a faixa."""
+    """Detecta impactos (`hits`), subidas Gestalt 4-16b (`risers`) e o `drop` principal em toda a faixa.
+
+    O drop principal é o mais forte de `detect_all_drops(profile, grid)` (ou de `drops`, se já calculados):
+    sempre um dos drops da faixa, nunca um vizinho quase duplicado dele.
+    """
     n = len(profile)
     rms = profile.rms
     peak = profile.peak
@@ -216,10 +275,9 @@ def detect_events(
                 break
         risers.append((int(start), int(h)))
 
-    # Drop principal: maior salto combinado em QUALQUER parte da faixa (sem trava de 55%)
-    drop_scores = _score_drop_candidates(profile)
-    all_drops = detect_all_drops(profile)
-    drop: int | None = max(all_drops, key=lambda b: (drop_scores[b], -b)) if all_drops else None
+    # Drop principal: o mais forte entre os drops da faixa, em QUALQUER parte dela (sem trava de 55%)
+    all_drops = tuple(drops) if drops is not None else detect_all_drops(profile, grid)
+    drop = strongest_drop(profile, all_drops, grid)
 
     return tuple(clean), tuple(risers), drop
 

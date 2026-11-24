@@ -254,6 +254,80 @@ def test_full_track_drops_and_gestalt_risers() -> None:
     assert any(r[1] == 96 and 8 <= (r[1] - r[0]) <= 16 for r in risers_late)
 
 
+def _drop_profile(rms: np.ndarray, low_db: np.ndarray) -> BeatSpectralProfile:
+    """Perfil neutro em tudo menos RMS e grave, as duas medidas que decidem um drop."""
+    n = len(rms)
+    return BeatSpectralProfile(
+        rms=np.asarray(rms, dtype=np.float32), low_db=np.asarray(low_db, dtype=np.float32),
+        mid_db=np.full(n, -16.0, dtype=np.float32), high_db=np.full(n, -20.0, dtype=np.float32),
+        peak=np.ones(n, dtype=np.float32), centroid=np.full(n, 1500.0, dtype=np.float32),
+        flatness=np.full(n, 0.10, dtype=np.float32), percussive_ratio=np.full(n, 0.55, dtype=np.float32),
+        vocal_activity=np.zeros(n, dtype=np.float32), chroma=np.full((12, n), 0.5, dtype=np.float32),
+        mfcc=np.zeros((13, n), dtype=np.float32),
+    )
+
+
+def test_steady_groove_with_small_swings_has_no_drop() -> None:
+    # Blocos de 8 batidas alternando RMS 0,50/0,57 (+14%) e grave -10/-7 dB, com o grave sempre presente.
+    # O detector antigo aceitava cada subida (a cada 16 batidas): nenhuma é um drop.
+    n = 256
+    high = (np.arange(n) // 8) % 2 == 1
+    rms = np.where(high, 0.57, 0.50)
+    low_db = np.where(high, -7.0, -10.0)
+    grid = BeatGrid.regular(bpm=124.0, count=n)
+    assert detect_all_drops(_drop_profile(rms, low_db), grid) == ()
+
+
+def test_edm_structure_gives_exactly_its_two_drops() -> None:
+    # intro | buildup sem grave | drop 1 | breakdown | buildup sem grave | drop 2 | outro
+    n = 256
+    rms = np.empty(n)
+    low_db = np.empty(n)
+    rms[:32], low_db[:32] = 0.20, -16.0
+    rms[32:48], low_db[32:48] = np.linspace(0.25, 0.45, 16), -30.0
+    rms[48:112], low_db[48:112] = 0.62, -6.0
+    rms[112:144], low_db[112:144] = 0.22, -24.0
+    rms[144:160], low_db[144:160] = np.linspace(0.30, 0.50, 16), -30.0
+    rms[160:224], low_db[160:224] = 0.64, -6.0
+    rms[224:], low_db[224:] = 0.30, -12.0
+    prof = _drop_profile(rms, low_db)
+    grid = BeatGrid.regular(bpm=126.0, count=n)
+
+    drops = detect_all_drops(prof, grid)
+    assert len(drops) == 2, drops
+    assert abs(drops[0] - 48) <= 4 and abs(drops[1] - 160) <= 4
+    _, _, main = detect_events(prof, grid=grid)
+    assert main in drops
+
+
+def test_two_jumps_sixteen_beats_apart_keep_only_the_stronger() -> None:
+    n = 200
+    rms = np.full(n, 0.20)
+    low_db = np.full(n, -24.0)
+    rms[64:72], low_db[64:72] = 0.60, -6.0  # subida curta
+    rms[80:140], low_db[80:140] = 0.66, -4.0  # subida mais forte, 16 batidas depois
+    drops = detect_all_drops(_drop_profile(rms, low_db), BeatGrid.regular(bpm=124.0, count=n))
+    assert len(drops) == 1 and abs(drops[0] - 80) <= 2, drops
+
+
+def test_drops_are_always_far_apart_and_include_the_main_drop() -> None:
+    rng = np.random.default_rng(7)
+    for _ in range(25):
+        n = int(rng.integers(120, 480))
+        # Passeio aleatório em blocos de 4 batidas: subidas e descidas de todos os tamanhos
+        steps = np.repeat(rng.normal(0.0, 0.35, n // 4 + 1), 4)[:n]
+        level = np.clip(np.cumsum(steps) * 0.1 + 0.4, 0.05, 1.0)
+        rms = level * rng.uniform(0.9, 1.1, n)
+        low_db = np.clip(-30.0 + 26.0 * level + rng.normal(0.0, 2.0, n), -60.0, -2.0)
+        prof = _drop_profile(rms, low_db)
+        grid = BeatGrid.regular(bpm=float(rng.uniform(100.0, 140.0)), count=n)
+        drops = detect_all_drops(prof, grid)
+        assert all(b - a >= 32 for a, b in zip(drops, drops[1:])), drops
+        _, _, main = detect_events(prof, grid=grid)
+        assert (main is None) == (not drops)
+        assert main is None or main in drops
+
+
 def test_geometric_ssm_segmentation_phrase_snapping_and_loop_candidates() -> None:
     n = 128
     grid = BeatGrid.regular(bpm=124.0, count=n)

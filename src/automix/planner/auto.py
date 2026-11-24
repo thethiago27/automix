@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..analysis import detect_all_drops, strong_weak_beat_alignment_score
+from ..analysis import strong_weak_beat_alignment_score
 from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import (
     BeatCut,
@@ -36,7 +36,13 @@ from ..ml import (
     optimize_transition_ddsp,
 )
 from ..render import resolve_tempo_scale
-from .cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair, select_internal_cuts
+from .cue_selector import (
+    _track_drops,
+    find_best_loop_in,
+    find_best_loop_out,
+    select_cue_pair,
+    select_internal_cuts,
+)
 from .sequencer import effective_bpm_ratio, sequence_tracks
 
 _STYLE_ROTATION_POOL: tuple[TransitionStyle, ...] = (
@@ -366,9 +372,7 @@ class AutoMixPlanner:
             drums_in_both = drum_a is None or drum_b is None or (drum_a >= 0.25 and drum_b >= 0.25)
 
             # Turrell et al. (2025): se esta transição entregou um drop em B, sustenta >= 32 batidas antes de sair
-            drops_b = sorted(
-                set(detect_all_drops(b.profile, b.grid)) | ({b.drop} if b.drop is not None else set())
-            )
+            drops_b = _track_drops(b)
             delivered_drops_b = [
                 d for d in drops_b
                 if cue_ins[i + 1] - 2 <= d <= cue_ins[i + 1] + n_beats + 4
