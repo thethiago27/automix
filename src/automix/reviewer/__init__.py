@@ -8,7 +8,14 @@ from .agent import (
     review_mix_plan_async,
 )
 from .audit import audit_mix_plan, audit_rendered_transition, load_plan_analyses
-from .dataset import DEFAULT_MIN_TRANSITION_SCORE, record_review_for_training, reviewed_transitions_from_result
+from .compose_session import ComposeFailed, ComposeSession
+from .composer import compose_mix_plan, compose_mix_plan_async
+from .dataset import (
+    DEFAULT_MIN_TRANSITION_SCORE,
+    composed_transitions_for_training,
+    record_review_for_training,
+    reviewed_transitions_from_result,
+)
 from .models import (
     ALLOWED_MODEL_PREFIXES,
     DEFAULT_REVIEW_MODEL,
@@ -16,6 +23,8 @@ from .models import (
     SUGGESTED_GATEWAY_MODELS,
     AudioTransitionAudit,
     AuditIssue,
+    ComposeOptions,
+    ComposeResult,
     LLMReviewVerdict,
     MixAudit,
     ReviewChange,
@@ -36,6 +45,7 @@ from .storage import (
     mask_api_key,
     render_review_markdown,
     resolve_gateway_api_key,
+    save_compose_failure_archive,
     save_gateway_key,
     save_review_archive,
 )
@@ -44,6 +54,10 @@ __all__ = [
     "ALLOWED_MODEL_PREFIXES",
     "AudioTransitionAudit",
     "AuditIssue",
+    "ComposeFailed",
+    "ComposeOptions",
+    "ComposeResult",
+    "ComposeSession",
     "DEFAULT_MIN_TRANSITION_SCORE",
     "DEFAULT_REVIEW_MODEL",
     "PROMPT_STYLE_RULES",
@@ -58,6 +72,9 @@ __all__ = [
     "TransitionAudit",
     "audit_mix_plan",
     "audit_rendered_transition",
+    "compose_mix_plan",
+    "compose_mix_plan_async",
+    "composed_transitions_for_training",
     "delete_saved_gateway_key",
     "delete_saved_review",
     "get_gateway_status",
@@ -75,6 +92,7 @@ __all__ = [
     "review_mix_plan",
     "review_mix_plan_async",
     "reviewed_transitions_from_result",
+    "save_compose_failure_archive",
     "save_gateway_key",
     "save_review_archive",
     "style_flag_for",

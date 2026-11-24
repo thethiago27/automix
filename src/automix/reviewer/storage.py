@@ -313,6 +313,10 @@ def render_review_markdown(archive: dict[str, Any]) -> str:
 
     lines.extend(["", "## Resumo", "", str(archive.get("summary") or "(sem resumo)")])
 
+    composition = archive.get("composition")
+    if isinstance(composition, dict):
+        lines.extend(_render_composition_markdown(composition))
+
     highlights = archive.get("highlights") or []
     if highlights:
         lines.extend(["", "## Destaques", ""])
@@ -387,13 +391,89 @@ def render_review_markdown(archive: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_composition_markdown(composition: dict[str, Any]) -> list[str]:
+    """Seção "Como a IA montou o mix" (modo "Criar com IA"): resumo, escolhas e a transcrição da composição."""
+    usage = composition.get("usage") or {}
+    lines = [
+        "",
+        "## Como a IA montou o mix",
+        "",
+        f"- **Modelo:** `{composition.get('model_id', '')}`",
+        (
+            f"- **Turnos:** {composition.get('turns_used', 0)} · **Envios:** {composition.get('submissions', 0)} · "
+            f"**Duração:** {float(composition.get('duration_seconds', 0.0)):.2f}s"
+        ),
+    ]
+    if usage.get("total_tokens"):
+        lines.append(
+            f"- **Tokens:** {usage.get('input_tokens', 0)} in / {usage.get('output_tokens', 0)} out "
+            f"({usage.get('total_tokens', 0)} total)"
+        )
+    lines.extend(["", str(composition.get("summary") or "(sem resumo)")])
+    for item in composition.get("highlights") or []:
+        lines.append(f"- {item}")
+    choices = composition.get("choices") or []
+    if choices:
+        lines.extend(["", "### Escolhas por transição", ""])
+        for ch in choices:
+            mash = " (mashup)" if ch.get("mashup") else ""
+            ref = ch.get("automix_style")
+            ref_txt = f" — o AutoMix escolheria `{ref}`" if ref and ref != ch.get("style") else ""
+            lines.append(
+                f"{int(ch.get('index', 0)) + 1}. {ch.get('from', '')} → {ch.get('to', '')}: `{ch.get('style', '')}`"
+                f"{mash}, {ch.get('beats', 0)} batidas (saída {ch.get('cue_out_a', 0)}, entrada "
+                f"{ch.get('cue_in_b', 0)}){ref_txt}. {ch.get('reason', '')}".rstrip()
+            )
+    filled = composition.get("engine_filled") or []
+    if filled:
+        lines.extend(["", "### Completadas pelo motor", ""])
+        for f in filled:
+            lines.append(f"- Transição #{int(f.get('index', 0)) + 1}: {f.get('reason', '')}")
+    transcript = composition.get("transcript") or []
+    if transcript:
+        lines.extend(["", "### Transcrição da composição", ""])
+        for msg in transcript:
+            lines.append(f"#### [{msg.get('index', 0)}] {msg.get('role', 'unknown')}")
+            for part in msg.get("parts") or []:
+                kind = part.get("kind")
+                if kind in ("text", "reasoning") and str(part.get("text") or "").strip():
+                    lines.extend(["", str(part.get("text")).strip()])
+                elif kind in ("tool_call", "builtin_tool_call"):
+                    args = json.dumps(part.get("tool_args"), ensure_ascii=False)
+                    lines.extend(["", f"- chamada `{part.get('tool_name', '')}`: `{args[:400]}`"])
+                elif kind in ("tool_result", "builtin_tool_return"):
+                    res = json.dumps(part.get("result"), ensure_ascii=False)
+                    err = " (ERRO)" if part.get("is_error") else ""
+                    lines.extend(["", f"- retorno `{part.get('tool_name', '')}`{err}: `{res[:400]}`"])
+            lines.append("")
+    return lines
+
+
+def save_compose_failure_archive(details: dict[str, Any], reviews_dir: Path) -> Path:
+    """Guarda a composição que não chegou a montar um mix (`<id>_composicao.json`), para conferência.
+
+    Sem `verdict`, o arquivo não aparece na lista de revisões: é só para quem for investigar.
+    """
+    raw_id = str(details.get("compose_id") or "")
+    compose_id = raw_id if SAFE_REVIEW_ID_RE.match(raw_id) else make_review_id(details.get("created_at"))
+    target_dir = reviews_dir.resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = (target_dir / f"{compose_id}_composicao.json").resolve()
+    _atomic_write_text(path, json.dumps(_to_json_safe(details), ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
 def save_review_archive(
     result: ReviewResult,
     reviews_dir: Path,
     *,
     extra_meta: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
-    """Salva o output completo da revisão (`<review_id>.json` e `.md`) para conferência posterior."""
+    """Salva o output completo da revisão (`<review_id>.json` e `.md`) para conferência posterior.
+
+    No modo "Criar com IA", `extra_meta["composition"]` traz a composição (escolhas e transcrição), que vai
+    no `.json` e numa seção própria do `.md`.
+    """
     review_id = (
         result.review_id
         if SAFE_REVIEW_ID_RE.match(result.review_id or "")

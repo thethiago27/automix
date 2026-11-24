@@ -368,6 +368,15 @@ def _build_initial_prompt(
         ),
         f"Ferramentas ativas nesta sessão: {', '.join(active_tools)}.",
     ]
+    if options.plan_origin == "llm":
+        intent = (options.composer_summary or "").strip()
+        lines.append(
+            "Origem do MixPlan: composto pela IA no modo \"Criar com IA\" (a ordem, os pontos de entrada e saída, "
+            "as durações e os estilos foram escolhidos de propósito). Preserve essas escolhas criativas: mude "
+            "estilo, duração ou cues só quando a auditoria mostrar um problema real, e prefira corrigir com "
+            "efeitos, stems, loops, curvas DDSP, pitch e ganho."
+            + (f" Intenção do set: {intent}" if intent else "")
+        )
     if options.include_diagnostic_image:
         lines.append(
             "Imagem espectral anexada (`mix_diagnostic.png`): use-a para conferir visualmente curvas de "
@@ -375,8 +384,9 @@ def _build_initial_prompt(
         )
     if options.user_instructions:
         lines.append(f"\nInstruções criativas do usuário (PRIORIDADE ALTA):\n{options.user_instructions.strip()}")
+    origin_label = "composto pela IA" if options.plan_origin == "llm" else "gerado pelo motor"
     lines.append(
-        "\nAuditoria objetiva inicial do MixPlan gerado pelo motor:\n"
+        f"\nAuditoria objetiva inicial do MixPlan {origin_label}:\n"
         f"```json\n{audit_json}\n```\n"
         "Revise o roteiro acima, corrija todos os problemas relevantes usando as ferramentas disponíveis "
         "(validando sempre que o score e as métricas melhorem) e encerre chamando `finalize_review`."

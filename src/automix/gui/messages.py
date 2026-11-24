@@ -52,6 +52,14 @@ _REVIEW_TOOL_STEPS: dict[str, str] = {
     "finalize_review": "A IA está fechando a revisão…",
 }
 REVIEW_FALLBACK = "A IA está revisando o mix…"
+# Ferramentas do compositor (modo "Criar com IA"), na mesma forma do log do revisor
+_COMPOSE_TOOL_STEPS: dict[str, str] = {
+    "inspect_track": "A IA está ouvindo as músicas…",
+    "list_transition_options": "A IA está comparando entradas e saídas…",
+    "submit_mix": "A IA montou a ordem e as transições…",
+    "finalize_composition": "A IA está explicando as escolhas…",
+}
+COMPOSE_FALLBACK = "A IA está montando o mix…"
 RENDER_FALLBACK = "Montando o mix…"
 
 # Abertura da mensagem de erro de cada tipo de tarefa (`JobManager.submit(kind, ...)`).
@@ -187,8 +195,13 @@ def job_cancelling(kind: str) -> str:
 
 
 def job_cancelled(kind: str, extra: Mapping[str, Any] | None = None) -> str:
+    by_llm = bool(extra and extra.get("planner") == "llm")
     if kind == "auto_plan" and extra and extra.get("plan_created"):
+        if by_llm:
+            return "Mix da IA criado; o ajuste final foi cancelado."
         return "Mix criado; a revisão com IA foi cancelada."
+    if kind == "auto_plan" and by_llm:
+        return "Criação do mix com IA cancelada. O mix anterior continua como estava."
     return _JOB_CANCELLED.get(kind, "Tarefa cancelada.")
 
 
@@ -329,7 +342,34 @@ def describe_error(exc: BaseException) -> str:
     return f"Detalhe: {text}" if text else f"Detalhe: {type(exc).__name__}"
 
 
-def job_failure(kind: str, exc: BaseException) -> str:
+def job_failure(kind: str, exc: BaseException, extra: Mapping[str, Any] | None = None) -> str:
     """Mensagem de erro de uma tarefa em segundo plano, como aparece no aviso da interface."""
     lead = _JOB_FAILURE_LEAD.get(kind, "A tarefa não terminou.")
+    if kind == "auto_plan" and extra and extra.get("planner") == "llm":
+        lead = (
+            "O mix da IA foi criado, mas o ajuste final não terminou."
+            if extra.get("plan_created")
+            else "Não foi possível criar o mix com a IA. O mix anterior continua como estava."
+        )
     return f"{lead} {describe_error(exc)}"
+
+
+def compose_step(raw: str) -> str | None:
+    """Traduz uma mensagem de progresso do compositor por IA ("Criar com IA").
+
+    Devolve `None` para detalhe técnico: a interface continua no passo anterior e o texto fica só no log.
+    """
+    if m := _RE_REVIEW_TOOL.search(raw):
+        return _COMPOSE_TOOL_STEPS.get(m.group(1), COMPOSE_FALLBACK)
+    text = raw.strip()
+    if text.startswith("Preparando a biblioteca"):
+        return "Preparando as músicas para a IA…"
+    if text.startswith("Iniciando composição"):
+        return "A IA começou a montar o mix…"
+    if text.startswith("! Envio com"):
+        return "A IA está corrigindo transições que não cabiam…"
+    if text.startswith("✓ Envio aceito"):
+        return "O motor aceitou as escolhas da IA…"
+    if text.startswith("Montando as transições"):
+        return "Montando as transições que a IA escolheu…"
+    return None

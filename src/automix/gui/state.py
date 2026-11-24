@@ -135,7 +135,7 @@ class JobManager:
                     job.finished_at = time.time()
             except Exception as exc:
                 with self._lock:
-                    job.error = job_failure(kind, exc)
+                    job.error = job_failure(kind, exc, job.extra)
                     job.status = "error"
                     job.message = job.error
                     job.logs.append(f"ERRO: {type(exc).__name__}: {exc}")

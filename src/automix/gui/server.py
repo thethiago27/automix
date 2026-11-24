@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import librosa
 import numpy as np
@@ -63,6 +63,7 @@ from ..ml.style_learner import FEATURES_VERSION as STYLE_FEATURES_VERSION
 from ..ml.style_learner import N_FEATURES as STYLE_N_FEATURES
 from ..ml.style_learner import transition_features
 from ..planner import AutoMixPlanner, PlanOptions, find_best_loop_in, find_best_loop_out
+from ..planner.auto import engine_style_for_window
 from ..planner.cue_selector import _track_drops
 from ..render import (
     TimelinePart,
@@ -79,9 +80,13 @@ from ..render import (
     save_audio,
 )
 from ..reviewer import (
+    ComposeFailed,
+    ComposeOptions,
     ReviewOptions,
     ReviewResult,
     audit_mix_plan,
+    compose_mix_plan,
+    composed_transitions_for_training,
     delete_saved_gateway_key,
     delete_saved_review,
     get_gateway_status,
@@ -91,6 +96,7 @@ from ..reviewer import (
     resolve_model_id,
     review_mix_plan,
     reviewed_transitions_from_result,
+    save_compose_failure_archive,
     save_gateway_key,
     save_review_archive,
 )
@@ -104,6 +110,7 @@ from .messages import (
     PLAN_STALE_412,
     STYLE_TITLES,
     ab_test_step,
+    compose_step,
     describe_plan_changes,
     format_duration,
     plural,
@@ -169,6 +176,10 @@ class AutoPlanRequest(BaseModel):
     review_allow_reorder: bool = True
     review_audio_audit: bool = False
     review_max_turns: int = Field(default=10, ge=1, le=20)
+    # Quem monta o mix: o motor AutoMix ("engine") ou a IA ("llm", que usa `review_model`/`review_api_key`/
+    # `review_instructions` e sempre termina com o ajuste da revisão, sem reordenar)
+    planner: Literal["engine", "llm"] = "engine"
+    compose_max_turns: int = Field(default=8, ge=2, le=20)
 
 
 class ReviewPlanRequest(BaseModel):
@@ -724,11 +735,16 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         base_version: int,
         base_dir: Path,
         lead: str = "Revisão pronta",
+        training_examples: list[ReviewedTransition] | None = None,
+        composition: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Aplica a revisão só se ninguém mudou o plano desde que ela começou; senão guarda como pendente.
 
         Optimistic Offline Lock: a versão lida no início é conferida e o plano é trocado na mesma seção
         crítica. A revisão trabalhou numa cópia; aplicar por cima de um plano mudado perderia as edições.
+
+        `training_examples` substitui os exemplos de treino tirados da revisão (modo "Criar com IA": a
+        comparação é a escolha final da IA × o que o AutoMix escolheria). `composition` vai junto no arquivo.
         """
         with studio._lock:
             raise_if_cancelled(job.should_cancel)  # obrigatório antes de aplicar qualquer resultado
@@ -743,6 +759,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                         "project_id": studio.active_project.id,
                         "project_name": studio.active_project.name,
                         "plan_path": str(dest),
+                        **({"composition": composition} if composition is not None else {}),
                     },
                 )
                 studio.jobs.update(job, log=f"✓ Output completo do LLM salvo em {json_path}")
@@ -750,8 +767,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 studio.jobs.update(job, log=f"! Não foi possível salvar o output completo da revisão: {exc}")
 
             review_data = rev.to_dict()
+            if composition is not None:
+                review_data["composition"] = {
+                    k: v for k, v in composition.items() if k not in ("transcript", "progress_logs")
+                }
             if not is_conflict:
-                review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir)
+                review_data["training_examples_saved"] = _record_for_training(job, rev, base_dir, training_examples)
                 if studio.plan is not None:
                     studio.push_undo(studio.plan, "Revisão por IA")
                 studio.plan = rev.plan
@@ -770,7 +791,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 return {"review": review_data, "plan": _serialize_plan(studio), "conflict": False}
 
             try:
-                deferred = [asdict(ex) for ex in reviewed_transitions_from_result(rev, base_dir=base_dir)]
+                examples = (
+                    training_examples
+                    if training_examples is not None
+                    else reviewed_transitions_from_result(rev, base_dir=base_dir)
+                )
+                deferred = [asdict(ex) for ex in examples]
             except Exception as exc:
                 studio.jobs.update(job, log=f"! Não foi possível preparar os exemplos de treino: {exc}")
                 deferred = []
@@ -1155,10 +1181,19 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
     # --- Endpoints de Planejamento AutoMix & MixPlan ---
 
-    def _record_for_training(job: Job, rev: ReviewResult, base_dir: Path) -> int:
-        """Guarda as transições aprovadas da revisão para o treino. Uma falha aqui nunca derruba a revisão."""
+    def _record_for_training(
+        job: Job, rev: ReviewResult, base_dir: Path, examples: list[ReviewedTransition] | None = None,
+    ) -> int:
+        """Guarda as transições aprovadas da revisão para o treino. Uma falha aqui nunca derruba a revisão.
+
+        Com `examples`, grava esses (modo "Criar com IA") no lugar dos tirados da revisão.
+        """
         try:
-            saved = record_review_for_training(rev, studio.reviewed_dataset_path, base_dir=base_dir)
+            if examples is None:
+                saved = record_review_for_training(rev, studio.reviewed_dataset_path, base_dir=base_dir)
+            else:
+                append_reviewed_transitions(studio.reviewed_dataset_path, examples)
+                saved = examples
         except Exception as exc:
             studio.jobs.update(job, log=f"! Não foi possível guardar as transições revisadas para o treino: {exc}")
             return 0
@@ -1187,28 +1222,20 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 detail="Adicione pelo menos 2 músicas para criar um mix.",
             )
 
-        if req.auto_review and req.review_model:
+        uses_llm = req.auto_review or req.planner == "llm"
+        if uses_llm and req.review_model:
             try:
                 resolve_model_id(req.review_model)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if req.auto_review and req.review_api_key and req.review_api_key.strip() and req.save_review_api_key:
+        if uses_llm and req.review_api_key and req.review_api_key.strip() and req.save_review_api_key:
             save_gateway_key(req.review_api_key, studio_root=studio.studio_root)
 
-        def _run(job: Job) -> dict[str, Any]:
-            studio.jobs.update(
-                job,
-                progress=0.12,
-                message=f"Escolhendo a ordem das {len(selected)} músicas e montando as transições…",
-                log=(
-                    f"AutoMixPlanner iniciado: {len(selected)} faixas | "
-                    f"arco={req.energy_arc} | DDSP={req.ddsp_steps} passos"
-                ),
-            )
-            analyses = [r.analysis for r in selected]
-            ana_paths = {r.analysis.file: str(r.analysis_json) for r in selected if r.analysis_json}
+        analyses = [r.analysis for r in selected]
+        ana_paths = {r.analysis.file: str(r.analysis_json) for r in selected if r.analysis_json}
 
-            opts = PlanOptions(
+        def _plan_options() -> PlanOptions:
+            return PlanOptions(
                 energy_arc=req.energy_arc,  # type: ignore[arg-type]
                 mix_mode=req.mix_mode,  # type: ignore[arg-type]
                 creativity=req.creativity,  # type: ignore[arg-type]
@@ -1225,14 +1252,15 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 # Modelo embutido (sem treino manual): igual à regra até o usuário mostrar preferir outro estilo
                 style_model=studio.style_learner.ensure_fitted(_library_analyses()),
             )
-            plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths, should_cancel=job.should_cancel)
+
+        def _commit_new_plan(job: Job, plan: MixPlan, undo_label: str) -> int:
             default_yaml = studio.workspace_dir / "mix.yaml"
             # "Criar mix" troca o plano de propósito; a versão sobe e qualquer leitura antiga fica inválida
             with studio._lock:
                 raise_if_cancelled(job.should_cancel)
                 save_mixplan(plan, default_yaml)
                 if studio.plan is not None:
-                    studio.push_undo(studio.plan, "Novo mix gerado")
+                    studio.push_undo(studio.plan, undo_label)
                 studio.plan = plan
                 plan_version = studio.plan_version
                 studio.plan_path = default_yaml
@@ -1244,9 +1272,54 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 studio.clear_pending_review()
                 studio.save_project()
             studio.jobs.update(job, extra={"plan_created": True})
-
             for note in plan.notes:
                 studio.jobs.update(job, log=f"  • {note}")
+            return plan_version
+
+        def _review(job: Job, plan: MixPlan, *, allow_reorder: bool, **origin: Any) -> tuple[MixPlan, ReviewResult]:
+            analyses_map = {r.analysis.file: r.analysis for r in selected}
+            rev_step = [0]
+
+            def _rev_log(msg: str) -> None:
+                rev_step[0] += 1
+                frac = min(0.96, 0.60 + 0.04 * rev_step[0])
+                studio.jobs.update(job, progress=frac, message=review_step(msg), log=msg)
+
+            base_plan = copy.deepcopy(plan)
+            rev_res = review_mix_plan(
+                base_plan,
+                analyses_map,
+                options=ReviewOptions(
+                    model_id=req.review_model,
+                    api_key=req.review_api_key,
+                    max_turns=req.review_max_turns,
+                    ddsp_steps=req.ddsp_steps,
+                    allow_reorder=allow_reorder,
+                    allow_audio_audit=req.review_audio_audit,
+                    user_instructions=req.review_instructions,
+                    base_dir=studio.workspace_dir,
+                    studio_root=studio.studio_root,
+                    **origin,
+                ),
+                progress=_rev_log,
+                stem_cache_dir=studio.stem_cache_dir,
+                should_cancel=job.should_cancel,
+            )
+            return base_plan, rev_res
+
+        def _run(job: Job) -> dict[str, Any]:
+            studio.jobs.update(
+                job,
+                progress=0.12,
+                message=f"Escolhendo a ordem das {len(selected)} músicas e montando as transições…",
+                log=(
+                    f"AutoMixPlanner iniciado: {len(selected)} faixas | "
+                    f"arco={req.energy_arc} | DDSP={req.ddsp_steps} passos"
+                ),
+            )
+            opts = _plan_options()
+            plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths, should_cancel=job.should_cancel)
+            plan_version = _commit_new_plan(job, plan, "Novo mix gerado")
 
             review_dict: dict[str, Any] | None = None
             if req.auto_review:
@@ -1256,33 +1329,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     message="A IA está revisando o mix…",
                     log="Iniciando revisão automática LLM sobre o MixPlan gerado...",
                 )
-                analyses_map = {r.analysis.file: r.analysis for r in selected}
-                rev_step = [0]
-
-                def _rev_log(msg: str) -> None:
-                    rev_step[0] += 1
-                    frac = min(0.96, 0.60 + 0.04 * rev_step[0])
-                    studio.jobs.update(job, progress=frac, message=review_step(msg), log=msg)
-
-                base_plan = copy.deepcopy(plan)
-                rev_res = review_mix_plan(
-                    base_plan,
-                    analyses_map,
-                    options=ReviewOptions(
-                        model_id=req.review_model,
-                        api_key=req.review_api_key,
-                        max_turns=req.review_max_turns,
-                        ddsp_steps=req.ddsp_steps,
-                        allow_reorder=req.review_allow_reorder,
-                        allow_audio_audit=req.review_audio_audit,
-                        user_instructions=req.review_instructions,
-                        base_dir=studio.workspace_dir,
-                        studio_root=studio.studio_root,
-                    ),
-                    progress=_rev_log,
-                    stem_cache_dir=studio.stem_cache_dir,
-                    should_cancel=job.should_cancel,
-                )
+                base_plan, rev_res = _review(job, plan, allow_reorder=req.review_allow_reorder)
                 outcome = _finish_review(
                     job, rev_res, base_plan=base_plan, base_version=plan_version, base_dir=studio.workspace_dir,
                     lead="Mix pronto e revisado pela IA",
@@ -1301,7 +1348,102 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 )
             return {"plan": _serialize_plan(studio), "review": review_dict}
 
-        job = studio.jobs.submit("auto_plan", _run)
+        def _compose_examples(job: Job, rev: ReviewResult, opts: PlanOptions) -> list[ReviewedTransition]:
+            """Sinal fraco do modo IA: escolha final da IA × o que o AutoMix escolheria na mesma janela."""
+
+            def _engine_style(ea: TrackEntry, eb: TrackEntry, tr: TransitionSpec) -> tuple[str, bool] | None:
+                rec_a = studio.find_track_by_path(ea.file, studio.workspace_dir)
+                rec_b = studio.find_track_by_path(eb.file, studio.workspace_dir)
+                if rec_a is None or rec_b is None:
+                    return None
+                return engine_style_for_window(
+                    rec_a.analysis, rec_b.analysis, ea.cue_out, eb.cue_in, tr.beats, options=opts,
+                    shift_a=ea.pitch_shift_semitones, shift_b=eb.pitch_shift_semitones,
+                )
+
+            try:
+                return composed_transitions_for_training(
+                    rev, engine_style=_engine_style, base_dir=studio.workspace_dir,
+                )
+            except Exception as exc:
+                studio.jobs.update(job, log=f"! Não foi possível preparar os exemplos de treino da composição: {exc}")
+                return []
+
+        def _archive_composition(job: Job, details: dict[str, Any]) -> None:
+            try:
+                path = save_compose_failure_archive(details, studio.workspace_dir / "reviews")
+                studio.jobs.update(job, log=f"✓ Composição da IA salva em {path}")
+            except Exception as exc:
+                studio.jobs.update(job, log=f"! Não foi possível salvar a composição da IA: {exc}")
+
+        def _run_llm(job: Job) -> dict[str, Any]:
+            studio.jobs.update(
+                job,
+                progress=0.04,
+                message="Preparando as músicas para a IA…",
+                log=(
+                    f"Compositor IA iniciado: {len(selected)} faixas | arco={req.energy_arc} | "
+                    f"modo={req.mix_mode} | modelo={req.review_model or 'padrão'}"
+                ),
+                extra={"planner": "llm"},
+            )
+            opts = _plan_options()
+            comp_step = [0]
+
+            def _compose_log(msg: str) -> None:
+                comp_step[0] += 1
+                frac = min(0.42, 0.06 + 0.03 * comp_step[0])
+                studio.jobs.update(job, progress=frac, message=compose_step(msg), log=msg)
+
+            try:
+                comp = compose_mix_plan(
+                    analyses,
+                    options=ComposeOptions(
+                        model_id=req.review_model,
+                        api_key=req.review_api_key,
+                        max_turns=req.compose_max_turns,
+                        user_instructions=req.review_instructions,
+                        studio_root=studio.studio_root,
+                    ),
+                    plan_options=opts,
+                    progress=_compose_log,
+                    should_cancel=job.should_cancel,
+                    analysis_paths=ana_paths,
+                )
+            except ComposeFailed as exc:
+                details = getattr(exc, "details", None)
+                if isinstance(details, dict):
+                    _archive_composition(job, details)
+                raise
+
+            plan = comp.plan
+            plan_version = _commit_new_plan(job, plan, "Novo mix criado pela IA")
+            composition = comp.to_dict(include_transcript=True)
+            studio.jobs.update(
+                job,
+                progress=0.58,
+                message="A IA está ajustando o mix…",
+                log="Iniciando o ajuste final (revisão LLM) do mix composto pela IA...",
+            )
+            try:
+                # Sem reordenar: `reorder_setlist` refaria os pares pela regra e manteria os cues antigos
+                base_plan, rev_res = _review(
+                    job, plan, allow_reorder=False, plan_origin="llm", composer_summary=comp.summary,
+                )
+            except Exception:
+                _archive_composition(job, composition)
+                raise
+            outcome = _finish_review(
+                job, rev_res, base_plan=base_plan, base_version=plan_version, base_dir=studio.workspace_dir,
+                lead="Mix criado e ajustado pela IA",
+                training_examples=_compose_examples(job, rev_res, opts),
+                composition=composition,
+            )
+            if outcome["conflict"]:
+                return outcome
+            return {"plan": _serialize_plan(studio), "review": outcome["review"], "composition": comp.to_dict()}
+
+        job = studio.jobs.submit("auto_plan", _run_llm if req.planner == "llm" else _run)
         return {"job_id": job.id}
 
     def _collect_plan_analyses_from_studio() -> dict[str, Any]:

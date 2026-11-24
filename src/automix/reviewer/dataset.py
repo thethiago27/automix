@@ -14,10 +14,11 @@ quando a IA fez a troca e qual deles, se algum, tem no prompt do revisor exatame
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ..domain import MusicalKey, harmonic_compatibility
+from ..domain import MusicalKey, TrackEntry, TransitionSpec, harmonic_compatibility
 from ..ml import ReviewedTransition, append_reviewed_transitions
 from .audit import _resolve_path
 from .models import ReviewChange, ReviewResult, style_flag_for
@@ -138,6 +139,87 @@ def reviewed_transitions_from_result(
             audit_flags=flags,
             style_flag=style_flag,
             flags_recorded=True,
+        ))
+    return out
+
+
+# (estilo que o AutoMix escolheria na janela, veio do modelo embutido) para uma transição do plano final;
+# None quando faltam as análises das faixas.
+EngineStyleFn = Callable[[TrackEntry, TrackEntry, TransitionSpec], "tuple[str, bool] | None"]
+
+
+def composed_transitions_for_training(
+    result: ReviewResult,
+    *,
+    engine_style: EngineStyleFn,
+    base_dir: Path | None = None,
+    min_transition_score: float = DEFAULT_MIN_TRANSITION_SCORE,
+) -> list[ReviewedTransition]:
+    """Exemplos de um mix composto pela IA ("Criar com IA") e depois ajustado pela revisão (`result`).
+
+    Um registro por transição FINAL que terminou com nota mínima e não piorou no ajuste. O rótulo é o estilo
+    final; `original_style` é o que o AutoMix escolheria na mesma janela final (regra completa + modelo
+    embutido), então só ensina o modelo onde a IA discordou dele. Se o ajuste trocou o estilo por uma bandeira
+    da auditoria, a troca fica marcada como forçada (fora do modelo, como nas revisões).
+    """
+    if result.initial_plan is None:
+        return []
+    before = {(t.from_id, t.to_id): t.score for t in result.audit_before.transitions}
+    after = {(t.from_id, t.to_id): t.score for t in result.audit_after.transitions}
+    composed = {(t.from_id, t.to_id): t for t in result.initial_plan.transitions}
+    tracks = {t.id: t for t in result.plan.tracks}
+    created_at = datetime.now(UTC).isoformat(timespec="seconds")
+
+    out: list[ReviewedTransition] = []
+    for tr in result.plan.transitions:
+        pair = (tr.from_id, tr.to_id)
+        score_after = after.get(pair)
+        score_before = before.get(pair)
+        if score_after is None or score_after < min_transition_score:
+            continue
+        if score_before is not None and score_after < score_before:
+            continue
+        ea, eb = tracks[tr.from_id], tracks[tr.to_id]
+        engine = engine_style(ea, eb, tr)
+        if engine is None:
+            continue
+        orig_style, from_model = engine
+        comp_tr = composed.get(pair)
+        if comp_tr is not None and comp_tr.style != tr.style:
+            flags, style_flag = _style_change_flags(result.changes, pair, tr.style)
+        else:
+            flags, style_flag = (), None
+
+        ka = MusicalKey.parse(ea.key).transpose(ea.pitch_shift_semitones)
+        kb = MusicalKey.parse(eb.key).transpose(eb.pitch_shift_semitones)
+        hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
+        out.append(ReviewedTransition(
+            file_a=str(_resolve_path(ea.file, base_dir)),
+            file_b=str(_resolve_path(eb.file, base_dir)),
+            analysis_a=str(_resolve_path(ea.analysis, base_dir)) if ea.analysis else None,
+            analysis_b=str(_resolve_path(eb.analysis, base_dir)) if eb.analysis else None,
+            cue_out_a=int(ea.cue_out),
+            cue_in_b=int(eb.cue_in),
+            beats=int(tr.beats),
+            bpm_a=float(ea.bpm),
+            bpm_b=float(eb.bpm),
+            camelot_score=round(float(hm.score), 4),
+            style=tr.style,
+            original_style=orig_style,
+            original_from_model=bool(from_model),
+            use_stems=bool(tr.use_stems),
+            stem_mode=str(tr.stem_mode),
+            tempo_ramp=str(tr.tempo_ramp),
+            score_before=score_before,
+            score_after=float(score_after),
+            review_score_before=float(result.score_before),
+            review_score_after=float(result.score_after),
+            model_id=result.model_id,
+            created_at=created_at,
+            audit_flags=flags,
+            style_flag=style_flag,
+            flags_recorded=True,
+            source="llm_compose",
         ))
     return out
 

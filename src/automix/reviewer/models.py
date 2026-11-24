@@ -342,6 +342,65 @@ class ReviewOptions:
     base_dir: Path | None = None
     turn_timeout: float = 120.0
     studio_root: Path | None = None
+    # "llm" = o mix foi composto pela IA ("Criar com IA"): a revisão preserva as escolhas criativas dela
+    plan_origin: Literal["engine", "llm"] = "engine"
+    composer_summary: str | None = None
+
+
+@dataclass
+class ComposeOptions:
+    """Configurações da composição de um mix pela IA ("Criar com IA") via Vercel AI Gateway."""
+
+    model_id: str | None = None
+    api_key: str | None = None
+    max_turns: int = 8  # provisório: o envio de todas as escolhas cabe em 3-4 turnos
+    user_instructions: str | None = None
+    language: str = "pt-BR"
+    turn_timeout: float = 120.0
+    studio_root: Path | None = None
+
+
+@dataclass
+class ComposeResult:
+    """Mix montado com as decisões da IA (ordem, janelas, durações e estilos), antes do ajuste final."""
+
+    plan: MixPlan
+    model_id: str
+    summary: str
+    highlights: list[str]
+    order: list[str]  # arquivos, na ordem do set
+    choices: list[dict[str, Any]]  # uma por transição decidida pela IA
+    engine_filled: list[dict[str, Any]]  # transições completadas pelo motor: índice e motivo
+    turns_used: int
+    usage: dict[str, int]
+    submissions: int
+    compose_id: str = field(default_factory=make_review_id)
+    created_at: float = field(default_factory=time.time)
+    duration_seconds: float = 0.0
+    user_instructions: str | None = None
+    transcript: list[dict[str, Any]] = field(default_factory=list)
+    progress_logs: list[str] = field(default_factory=list)
+
+    def to_dict(self, *, include_transcript: bool = False) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "compose_id": self.compose_id,
+            "created_at": self.created_at,
+            "duration_seconds": round(float(self.duration_seconds), 3),
+            "model_id": self.model_id,
+            "summary": self.summary,
+            "highlights": list(self.highlights),
+            "order": list(self.order),
+            "choices": list(self.choices),
+            "engine_filled": list(self.engine_filled),
+            "turns_used": self.turns_used,
+            "usage": dict(self.usage),
+            "submissions": self.submissions,
+            "user_instructions": self.user_instructions,
+        }
+        if include_transcript:
+            out["transcript"] = list(self.transcript)
+            out["progress_logs"] = list(self.progress_logs)
+        return out
 
 
 @dataclass

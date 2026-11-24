@@ -107,6 +107,8 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
     public var reviewAllowReorder: Bool
     public var reviewAudioAudit: Bool
     public var reviewMaxTurns: Int?
+    /// `.llm`: a IA monta o mix e a revisão faz o ajuste final (usa os campos `review*`).
+    public var planner: MixPlannerKind
 
     private enum CodingKeys: String, CodingKey {
         case trackIds = "track_ids"
@@ -130,6 +132,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         case reviewAllowReorder = "review_allow_reorder"
         case reviewAudioAudit = "review_audio_audit"
         case reviewMaxTurns = "review_max_turns"
+        case planner
     }
 
     public init(
@@ -153,7 +156,8 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         reviewInstructions: String? = nil,
         reviewAllowReorder: Bool = true,
         reviewAudioAudit: Bool = false,
-        reviewMaxTurns: Int? = nil
+        reviewMaxTurns: Int? = nil,
+        planner: MixPlannerKind = .engine
     ) {
         self.trackIds = trackIds
         self.energyArc = energyArc
@@ -176,6 +180,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         self.reviewAllowReorder = reviewAllowReorder
         self.reviewAudioAudit = reviewAudioAudit
         self.reviewMaxTurns = reviewMaxTurns
+        self.planner = planner
     }
 }
 

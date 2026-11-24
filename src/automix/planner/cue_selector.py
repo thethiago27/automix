@@ -354,18 +354,200 @@ def _classify_archetype(
     return "outro_x_intro", deliver_dist, False
 
 
-def select_cue_pair(
+_ARCH_WEIGHTS: dict[CreativityLevel, dict[str, float]] = {
+    "subtle": {
+        "outro_x_intro": 0.08,
+        "drop_outro_x_buildup_drop": 0.07,
+        "drop_x_intro_buildup": 0.05,
+        "drop_x_drop": 0.02,
+    },
+    "club": {
+        "drop_outro_x_buildup_drop": 0.14,
+        "drop_x_intro_buildup": 0.10,
+        "drop_x_drop": 0.09,
+        "outro_x_intro": 0.06,
+    },
+    "festival": {
+        "drop_outro_x_buildup_drop": 0.20,
+        "drop_x_drop": 0.17,
+        "drop_x_intro_buildup": 0.10,
+        "outro_x_intro": 0.03,
+    },
+}
+
+
+@dataclass(frozen=True)
+class _PairScoring:
+    """O que a nota de um par (cue_out de A, cue_in de B) precisa saber das duas faixas e da janela."""
+
+    n_beats: int
+    min_cue_in_a: int
+    drops_a: list[int]
+    drops_b: list[int]
+    ea_full: np.ndarray
+    eb_full: np.ndarray
+    target_span_a: float | None
+    mix_mode: MixMode
+    creativity: CreativityLevel
+
+
+def _target_span_a(
+    na: int, mix_mode: MixMode, sustain_floor: int | None, n_beats: int, min_cue_in_a: int,
+) -> float | None:
+    """Alvo de duração solo da faixa A dependendo do mix_mode (apenas para faixas longas)."""
+    target_span_a: float | None = None
+    if na >= 80:
+        if mix_mode == "festival":
+            target_span_a = 56.0
+        elif mix_mode == "quick_mix":
+            target_span_a = 72.0
+        elif mix_mode == "club":
+            target_span_a = max(80.0, na * 0.68)
+        if sustain_floor is not None and target_span_a is not None:
+            target_span_a = max(target_span_a, float(sustain_floor + n_beats - min_cue_in_a))
+    return target_span_a
+
+
+def _sustain_floor(
+    a: TrackAnalysis, drops_a: list[int], n_beats: int, min_cue_in_a: int, min_drop_sustain_until: int | None,
+) -> int | None:
+    """Condição de contorno de Turrell et al. (2025): se A recebeu/possui drop ativo, sustenta >= 32 batidas."""
+    na = len(a.profile)
+    sustain_floor = min_drop_sustain_until
+    if sustain_floor is None and na >= 80:
+        for d in drops_a:
+            if min_cue_in_a - 4 <= d <= min_cue_in_a + 32 and na >= d + 32 + n_beats + 4:
+                sustain_floor = d + 32
+                break
+    return sustain_floor
+
+
+def _score_pair(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    ctx: _PairScoring,
+    cue_out: int,
+    cue_in: int,
+    *,
+    prior_bonus: float,
+) -> CuePairDecision:
+    """Nota de um par: arquétipos de Kim (2024), TIV, ritmo forte/fraco, frase, entrega e sustentação de drop."""
+    n_beats = ctx.n_beats
+    creativity = ctx.creativity
+    nb = len(b.profile)
+    bpb_a = max(1, a.grid.beats_per_bar)
+    bpb_b = max(1, b.grid.beats_per_bar)
+
+    pa = a.profile.slice_beats(cue_out - n_beats, cue_out)
+    ea_win = float(np.mean(ctx.ea_full[max(0, cue_out - n_beats) : cue_out]))
+
+    pacing_bonus = 0.0
+    if ctx.target_span_a is not None:
+        span = float(cue_out - ctx.min_cue_in_a)
+        pacing_bonus = 0.12 * max(0.0, 1.0 - abs(span - ctx.target_span_a) / max(32.0, ctx.target_span_a))
+
+    a_phrase_dist = abs(cue_out - a.grid.snap_to_phrase(cue_out, phrase_bars=4))
+    a_bar_aligned = ((cue_out - a.grid.downbeat_phase) % bpb_a) == 0
+    # Frase musical real detectada pela Apple (não só múltiplos de 16 batidas); 0 sem esses dados
+    a_apple_phrase = 0.03 if (a.phrase_boundaries and _near_phrase(a, cue_out)) else 0.0
+
+    pb = b.profile.slice_beats(cue_in, cue_in + n_beats)
+    eb_win = float(np.mean(ctx.eb_full[cue_in : min(nb, cue_in + n_beats)]))
+
+    voc_ov = float(np.mean(pa.vocal_activity * pb.vocal_activity))
+    td = float(np.mean(tonnetz_distance(pa.chroma, pb.chroma)))
+    tiv_sim = float(np.mean(tiv_beatwise_similarity(pa.chroma, pb.chroma)))
+    rhythm_align = strong_weak_beat_alignment_score(a.profile, b.profile, cue_out, cue_in, n_beats)
+    e_jump = eb_win - ea_win
+
+    archetype, deliver_dist, enters_drop_b = _classify_archetype(
+        a, b, cue_out, cue_in, n_beats, ctx.drops_a, ctx.drops_b,
+    )
+
+    # Bônus de alinhamento à frase de 4/8 compassos + entrega exata no drop de B
+    b_phrase_dist = abs(cue_in - b.grid.snap_to_phrase(cue_in, phrase_bars=4))
+    b_bar_aligned = ((cue_in - b.grid.downbeat_phase) % bpb_b) == 0
+    phrase_bonus = (0.04 if a_phrase_dist <= 1 else (0.02 if a_bar_aligned else 0.0)) + (
+        0.04 if (b_phrase_dist <= 1 or deliver_dist <= 1) else (0.02 if b_bar_aligned else 0.0)
+    )
+    if a_apple_phrase or b.phrase_boundaries:
+        phrase_bonus += a_apple_phrase + (0.03 if (b.phrase_boundaries and _near_phrase(b, cue_in)) else 0.0)
+    # Baixo dos dois decks juntos NÃO entra na nota: testado em 2026-11-23, uma penalidade de 0,08
+    # empurrava a saída de A para buildups/breakdowns sem baixo e o DDSP piorava (Guess -> Bizarre:
+    # +86% -> -245%). O grave duplo é papel do bass swap/DDSP; `bass_overlap` fica como métrica.
+
+    drop_delivery_bonus = 0.0
+    if deliver_dist == 0:
+        drop_delivery_bonus = 0.22 if creativity != "subtle" else 0.10
+    elif deliver_dist == 1:
+        drop_delivery_bonus = 0.18 if creativity != "subtle" else 0.08
+    elif deliver_dist <= 2:
+        drop_delivery_bonus = 0.08
+
+    # Turrell et al. (2025): penaliza entrada em drop que não permita >= 32 batidas de permanência;
+    # em faixas curtas (< 80 batidas), evita cue_in tardio demais que comprima o trecho solo futuro
+    sustain_penalty = 0.0
+    if nb >= 80 and enters_drop_b:
+        if not _drop_delivery_fits(nb, drop_delivery_beat(cue_in, n_beats), n_beats):
+            sustain_penalty = 0.42
+    elif nb >= 36 and nb < 80 and (nb - cue_in) < (n_beats + 24):
+        sustain_penalty = 0.28
+
+    # NÃO penaliza lift positivo de energia em drops; apenas colapso brusco não intencional
+    if e_jump >= 0.0:
+        energy_term = (
+            0.11 * min(0.6, e_jump)
+            if archetype in ("drop_outro_x_buildup_drop", "drop_x_drop")
+            else 0.04 * min(0.5, e_jump)
+        )
+    else:
+        thresh = -0.35 if archetype == "drop_x_intro_buildup" else -0.14
+        excess_drop = max(0.0, -(e_jump - thresh))
+        energy_term = -0.18 * min(1.0, excess_drop)
+
+    arch_bonus = _ARCH_WEIGHTS[creativity].get(archetype, 0.06)
+    energy_bonus = 0.08 * eb_win if ctx.mix_mode in ("quick_mix", "festival") else 0.0
+
+    score = (
+        1.0
+        - 0.34 * voc_ov
+        - 0.18 * td
+        + 0.22 * tiv_sim
+        + 0.12 * rhythm_align
+        + energy_term
+        + phrase_bonus
+        + drop_delivery_bonus
+        + arch_bonus
+        + prior_bonus
+        + pacing_bonus
+        + energy_bonus
+        - sustain_penalty
+    )
+
+    return CuePairDecision(
+        cue_out_a=int(cue_out),
+        cue_in_b=int(cue_in),
+        transition_beats=int(n_beats),
+        vocal_overlap=voc_ov,
+        harmonic_clash=td,
+        energy_jump=e_jump,
+        score=score,
+        archetype=archetype,
+        tiv_similarity=tiv_sim,
+    )
+
+
+def _scored_cue_pairs(
     a: TrackAnalysis,
     b: TrackAnalysis,
     camelot_score: float,
-    min_cue_in_a: int = 0,
-    requested_beats: int | None = None,
-    mix_mode: MixMode = "club",
-    *,
-    creativity: CreativityLevel = "club",
-    min_drop_sustain_until: int | None = None,
-) -> CuePairDecision:
-    """Avalia os 4 arquétipos empíricos de Kim (2024), TIV, ritmo forte/fraco e sustentação de drop (Turrell 2025)."""
+    min_cue_in_a: int,
+    requested_beats: int | None,
+    mix_mode: MixMode,
+    creativity: CreativityLevel,
+    min_drop_sustain_until: int | None,
+) -> list[CuePairDecision]:
+    """Todos os pares candidatos com nota, na ordem de avaliação (saídas de A × entradas de B)."""
     n_beats = choose_transition_length(
         a, b, camelot_score, requested_beats=requested_beats, mix_mode=mix_mode, creativity=creativity,
     )
@@ -383,13 +565,7 @@ def select_cue_pair(
     drops_a = _track_drops(a)
     drops_b = _track_drops(b)
 
-    # Condição de contorno de Turrell et al. (2025): se A recebeu/possui drop ativo, sustenta >= 32 batidas
-    sustain_floor = min_drop_sustain_until
-    if sustain_floor is None and na >= 80:
-        for d in drops_a:
-            if min_cue_in_a - 4 <= d <= min_cue_in_a + 32 and na >= d + 32 + n_beats + 4:
-                sustain_floor = d + 32
-                break
+    sustain_floor = _sustain_floor(a, drops_a, n_beats, min_cue_in_a, min_drop_sustain_until)
     if sustain_floor is not None and na >= sustain_floor + n_beats:
         sustained_out = [c for c in out_cands if c - n_beats >= sustain_floor]
         if sustained_out:
@@ -415,152 +591,110 @@ def select_cue_pair(
     if roomy:
         in_cands = roomy
 
-    best: CuePairDecision | None = None
-    ea_full = a.profile.energy_normalized()
-    eb_full = b.profile.energy_normalized()
-    bpb_a = max(1, a.grid.beats_per_bar)
-    bpb_b = max(1, b.grid.beats_per_bar)
-
-    # Alvo de duração solo da faixa A dependendo do mix_mode (apenas para faixas longas)
-    target_span_a: float | None = None
-    if na >= 80:
-        if mix_mode == "festival":
-            target_span_a = 56.0
-        elif mix_mode == "quick_mix":
-            target_span_a = 72.0
-        elif mix_mode == "club":
-            target_span_a = max(80.0, na * 0.68)
-        if sustain_floor is not None and target_span_a is not None:
-            target_span_a = max(target_span_a, float(sustain_floor + n_beats - min_cue_in_a))
-
-    arch_weights: dict[CreativityLevel, dict[str, float]] = {
-        "subtle": {
-            "outro_x_intro": 0.08,
-            "drop_outro_x_buildup_drop": 0.07,
-            "drop_x_intro_buildup": 0.05,
-            "drop_x_drop": 0.02,
-        },
-        "club": {
-            "drop_outro_x_buildup_drop": 0.14,
-            "drop_x_intro_buildup": 0.10,
-            "drop_x_drop": 0.09,
-            "outro_x_intro": 0.06,
-        },
-        "festival": {
-            "drop_outro_x_buildup_drop": 0.20,
-            "drop_x_drop": 0.17,
-            "drop_x_intro_buildup": 0.10,
-            "outro_x_intro": 0.03,
-        },
-    }
-
+    ctx = _PairScoring(
+        n_beats=n_beats,
+        min_cue_in_a=min_cue_in_a,
+        drops_a=drops_a,
+        drops_b=drops_b,
+        ea_full=a.profile.energy_normalized(),
+        eb_full=b.profile.energy_normalized(),
+        target_span_a=_target_span_a(na, mix_mode, sustain_floor, n_beats, min_cue_in_a),
+        mix_mode=mix_mode,
+        creativity=creativity,
+    )
+    out: list[CuePairDecision] = []
     for idx_a, cue_out in enumerate(out_cands):
-        pa = a.profile.slice_beats(cue_out - n_beats, cue_out)
-        ea_win = float(np.mean(ea_full[max(0, cue_out - n_beats) : cue_out]))
-
-        pacing_bonus = 0.0
-        if target_span_a is not None:
-            span = float(cue_out - min_cue_in_a)
-            pacing_bonus = 0.12 * max(0.0, 1.0 - abs(span - target_span_a) / max(32.0, target_span_a))
-
-        a_phrase_dist = abs(cue_out - a.grid.snap_to_phrase(cue_out, phrase_bars=4))
-        a_bar_aligned = ((cue_out - a.grid.downbeat_phase) % bpb_a) == 0
-        # Frase musical real detectada pela Apple (não só múltiplos de 16 batidas); 0 sem esses dados
-        a_apple_phrase = 0.03 if (a.phrase_boundaries and _near_phrase(a, cue_out)) else 0.0
-
         for idx_b, cue_in in enumerate(in_cands):
-            pb = b.profile.slice_beats(cue_in, cue_in + n_beats)
-            eb_win = float(np.mean(eb_full[cue_in : min(nb, cue_in + n_beats)]))
-
-            voc_ov = float(np.mean(pa.vocal_activity * pb.vocal_activity))
-            td = float(np.mean(tonnetz_distance(pa.chroma, pb.chroma)))
-            tiv_sim = float(np.mean(tiv_beatwise_similarity(pa.chroma, pb.chroma)))
-            rhythm_align = strong_weak_beat_alignment_score(a.profile, b.profile, cue_out, cue_in, n_beats)
-            e_jump = eb_win - ea_win
-
-            archetype, deliver_dist, enters_drop_b = _classify_archetype(
-                a, b, cue_out, cue_in, n_beats, drops_a, drops_b,
-            )
-
-            # Bônus de alinhamento à frase de 4/8 compassos + entrega exata no drop de B
-            b_phrase_dist = abs(cue_in - b.grid.snap_to_phrase(cue_in, phrase_bars=4))
-            b_bar_aligned = ((cue_in - b.grid.downbeat_phase) % bpb_b) == 0
-            phrase_bonus = (0.04 if a_phrase_dist <= 1 else (0.02 if a_bar_aligned else 0.0)) + (
-                0.04 if (b_phrase_dist <= 1 or deliver_dist <= 1) else (0.02 if b_bar_aligned else 0.0)
-            )
-            if a_apple_phrase or b.phrase_boundaries:
-                phrase_bonus += a_apple_phrase + (0.03 if (b.phrase_boundaries and _near_phrase(b, cue_in)) else 0.0)
-            # Baixo dos dois decks juntos NÃO entra na nota: testado em 2026-11-23, uma penalidade de 0,08
-            # empurrava a saída de A para buildups/breakdowns sem baixo e o DDSP piorava (Guess -> Bizarre:
-            # +86% -> -245%). O grave duplo é papel do bass swap/DDSP; `bass_overlap` fica como métrica.
-
-            drop_delivery_bonus = 0.0
-            if deliver_dist == 0:
-                drop_delivery_bonus = 0.22 if creativity != "subtle" else 0.10
-            elif deliver_dist == 1:
-                drop_delivery_bonus = 0.18 if creativity != "subtle" else 0.08
-            elif deliver_dist <= 2:
-                drop_delivery_bonus = 0.08
-
-            # Turrell et al. (2025): penaliza entrada em drop que não permita >= 32 batidas de permanência;
-            # em faixas curtas (< 80 batidas), evita cue_in tardio demais que comprima o trecho solo futuro
-            sustain_penalty = 0.0
-            if nb >= 80 and enters_drop_b:
-                if not _drop_delivery_fits(nb, drop_delivery_beat(cue_in, n_beats), n_beats):
-                    sustain_penalty = 0.42
-            elif nb >= 36 and nb < 80 and (nb - cue_in) < (n_beats + 24):
-                sustain_penalty = 0.28
-
-            # NÃO penaliza lift positivo de energia em drops; apenas colapso brusco não intencional
-            if e_jump >= 0.0:
-                energy_term = (
-                    0.11 * min(0.6, e_jump)
-                    if archetype in ("drop_outro_x_buildup_drop", "drop_x_drop")
-                    else 0.04 * min(0.5, e_jump)
-                )
-            else:
-                thresh = -0.35 if archetype == "drop_x_intro_buildup" else -0.14
-                excess_drop = max(0.0, -(e_jump - thresh))
-                energy_term = -0.18 * min(1.0, excess_drop)
-
-            arch_bonus = arch_weights[creativity].get(archetype, 0.06)
             prior_bonus = 0.05 * (1.0 - idx_a / max(1, len(out_cands))) + 0.05 * (
                 1.0 - idx_b / max(1, len(in_cands))
             )
-            energy_bonus = 0.08 * eb_win if mix_mode in ("quick_mix", "festival") else 0.0
+            out.append(_score_pair(a, b, ctx, cue_out, cue_in, prior_bonus=prior_bonus))
+    return out
 
-            score = (
-                1.0
-                - 0.34 * voc_ov
-                - 0.18 * td
-                + 0.22 * tiv_sim
-                + 0.12 * rhythm_align
-                + energy_term
-                + phrase_bonus
-                + drop_delivery_bonus
-                + arch_bonus
-                + prior_bonus
-                + pacing_bonus
-                + energy_bonus
-                - sustain_penalty
-            )
 
-            cand = CuePairDecision(
-                cue_out_a=int(cue_out),
-                cue_in_b=int(cue_in),
-                transition_beats=int(n_beats),
-                vocal_overlap=voc_ov,
-                harmonic_clash=td,
-                energy_jump=e_jump,
-                score=score,
-                archetype=archetype,
-                tiv_similarity=tiv_sim,
-            )
-            if best is None or cand.score > best.score:
-                best = cand
+def select_cue_pair(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    camelot_score: float,
+    min_cue_in_a: int = 0,
+    requested_beats: int | None = None,
+    mix_mode: MixMode = "club",
+    *,
+    creativity: CreativityLevel = "club",
+    min_drop_sustain_until: int | None = None,
+) -> CuePairDecision:
+    """Avalia os 4 arquétipos empíricos de Kim (2024), TIV, ritmo forte/fraco e sustentação de drop (Turrell 2025)."""
+    scored = _scored_cue_pairs(
+        a, b, camelot_score, min_cue_in_a, requested_beats, mix_mode, creativity, min_drop_sustain_until,
+    )
+    return scored[_best_index(scored)]
 
-    assert best is not None
+
+def _best_index(scored: list[CuePairDecision]) -> int:
+    """Índice do par de maior nota; no empate, o primeiro avaliado (sempre há ao menos um candidato)."""
+    best = 0
+    for k, cand in enumerate(scored):
+        if cand.score > scored[best].score:
+            best = k
     return best
+
+
+def rank_cue_pairs(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    camelot_score: float,
+    min_cue_in_a: int = 0,
+    requested_beats: int | None = None,
+    mix_mode: MixMode = "club",
+    *,
+    creativity: CreativityLevel = "club",
+    min_drop_sustain_until: int | None = None,
+) -> list[CuePairDecision]:
+    """Os mesmos pares de `select_cue_pair`, da maior nota para a menor (empate: a ordem de avaliação).
+
+    O primeiro é exatamente a escolha de `select_cue_pair`. Usado para mostrar alternativas à IA.
+    """
+    scored = _scored_cue_pairs(
+        a, b, camelot_score, min_cue_in_a, requested_beats, mix_mode, creativity, min_drop_sustain_until,
+    )
+    best = _best_index(scored)
+    rest = sorted(
+        (c for k, c in enumerate(scored) if k != best),
+        key=lambda c: -(c.score if c.score == c.score else float("-inf")),  # NaN (janela vazia) vai para o fim
+    )
+    return [scored[best], *rest]
+
+
+def evaluate_cue_pair(
+    a: TrackAnalysis,
+    b: TrackAnalysis,
+    cue_out_a: int,
+    cue_in_b: int,
+    n_beats: int,
+    *,
+    mix_mode: MixMode = "club",
+    creativity: CreativityLevel = "club",
+    min_cue_in_a: int = 0,
+    min_drop_sustain_until: int | None = None,
+) -> CuePairDecision:
+    """Mede um par exato (escolhido fora do seletor, ex.: pela IA) com as mesmas medidas de `select_cue_pair`.
+
+    A nota não inclui o bônus de posição na lista de candidatos (não há lista aqui).
+    """
+    drops_a = _track_drops(a)
+    sustain_floor = _sustain_floor(a, drops_a, n_beats, min_cue_in_a, min_drop_sustain_until)
+    ctx = _PairScoring(
+        n_beats=int(n_beats),
+        min_cue_in_a=min_cue_in_a,
+        drops_a=drops_a,
+        drops_b=_track_drops(b),
+        ea_full=a.profile.energy_normalized(),
+        eb_full=b.profile.energy_normalized(),
+        target_span_a=_target_span_a(len(a.profile), mix_mode, sustain_floor, int(n_beats), min_cue_in_a),
+        mix_mode=mix_mode,
+        creativity=creativity,
+    )
+    return _score_pair(a, b, ctx, int(cue_out_a), int(cue_in_b), prior_bonus=0.0)
 
 
 def select_internal_cuts(

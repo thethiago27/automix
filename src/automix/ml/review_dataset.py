@@ -23,7 +23,9 @@ from ..domain import TRANSITION_STYLES, TrackAnalysis, TransitionStyle, harmonic
 from ..io import find_sidecar_analysis, load_analysis
 
 # v2: `audit_flags`, `style_flag` e `flags_recorded` (linhas v1 continuam válidas, com origem desconhecida)
-DATASET_VERSION = 2
+# v3: `source` ("review" = revisão por IA; "llm_compose" = mix composto pela IA, comparado com o estilo que o
+# AutoMix escolheria na mesma janela). Linhas v1/v2 são revisões.
+DATASET_VERSION = 3
 
 LabelOrigin = Literal["unchanged", "forced", "free", "unknown"]
 ListeningWinner = Literal["rule", "net", "tie", "neither"]
@@ -71,6 +73,9 @@ class ReviewedTransition:
     style_flag: str | None = None
     # False nas linhas gravadas antes de o registro das bandeiras existir (origem desconhecida)
     flags_recorded: bool = False
+    # "review": a IA revisou um mix (`original_style` = estilo antes da revisão). "llm_compose": a IA compôs o
+    # mix (`original_style` = o que o AutoMix escolheria nesta janela: regra + modelo embutido).
+    source: str = "review"
 
     @property
     def style_changed(self) -> bool:

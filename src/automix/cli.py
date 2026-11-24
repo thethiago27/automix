@@ -2,7 +2,8 @@
 
 Comandos:
 - `automix analyze <faixas_ou_pasta>`: analisa BPM, Camelot, LUFS, drop, seções e salva `.analysis.json`
-- `automix auto <faixas_ou_pasta>`: analisa, sequencia, otimiza com ML/DDSP (com `--review` opcional) e gera `mix.yaml`
+- `automix auto <faixas_ou_pasta>`: analisa, sequencia, otimiza com ML/DDSP (com `--review` opcional) e gera `mix.yaml`;
+  com `--planner llm`, a IA escolhe a ordem, os pontos e os estilos e o motor executa
 - `automix review <mix.yaml>`: revisa automaticamente o mix.yaml com LLM via Vercel AI Gateway e corrige problemas
 - `automix render <mix.yaml>`: renderiza o set completo masterizado (WAV/FLAC/MP3)
 - `automix preview <mix.yaml>`: gera áudio só das transições + painel espectral PNG
@@ -23,16 +24,22 @@ from .analysis import ANALYSIS_BACKENDS, analyze_track, load_audio
 from .domain import CREATIVITY_LEVELS, EFFECT_KINDS, MIX_MODES, EffectSpec
 from .dsp import apply_track_effects, normalize_loudness, true_peak_limiter
 from .io import load_mixplan, save_analysis, save_mixplan, sidecar_analysis_path
-from .ml import load_reviewed_transitions, train_policy_net
+from .ml import append_reviewed_transitions, load_reviewed_transitions, train_policy_net
 from .planner import AutoMixPlanner, PlanOptions
+from .planner.auto import engine_style_for_window
 from .render import analyze_or_load, render_mix, render_preview, save_audio
 from .reviewer import (
     DEFAULT_REVIEW_MODEL,
+    ComposeFailed,
+    ComposeOptions,
     ReviewOptions,
     audit_mix_plan,
+    compose_mix_plan,
+    composed_transitions_for_training,
     load_plan_analyses,
     record_review_for_training,
     review_mix_plan,
+    save_compose_failure_archive,
     save_gateway_key,
     save_review_archive,
 )
@@ -103,7 +110,11 @@ def cmd_auto(args: argparse.Namespace) -> int:
         analyses.append(ana)
         ana_paths[ana.file] = str(jpath)
 
-    print("Planejando setlist e otimizando transições (ML/DDSP)...")
+    use_llm = args.planner == "llm"
+    if (args.review or use_llm) and args.save_review_api_key and args.review_api_key and args.review_api_key.strip():
+        saved_key_path = save_gateway_key(args.review_api_key)
+        print(f"Chave AI Gateway salva em: {saved_key_path}")
+
     opts = PlanOptions(
         energy_arc=args.arc,
         mix_mode=args.mix_mode,
@@ -119,35 +130,69 @@ def cmd_auto(args: argparse.Namespace) -> int:
         model_path=args.model,
         base_dir=out_yaml.parent.resolve(),
     )
-    plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths)
+    composition: dict | None = None
+    composer_summary: str | None = None
+    if use_llm:
+        print("A IA está montando o mix (ordem, pontos de entrada/saída e estilos) via Vercel AI Gateway...")
+        try:
+            comp = compose_mix_plan(
+                analyses,
+                options=ComposeOptions(
+                    model_id=args.review_model,
+                    api_key=args.review_api_key,
+                    max_turns=args.compose_max_turns,
+                    user_instructions=args.review_instructions,
+                ),
+                plan_options=opts,
+                progress=print,
+                analysis_paths=ana_paths,
+            )
+        except ComposeFailed as exc:
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict):
+                saved = save_compose_failure_archive(details, out_yaml.parent.resolve() / "reviews")
+                print(f"Composição da IA salva em: {saved}", file=sys.stderr)
+            raise
+        plan = comp.plan
+        composition = comp.to_dict(include_transcript=True)
+        composer_summary = comp.summary
+    else:
+        print("Planejando setlist e otimizando transições (ML/DDSP)...")
+        plan = AutoMixPlanner(opts).plan(analyses, analysis_paths=ana_paths)
     save_mixplan(plan, out_yaml)
     print(f"Roteiro salvo em: {out_yaml}")
     for note in plan.notes:
         print(f"  • {note}")
 
-    if args.review:
-        print("\nIniciando revisão automática com LLM via Vercel AI Gateway...")
-        if args.save_review_api_key and args.review_api_key and args.review_api_key.strip():
-            saved_key_path = save_gateway_key(args.review_api_key)
-            print(f"Chave AI Gateway salva em: {saved_key_path}")
+    if args.review or use_llm:
+        if use_llm:
+            print("\nAjuste final do mix composto pela IA (revisão LLM, sem reordenar)...")
+        else:
+            print("\nIniciando revisão automática com LLM via Vercel AI Gateway...")
         analyses_by_file = {a.file: a for a in analyses}
         rev_opts = ReviewOptions(
             model_id=args.review_model,
             api_key=args.review_api_key,
             max_turns=args.review_max_turns,
             ddsp_steps=args.ddsp_steps,
-            allow_reorder=not args.no_review_reorder,
+            # O mix da IA não é reordenado: `reorder_setlist` refaria os pares pela regra
+            allow_reorder=not args.no_review_reorder and not use_llm,
             allow_audio_audit=args.review_audio_audit,
             include_diagnostic_image=args.review_diagnostic_image,
             user_instructions=args.review_instructions,
             base_dir=out_yaml.parent.resolve(),
+            plan_origin="llm" if use_llm else "engine",
+            composer_summary=composer_summary,
         )
         rev = review_mix_plan(plan, analyses_by_file, options=rev_opts, progress=print)
         plan = rev.plan
         reviews_dir = out_yaml.parent.resolve() / "reviews"
         try:
             json_out, md_out = save_review_archive(
-                rev, reviews_dir, extra_meta={"plan_path": str(out_yaml.resolve())},
+                rev, reviews_dir, extra_meta={
+                    "plan_path": str(out_yaml.resolve()),
+                    **({"composition": composition} if composition is not None else {}),
+                },
             )
         except Exception as exc:
             json_out, md_out = None, None
@@ -157,7 +202,10 @@ def cmd_auto(args: argparse.Namespace) -> int:
         if json_out and md_out:
             print(f"Output completo do LLM salvo em: {json_out} (Markdown: {md_out})")
         print(f"Roteiro revisado salvo em: {out_yaml}")
-        _save_training_examples(rev, args.training_data, out_yaml.parent.resolve())
+        if use_llm:
+            _save_compose_training_examples(rev, args.training_data, out_yaml.parent.resolve(), analyses, opts)
+        else:
+            _save_training_examples(rev, args.training_data, out_yaml.parent.resolve())
 
     if args.render:
         out_audio = Path(args.render) if isinstance(args.render, str) else out_yaml.with_suffix(".wav")
@@ -206,6 +254,27 @@ def _save_training_examples(rev, dataset: str | None, base_dir: Path) -> None:
         return
     saved = record_review_for_training(rev, dataset, base_dir=base_dir)
     print(f"{len(saved)} transição(ões) aprovada(s) guardada(s) para treinar o modelo em: {dataset}")
+
+
+def _save_compose_training_examples(rev, dataset: str | None, base_dir: Path, analyses, opts: PlanOptions) -> None:
+    """Modo `--planner llm`: a escolha final da IA × o que o motor escolheria na mesma janela."""
+    if not dataset:
+        return
+    by_path = {str(Path(a.file).resolve()): a for a in analyses}
+
+    def _engine_style(ea, eb, tr):
+        a = by_path.get(str((base_dir / ea.file).resolve()))
+        b = by_path.get(str((base_dir / eb.file).resolve()))
+        if a is None or b is None:
+            return None
+        return engine_style_for_window(
+            a, b, ea.cue_out, eb.cue_in, tr.beats, options=opts,
+            shift_a=ea.pitch_shift_semitones, shift_b=eb.pitch_shift_semitones,
+        )
+
+    saved = composed_transitions_for_training(rev, engine_style=_engine_style, base_dir=base_dir)
+    append_reviewed_transitions(dataset, saved)
+    print(f"{len(saved)} transição(ões) do mix da IA guardada(s) para o modelo aprender em: {dataset}")
 
 
 def cmd_review(args: argparse.Namespace) -> int:
@@ -524,6 +593,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="desativa beat_this (com --analysis-backend auto, pula beat_this mantendo compatibilidade)",
     )
     au.add_argument("--reanalyze", action="store_true", help="ignora .analysis.json em cache")
+    au.add_argument(
+        "--planner",
+        default="engine",
+        choices=["engine", "llm"],
+        help=(
+            "quem monta o mix: engine (motor AutoMix, padrão) ou llm (a IA escolhe ordem, pontos, durações e "
+            "estilos via Vercel AI Gateway, o motor executa e a revisão faz o ajuste final; usa --review-*)"
+        ),
+    )
+    au.add_argument("--compose-max-turns", type=int, default=8,
+                    help="máximo de turnos da IA para compor o mix com --planner llm")
     au.add_argument("--review", action="store_true",
                     help="executa revisão e correção automática com LLM via Vercel AI Gateway antes de renderizar")
     au.add_argument("--review-model", default=None,

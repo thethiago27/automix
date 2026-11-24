@@ -31,6 +31,9 @@ public struct CreateMixSheetView: View {
     @State private var showAdvanced: Bool = false
     @State private var showTrackSelection: Bool = false
 
+    /// Quem monta o mix. Lembrado entre aberturas da folha (conveniência local, não vai para o projeto).
+    @AppStorage("studio.createMix.planner") private var planner: MixPlannerKind = .engine
+
     public init(store: StudioStore) {
         self.store = store
     }
@@ -43,8 +46,13 @@ public struct CreateMixSheetView: View {
         store.tracks.filter { !excludedTrackIds.contains($0.trackId) }.map(\.trackId)
     }
 
+    /// A IA entra no trabalho: montando o mix (modo IA) ou revisando o mix do motor.
+    private var needsAI: Bool {
+        planner == .llm || autoReview
+    }
+
     private var reviewReady: Bool {
-        !autoReview || (llmHealth?.configured == true) || !reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !needsAI || (llmHealth?.configured == true) || !reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var canSubmit: Bool {
@@ -59,7 +67,11 @@ public struct CreateMixSheetView: View {
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(Color.studioFG)
 
-                Text("Escolhe a sequência harmônica, pontos de entrada/saída e otimiza cada transição via DDSP.")
+                Text(
+                    planner == .llm
+                        ? "A IA monta o set: a ordem, onde cada música entra e sai e o estilo de cada transição. O motor executa e ajusta o áudio."
+                        : "Escolhe a sequência harmônica, pontos de entrada/saída e otimiza cada transição via DDSP."
+                )
                     .font(.subheadline)
                     .foregroundStyle(Color.studioMuted)
             }
@@ -72,6 +84,7 @@ public struct CreateMixSheetView: View {
 
             // Formulário agrupado nativo
             Form {
+                plannerSection
                 energyArcSection
                 mixModeSection
                 creativitySection
@@ -91,7 +104,12 @@ public struct CreateMixSheetView: View {
                         .font(.callout)
                         .foregroundStyle(Color.studioWarn)
                 } else if !reviewReady {
-                    Label("Informe a chave da IA para revisar automaticamente.", systemImage: "key.fill")
+                    Label(
+                        planner == .llm
+                            ? "Informe a chave da IA para criar o mix com IA."
+                            : "Informe a chave da IA para revisar automaticamente.",
+                        systemImage: "key.fill"
+                    )
                         .font(.callout)
                         .foregroundStyle(Color.studioWarn)
                 } else if store.plan != nil {
@@ -114,8 +132,9 @@ public struct CreateMixSheetView: View {
                     let isSubset = selectedTrackIds.count < store.tracks.count
                     let noun = selectedTrackIds.count == 1 ? "música" : "músicas"
                     let countText = isSubset ? "\(selectedTrackIds.count) de \(store.tracks.count) músicas" : "\(selectedTrackIds.count) \(noun)"
+                    let action = store.plan == nil ? "Criar Mix" : "Refazer Mix"
                     Label(
-                        store.plan == nil ? "Criar Mix (\(countText))" : "Refazer Mix (\(countText))",
+                        planner == .llm ? "\(action) com IA (\(countText))" : "\(action) (\(countText))",
                         systemImage: "sparkles"
                     )
                 }
@@ -138,6 +157,31 @@ public struct CreateMixSheetView: View {
     }
 
     // MARK: - Seções
+
+    private var plannerSection: some View {
+        Section("Quem monta o mix") {
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("Quem monta o mix", selection: $planner) {
+                    Text("Motor AutoMix").tag(MixPlannerKind.engine)
+                    Text("IA").tag(MixPlannerKind.llm)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Text(
+                    planner == .llm
+                        ? "A IA escolhe a ordem, onde cada música entra e sai e o estilo de cada transição; o motor cuida do áudio. Precisa da chave da IA e leva alguns minutos."
+                        : "O motor escolhe a ordem, os pontos e os estilos. Rápido e sem internet."
+                )
+                .font(.caption)
+                .foregroundStyle(Color.studioMuted)
+            }
+
+            if planner == .llm {
+                aiSettings
+            }
+        }
+    }
 
     private var energyArcSection: some View {
         Section("Arco de Energia") {
@@ -293,8 +337,8 @@ public struct CreateMixSheetView: View {
     }
 
     private var reviewAndAdvancedSection: some View {
-        Section("Revisão com IA & Opções Avançadas") {
-            if llmHealth?.available == true {
+        Section(planner == .llm ? "Opções Avançadas" : "Revisão com IA & Opções Avançadas") {
+            if planner == .engine, llmHealth?.available == true {
                 Toggle(isOn: $autoReview) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Revisar com IA ao terminar")
@@ -312,55 +356,7 @@ public struct CreateMixSheetView: View {
                 .toggleStyle(.switch)
 
                 if autoReview {
-                    Picker("Modelo da revisão", selection: $reviewModel) {
-                        ForEach(llmHealth?.suggestedModels ?? []) { m in
-                            Text(m.label).tag(m.id)
-                        }
-                    }
-
-                    if let note = llmHealth?.suggestedModels.first(where: { $0.id == reviewModel })?.note {
-                        Text(note)
-                            .font(.caption)
-                            .foregroundStyle(Color.studioSubtle)
-                    }
-
-                    if llmHealth?.configured != true {
-                        let envVar = llmHealth?.envVar ?? "AI_GATEWAY_API_KEY"
-                        LabeledContent("Chave \(envVar)") {
-                            HStack(spacing: 8) {
-                                SecureField(
-                                    "Chave \(envVar)",
-                                    text: $reviewApiKey,
-                                    prompt: Text("vck_…")
-                                )
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                                .studioNumericFont(.callout)
-
-                                Button("Salvar") {
-                                    Task { await saveGatewayKey() }
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
-                            }
-                        }
-
-                        Toggle("Salvar chave no aplicativo", isOn: $saveReviewApiKey)
-                            .toggleStyle(.checkbox)
-
-                        if let keyError {
-                            Text(keyError)
-                                .font(.caption)
-                                .foregroundStyle(Color.studioBad)
-                        }
-                    }
-
-                    TextField(
-                        "Pedido opcional",
-                        text: $reviewInstructions,
-                        prompt: Text("Ex.: transições mais suaves, sem freio de vinil")
-                    )
-                    .textFieldStyle(.roundedBorder)
+                    aiSettings
                 }
             }
 
@@ -456,12 +452,84 @@ public struct CreateMixSheetView: View {
                 .toggleStyle(.switch)
 
                 if let learning = store.learning, !learning.isEmpty {
-                    Text("Os estilos seguem a regra fixa e o que o AutoMix já aprendeu com você.")
+                    Text(
+                        planner == .llm
+                            ? "A IA vê o estilo que o AutoMix escolheria em cada transição, com o que ele aprendeu com você."
+                            : "Os estilos seguem a regra fixa e o que o AutoMix já aprendeu com você."
+                    )
                         .font(.caption)
                         .foregroundStyle(Color.studioMuted)
                 }
             }
         }
+    }
+
+    /// Modelo, chave e pedido da IA: usados ao montar o mix com IA ou ao revisar o mix do motor.
+    @ViewBuilder
+    private var aiSettings: some View {
+        if planner == .llm, llmHealth?.configured == true {
+            Text(
+                llmHealth?.keySource == .saved
+                    ? "Chave da IA salva no aplicativo (\(llmHealth?.keyHint ?? "configurada"))."
+                    : "Chave da IA configurada."
+            )
+            .font(.caption)
+            .foregroundStyle(Color.studioMuted)
+        }
+
+        Picker(planner == .llm ? "Modelo da IA" : "Modelo da revisão", selection: $reviewModel) {
+            ForEach(llmHealth?.suggestedModels ?? []) { m in
+                Text(m.label).tag(m.id)
+            }
+        }
+
+        if let note = llmHealth?.suggestedModels.first(where: { $0.id == reviewModel })?.note {
+            Text(note)
+                .font(.caption)
+                .foregroundStyle(Color.studioSubtle)
+        }
+
+        if llmHealth?.configured != true {
+            let envVar = llmHealth?.envVar ?? "AI_GATEWAY_API_KEY"
+            LabeledContent("Chave \(envVar)") {
+                HStack(spacing: 8) {
+                    SecureField(
+                        "Chave \(envVar)",
+                        text: $reviewApiKey,
+                        prompt: Text("vck_…")
+                    )
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .studioNumericFont(.callout)
+
+                    Button("Salvar") {
+                        Task { await saveGatewayKey() }
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
+                }
+            }
+
+            Toggle("Salvar chave no aplicativo", isOn: $saveReviewApiKey)
+                .toggleStyle(.checkbox)
+
+            if let keyError {
+                Text(keyError)
+                    .font(.caption)
+                    .foregroundStyle(Color.studioBad)
+            }
+        }
+
+        TextField(
+            planner == .llm ? "Pedido para a IA" : "Pedido opcional",
+            text: $reviewInstructions,
+            prompt: Text(
+                planner == .llm
+                    ? "Ex.: começar calmo, terminar no pico, sem freio de vinil"
+                    : "Ex.: transições mais suaves, sem freio de vinil"
+            )
+        )
+        .textFieldStyle(.roundedBorder)
     }
 
     // MARK: - Actions
@@ -498,11 +566,13 @@ public struct CreateMixSheetView: View {
             allowLoops: allowLoops,
             allowCuts: allowCuts,
             ddspSteps: ddspSteps,
-            autoReview: autoReview,
-            reviewModel: autoReview ? reviewModel : nil,
-            reviewApiKey: (autoReview && !trimmedKey.isEmpty) ? trimmedKey : nil,
-            saveReviewApiKey: autoReview && !trimmedKey.isEmpty && saveReviewApiKey,
-            reviewInstructions: (autoReview && !trimmedInstr.isEmpty) ? trimmedInstr : nil
+            // No modo IA a revisão final é sempre feita pelo servidor; o toggle vale só para o motor
+            autoReview: planner == .engine && autoReview,
+            reviewModel: needsAI ? reviewModel : nil,
+            reviewApiKey: (needsAI && !trimmedKey.isEmpty) ? trimmedKey : nil,
+            saveReviewApiKey: needsAI && !trimmedKey.isEmpty && saveReviewApiKey,
+            reviewInstructions: (needsAI && !trimmedInstr.isEmpty) ? trimmedInstr : nil,
+            planner: planner
         )
         dismiss()
         Task {

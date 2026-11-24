@@ -116,6 +116,14 @@ public enum CreativityLevel: String, Codable, CaseIterable, Hashable, Sendable, 
     public var id: String { rawValue }
 }
 
+/// Quem monta o mix no "Criar Mix": o motor AutoMix (padrão) ou a IA, que escolhe ordem, pontos e estilos.
+public enum MixPlannerKind: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case engine
+    case llm
+
+    public var id: String { rawValue }
+}
+
 public enum LoopMode: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case `repeat` = "repeat"
     case ramp_hpf

@@ -319,4 +319,24 @@ final class APIClientTests: XCTestCase {
         let trRes = try await client.updateTransition(1, patch: trPatch)
         XCTAssertEqual(trRes.plan.version, 8)
     }
+
+    func testAutoPlanPayloadSendsThePlannerChoice() throws {
+        let engine = try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(AutoPlanRequestPayload())
+        ) as? [String: Any]
+        XCTAssertEqual(engine?["planner"] as? String, "engine")
+        XCTAssertEqual(engine?["auto_review"] as? Bool, false)
+
+        let llm = AutoPlanRequestPayload(
+            autoReview: false,
+            reviewModel: "anthropic/claude-sonnet-5.5",
+            reviewInstructions: "começar calmo",
+            planner: .llm
+        )
+        let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(llm)) as? [String: Any]
+        XCTAssertEqual(obj?["planner"] as? String, "llm")
+        XCTAssertEqual(obj?["review_model"] as? String, "anthropic/claude-sonnet-5.5")
+        XCTAssertEqual(obj?["review_instructions"] as? String, "começar calmo")
+        XCTAssertEqual(MixPlannerKind(rawValue: "llm"), .llm)
+    }
 }

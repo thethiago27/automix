@@ -225,3 +225,66 @@ def test_describe_plan_changes_is_keyed_by_track_and_pair() -> None:
     assert notes_changes == ["As anotações do mix mudaram."]
     for text in [*changes, *notes_changes, messages.OTHER_PLAN_CHANGES]:
         _assert_plain(text)
+
+
+def test_real_compose_progress_maps_to_plain_steps() -> None:
+    """As mensagens reais do compositor ("Criar com IA") viram passos simples ou ficam só no log (None)."""
+    from automix.planner import PlanOptions
+    from automix.reviewer import ComposeOptions, ComposeSession, compose_mix_plan
+    from tests.test_composer import ORDER, _chain, _list_calls, _naive
+    from tests.test_planner_golden import _long4
+
+    session = ComposeSession(_long4(), PlanOptions(ddsp_steps=2))
+    model, _ = _make_scripted_model([
+        _assistant_tool_msg([("inspect_track", {"track": "m1"}), *_list_calls(ORDER)]),
+        _assistant_tool_msg([("submit_mix", {"order": ORDER, "transitions": _naive(session, ORDER)})]),
+        _assistant_tool_msg([("submit_mix", {"order": ORDER, "transitions": _chain(session, ORDER)})]),
+        _assistant_tool_msg([("finalize_composition", {"summary": "ok"})]),
+    ])
+    raw: list[str] = []
+    compose_mix_plan(
+        _long4(), options=ComposeOptions(), plan_options=PlanOptions(ddsp_steps=2), model=model,
+        progress=raw.append,
+    )
+    plain = [messages.compose_step(m) for m in raw]
+    shown = [p for p in plain if p is not None]
+    for expected in (
+        "Preparando as músicas para a IA…",
+        "A IA começou a montar o mix…",
+        "A IA está ouvindo as músicas…",
+        "A IA está comparando entradas e saídas…",
+        "A IA montou a ordem e as transições…",
+        "A IA está corrigindo transições que não cabiam…",
+        "O motor aceitou as escolhas da IA…",
+        "A IA está explicando as escolhas…",
+        "Montando as transições que a IA escolheu…",
+    ):
+        assert expected in shown, (expected, list(zip(raw, plain)))
+    assert messages.COMPOSE_FALLBACK not in shown
+    for text in shown:
+        _assert_plain(text)
+    assert messages.compose_step("  → LLM chamou ferramenta: nova") == messages.COMPOSE_FALLBACK
+    assert messages.compose_step("Composição concluída: 4 músicas, 3 transições (0 completada(s) pelo motor).") is None
+
+
+def test_ai_mode_cancel_and_failure_messages_are_plain() -> None:
+    llm = {"planner": "llm"}
+    assert messages.job_cancelled("auto_plan", llm) == (
+        "Criação do mix com IA cancelada. O mix anterior continua como estava."
+    )
+    assert messages.job_cancelled("auto_plan", {**llm, "plan_created": True}) == (
+        "Mix da IA criado; o ajuste final foi cancelado."
+    )
+    assert messages.job_failure("auto_plan", ValueError("boom"), llm) == (
+        "Não foi possível criar o mix com a IA. O mix anterior continua como estava. Detalhe: boom"
+    )
+    created = messages.job_failure("auto_plan", ValueError("boom"), {**llm, "plan_created": True})
+    assert created.startswith("O mix da IA foi criado, mas o ajuste final não terminou.")
+    # Sem `planner`, o motor padrão continua com os textos de antes
+    assert messages.job_failure("auto_plan", ValueError("boom"), {}) == "Não foi possível criar o mix. Detalhe: boom"
+    for text in (
+        messages.job_cancelled("auto_plan", llm),
+        messages.job_cancelled("auto_plan", {**llm, "plan_created": True}),
+        created,
+    ):
+        _assert_plain(text)

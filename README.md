@@ -32,6 +32,10 @@ automix auto musicas/ --render set_final.wav --preview
   - **Ensina a rede neural**: as transições de revisões que não pioraram a nota (e terminaram com nota ≥ 70) viram exemplos de treino da `TransitionPolicyNet`, com o estilo final escolhido pela revisão como rótulo. Sem elas, a rede só aprende a imitar a regra fixa do planner; com elas, o treino mede (por validação cruzada por par de músicas, com intervalo de confiança) se a rede concorda com a revisão mais do que a regra fixa. Cada troca de estilo registra qual problema da auditoria estava aberto: as trocas "forçadas por bandeira" (a IA aplicou a regra do próprio prompt, ex.: graves batendo → `bass_swap`) ficam fora do treino por padrão (`--include-flag-forced` para incluir). No AutoMix Studio isso é automático e compartilhado entre projetos (`~/.automix/training/reviewed_transitions.jsonl`); na CLI, use `--training-data`.
   - **Não sobrescreve suas edições**: a revisão trabalha numa cópia do mix; se você mudar o mix enquanto ela roda, o resultado fica guardado como revisão pendente para você decidir. As edições da interface mandam a versão do mix (`If-Match`) e são recusadas (412) se ele mudou no meio. Qualquer tarefa longa pode ser cancelada.
   - **Regra × modelo se decide de ouvido**: na tela de cada transição, o teste às cegas toca a versão da regra fixa e a do modelo em ordem sorteada e guarda o seu voto.
+- **Criar o mix com o motor ou com a IA (`--planner llm` / "Quem monta o mix" no Criar Mix)**:
+  - **Motor AutoMix** (padrão): o sequenciador, o seletor de trechos e a regra + modelo embutido decidem tudo, rápido e sem internet;
+  - **IA**: o LLM escolhe a ordem das músicas e, em cada transição, onde a música sai, onde a próxima entra, a duração e o estilo — mas **só entre os pontos alinhados ao compasso que o motor calcula** (`list_transition_options`). O envio é conferido pelo mesmo laço do planner em modo rascunho (sem DDSP), que aponta o que não cabe com as opções viáveis mais próximas. O motor executa as escolhas (pitch, loops, stems, FX do estilo, curvas DDSP, rampas, cortes) e a revisão faz o ajuste final sem reordenar. Se a IA não terminar, o motor completa as transições que faltarem e o plano diz quais;
+  - A IA vê, em cada opção, o estilo que o AutoMix escolheria ali (com o que ele aprendeu com você) e não vê a ordem do motor. Onde ela discorda, a escolha final vira um sinal fraco (peso 0,5, como as revisões) para o modelo embutido (`source: "llm_compose"` em `reviewed_transitions.jsonl`). A composição inteira (escolhas e transcrição) vai para `reviews/` junto com a revisão.
 - **Workspace de projetos no AutoMix Studio (`automix gui`)**:
   - Cada set é tratado como um **projeto persistente** (`project.json`, `mix.yaml`, uploads, renders, prévias, efeitos e cache de waveforms) salvo automaticamente a cada alteração;
   - Ao reabrir o app, o último projeto ativo volta exatamente de onde você parou — com seletor rápido na barra superior para criar, trocar, duplicar, renomear ou abrir qualquer pasta do disco como projeto (`automix gui --project "Sunset Set"` ou `automix gui pasta_do_projeto/`).
@@ -72,6 +76,7 @@ cd macos/AutoMixStudio && swift build -c release
 |---|---|
 | `automix analyze musicas/` | Analisa BPM, Camelot, LUFS, drop, seções e salva `<faixa>.analysis.json` |
 | `automix auto musicas/ --review --render --preview` | Sequencia, otimiza com DDSP, **revisa e corrige com LLM (Vercel AI Gateway)** e renderiza |
+| `automix auto musicas/ --planner llm` | **A IA monta o mix** (ordem, pontos, durações e estilos entre as opções do motor); o motor executa e a revisão ajusta |
 | `automix review mix.yaml` | Audita e corrige automaticamente um `mix.yaml` existente via LLM (use `--audit-only` para auditoria local) |
 | `automix render mix.yaml -o set.wav` | Renderiza o set completo masterizado (`.wav`, `.flac`, `.mp3`, `.m4a`) |
 | `automix preview mix.yaml` | Gera áudio curto só das viradas (`mix_preview.wav`) + gráfico espectral e curvas (`mix_preview.png`) |
@@ -96,7 +101,10 @@ automix fx faixa.wav --effect echo_out --at 60 --beats 8 --subdivision 0.75 -o f
 automix train musicas/ --epochs 40 --pairs 512 -o meu_dj.pt
 automix auto musicas/ --model meu_dj.pt --render set_neural.wav
 
-# 5. Guardar as transições aprovadas pela revisão com LLM e treinar com elas
+# 5. Deixar a IA montar o set (o motor executa) com um pedido criativo
+automix auto musicas/ --planner llm --review-instructions "começar calmo e terminar no pico" --render set_ia.wav
+
+# 6. Guardar as transições aprovadas pela revisão com LLM e treinar com elas
 automix auto musicas/ --review --training-data revisadas.jsonl
 automix review outro_mix.yaml --training-data revisadas.jsonl
 automix train musicas/ --training-data revisadas.jsonl -o meu_dj.pt
