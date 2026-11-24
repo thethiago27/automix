@@ -195,6 +195,42 @@ def test_refine_beat_grid_anchors_phase_on_real_kicks() -> None:
     assert float(np.max(np.abs(err_ms - np.median(err_ms)))) < 2.0
 
 
+def _write_kick_hat(path: Path, bpm: float, seconds: float = 24.0, sr: int = 44100) -> Path:
+    """Kick em todas as batidas e hi-hat no contratempo, andamento exato."""
+    import soundfile as sf
+
+    n = int(sr * seconds)
+    y = np.zeros(n, dtype=np.float64)
+    period = 60.0 / bpm
+    kt = np.arange(int(0.14 * sr)) / sr
+    kick = 0.6 * np.sin(2 * np.pi * np.cumsum(50.0 + 100.0 * np.exp(-kt * 40.0)) / sr) * np.exp(-kt * 22.0)
+    ht = np.arange(int(0.04 * sr)) / sr
+    hat = 0.08 * np.random.default_rng(3).standard_normal(len(ht)) * np.exp(-ht * 70.0)
+    t = 0.25
+    while t < seconds - 0.3:
+        for snd, at in ((kick, t), (hat, t + period / 2.0)):
+            i = int(round(at * sr))
+            m = max(0, min(len(snd), n - i))
+            y[i : i + m] += snd[:m]
+        t += period
+    sf.write(str(path), np.stack([y, y], axis=1).astype(np.float32), sr)
+    return path
+
+
+def test_librosa_bpm_comes_from_the_regularized_grid(tmp_path: Path) -> None:
+    """A mediana dos intervalos crus anda em degraus de quadro (122 e 124 BPM saíam 123,05)."""
+    from automix.analysis import analyze_track, detect_beats_and_downbeats, load_audio
+
+    for bpm in (122.0, 124.0):
+        wav = _write_kick_hat(tmp_path / f"kh_{bpm:.0f}.wav", bpm)
+        ana = analyze_track(wav, prefer_neural_beats=False, analysis_backend="librosa")
+        audio, sr = load_audio(wav)
+        raw = detect_beats_and_downbeats(audio.mean(axis=0), sr, prefer_neural=False)
+        assert abs(ana.bpm - bpm) <= 0.1, f"{bpm}: {ana.bpm:.3f} (crua: {raw.bpm:.3f})"
+        assert len(ana.grid) == len(raw)
+        assert ana.grid.downbeats == raw.downbeats
+
+
 def test_full_track_drops_and_gestalt_risers() -> None:
     n = 128
     rms = np.full(n, 0.16, dtype=np.float32)

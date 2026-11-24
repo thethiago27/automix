@@ -20,8 +20,12 @@ import numpy as np
 from ..domain import EnergyArc, TrackAnalysis, harmonic_compatibility
 
 
-def effective_bpm_ratio(bpm_a: float, bpm_b: float) -> float:
-    """Menor distância logarítmica simétrica de andamento considerando 1×, 0.5× e 2×."""
+def effective_bpm_distance(bpm_a: float, bpm_b: float) -> float:
+    """Distância de andamento `|ln(bpm_b / bpm_a)|`, a menor entre 1×, 0,5× e 2× (estes com +0,04).
+
+    É uma distância logarítmica, não uma razão: 0 para o mesmo BPM e ~0,0198 para 2% de diferença
+    (`exp(d) - 1` volta à diferença relativa).
+    """
     if bpm_a <= 0 or bpm_b <= 0:
         return 1.0
     ratios = [
@@ -34,7 +38,7 @@ def effective_bpm_ratio(bpm_a: float, bpm_b: float) -> float:
 
 def bpm_compatibility(bpm_a: float, bpm_b: float) -> float:
     """Pontuação [0, 1] de facilidade de beatmatching entre duas faixas."""
-    diff = effective_bpm_ratio(bpm_a, bpm_b)
+    diff = effective_bpm_distance(bpm_a, bpm_b)
     # Queda suave exponencial: 0% -> 1.0, 4% -> 0.85, 8% -> 0.65, 16% -> 0.30
     return float(math.exp(-((diff / 0.13) ** 1.6)))
 

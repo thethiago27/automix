@@ -38,7 +38,7 @@ from ..domain import (
 )
 from ..ml import infer_acoustic_style_target, optimize_transition_ddsp
 from ..planner.cue_selector import find_best_loop_in, find_best_loop_out, select_cue_pair
-from ..planner.sequencer import effective_bpm_ratio
+from ..planner.sequencer import effective_bpm_distance
 from ..render import resolve_tempo_scale
 from .audit import (
     _lookup_analysis,
@@ -999,7 +999,7 @@ class ReviewSession:
                     tiv_sim = 0.7
                     rhythm_align = 0.7
 
-                bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
+                bpm_diff = effective_bpm_distance(a.bpm, b.bpm)
                 ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
                 fx_out = default_fx_for_style(style, n_beats, hm.score)
                 use_stems = style == "stem_vocal_bridge"

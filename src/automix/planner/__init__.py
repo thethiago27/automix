@@ -14,7 +14,7 @@ from .cue_selector import (
 from .sequencer import (
     bpm_compatibility,
     edge_harmonic_score,
-    effective_bpm_ratio,
+    effective_bpm_distance,
     sequence_tracks,
     timbre_similarity,
     track_energy,
@@ -30,7 +30,7 @@ __all__ = [
     "choose_transition_length",
     "drop_delivery_beat",
     "edge_harmonic_score",
-    "effective_bpm_ratio",
+    "effective_bpm_distance",
     "find_best_loop_in",
     "find_best_loop_out",
     "select_cue_pair",

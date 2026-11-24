@@ -45,7 +45,7 @@ from .cue_selector import (
     select_cue_pair,
     select_internal_cuts,
 )
-from .sequencer import effective_bpm_ratio, sequence_tracks
+from .sequencer import effective_bpm_distance, sequence_tracks
 
 _STYLE_ROTATION_POOL: tuple[TransitionStyle, ...] = (
     "loop_out_blend",
@@ -632,7 +632,7 @@ class AutoMixPlanner:
             )
 
             # Escolha da rampa de andamento
-            bpm_diff = effective_bpm_ratio(a.bpm, b.bpm)
+            bpm_diff = effective_bpm_distance(a.bpm, b.bpm)
             ramp_curve: RampCurve = "constant" if bpm_diff < 0.005 else ("s_curve" if n_beats >= 12 else "linear")
 
             # Garante que a faixa B ainda tem espaço até seu cue_out

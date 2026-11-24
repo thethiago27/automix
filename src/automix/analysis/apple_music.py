@@ -944,21 +944,26 @@ def normalize_grid_octave(
     return BeatGrid(times=tuple(float(t) for t in times), downbeats=(), beats_per_bar=grid.beats_per_bar)
 
 
-def dejitter_grid(grid: BeatGrid, *, max_move: float = 0.1) -> BeatGrid:
-    """Tira o tremor da grade da Apple com o ajuste linear local do render (`BeatGrid.regularized`).
+def dejitter_grid(grid: BeatGrid, *, max_move: float = 0.1, edge_beats: int = 0) -> BeatGrid:
+    """Tira o tremor da grade com o ajuste linear local do render (`BeatGrid.regularized`).
 
     Algumas grades da Apple têm o andamento médio certo mas batidas tremidas: numa faixa sintética de
     124 BPM os intervalos alternavam 0,475/0,495 s e a mediana (que define `BeatGrid.bpm`) dava 125,7.
     Em 23 faixas reais a regularização moveu no máximo 25 ms e levou o BPM ao da Apple (ex.: Nanana
     130,98 -> 129,96; Be Sweet 109,19 -> 109,99, com encaixe no kick de 0,24 para 0,64). Quando
     moveria mais que `max_move` (andamento que muda de verdade: "I Know The End" iria a 1,1 s),
-    a grade crua é mantida.
+    a grade crua é mantida. O número de batidas e os downbeats nunca mudam.
+
+    `edge_beats` deixa as primeiras e as últimas batidas fora desse limite: o beat tracker do librosa
+    costuma errar ali (batidas no fade-out, a 35 quadros em vez de 41), e o ajuste as corrige.
     """
     reg = grid.regularized()
     if reg is grid:
         return grid
-    move = float(np.max(np.abs(np.asarray(reg.times) - np.asarray(grid.times))))
-    return reg if move <= max_move else grid
+    moves = np.abs(np.asarray(reg.times) - np.asarray(grid.times))
+    k = max(0, int(edge_beats))
+    inner = moves[k : len(moves) - k] if len(moves) > 2 * k + 2 else moves
+    return reg if float(np.max(inner)) <= max_move else grid
 
 
 def trim_silent_beat_edges(

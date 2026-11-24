@@ -43,7 +43,7 @@ from ..dsp import (
 from ..io import load_analysis
 from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp
 from ..planner.cue_selector import find_best_loop_out
-from ..planner.sequencer import bpm_compatibility, effective_bpm_ratio, target_energy_curve, track_energy
+from ..planner.sequencer import bpm_compatibility, effective_bpm_distance, target_energy_curve, track_energy
 from ..render import (
     TimelinePart,
     analyze_or_load,
@@ -478,8 +478,8 @@ def audit_mix_plan(
                 ),
             ))
 
-        bpm_ratio = effective_bpm_ratio(ea.bpm, eb.bpm)
-        bpm_diff_pct = (math.exp(bpm_ratio) - 1.0) * 100.0
+        bpm_dist = effective_bpm_distance(ea.bpm, eb.bpm)
+        bpm_diff_pct = (math.exp(bpm_dist) - 1.0) * 100.0
         bpm_compat = bpm_compatibility(ea.bpm, eb.bpm)
 
         ramp = TempoRamp(bpm_start=ea.bpm, bpm_end=eb.bpm, beats=float(tr.beats), curve=tr.tempo_ramp)

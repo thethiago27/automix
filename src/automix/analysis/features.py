@@ -431,6 +431,12 @@ def analyze_track(
         if grid is None:
             grid = detect_beats_and_downbeats(mono, sr, audio_path=None, prefer_neural=False)
             grid_source = "librosa"
+        # As batidas do librosa (e do beat_this) vêm em quadros de 11,6 ms: a mediana dos intervalos, que
+        # define `BeatGrid.bpm`, anda em degraus (42 quadros = 123,05 BPM, 41 = 126,05), e demos de 122 e
+        # 124 BPM saíam ambas 123,05. A mesma regularização do caminho Apple tira o degrau e mantém o número
+        # de batidas e os downbeats (os cues de planos antigos continuam valendo). As 4 batidas de cada ponta
+        # podem se mover mais que o limite: é onde o tracker erra (batidas no silêncio do fim da faixa).
+        grid = dejitter_grid(grid, edge_beats=4)
 
     # `apple_music` só quando a grade também veio da Apple; senão registra de onde vieram as batidas
     if apple_res is None:
