@@ -325,6 +325,35 @@ def effect_reverb_wash(
     return out.astype(np.float32)
 
 
+def _musical_fade_samples(sr: int, bpm: float, beats: float, max_samples: int) -> int:
+    """Converte fração musical de batida (ex.: 1/8 a 1/4) em amostras com limites seguros."""
+    beat_sec = 60.0 / max(20.0, float(bpm))
+    sec = float(np.clip(float(beats) * beat_sec, 0.025, 0.300))
+    return min(max(16, int(round(sec * sr))), max(0, int(max_samples)))
+
+
+def _raised_cosine_ramp(n: int) -> np.ndarray:
+    """Rampa cosseno levantado (derivada zero nas pontas) de 0.0 a 1.0."""
+    return (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, n, dtype=np.float32)))).astype(np.float32)
+
+
+def _crossfade_power_complementary(prev_seg: np.ndarray, next_seg: np.ndarray) -> np.ndarray:
+    """Mistura `prev_seg` -> `next_seg` com pesos potência-complementares ajustados à correlação de fase."""
+    f = min(prev_seg.shape[1], next_seg.shape[1])
+    if f <= 1:
+        return next_seg[:, :f].astype(np.float32)
+    a = prev_seg[:, :f].astype(np.float64)
+    b = next_seg[:, :f].astype(np.float64)
+    den = float(np.sqrt(np.sum(a * a) * np.sum(b * b)))
+    r = float(np.clip(np.sum(a * b) / den, -0.99, 1.0)) if den > 1e-12 else 1.0
+    w0 = np.linspace(0.0, 1.0, f, dtype=np.float64)
+    wi0 = 1.0 - w0
+    norm = np.sqrt(w0 * w0 + 2.0 * r * w0 * wi0 + wi0 * wi0 + 1e-12)
+    w = (w0 / norm).astype(np.float32)[None, :]
+    wi = (wi0 / norm).astype(np.float32)[None, :]
+    return (prev_seg[:, :f] * wi + next_seg[:, :f] * w).astype(np.float32)
+
+
 def effect_beat_repeat(
     audio: np.ndarray,
     sr: int,
@@ -336,44 +365,41 @@ def effect_beat_repeat(
     """Beat Repeat / Roll (Stutter) estilo Pioneer/Traktor para build-ups explosivos.
 
     Divide o trecho entre as subdivisões (ex.: 1/2 -> 1/4 -> 1/8 de batida), repetindo
-    o micro-slice inicial de cada estágio com janela de crossfade Hann de 4 ms (zero cliques)
-    e varredura opcional de HPF ascendente.
+    o micro-slice inicial de cada estágio com overlap-add potência-complementar (sem buracos
+    de volume nem cliques) e emenda complementar entre estágios + varredura opcional de HPF.
     """
     x = ensure_stereo(audio)
     n = x.shape[1]
     if n < 32 or not divisions:
         return x.copy()
 
-    beat_samples = (60.0 / bpm) * sr
+    beat_samples = (60.0 / max(20.0, float(bpm))) * sr
     n_stages = len(divisions)
     stage_len = n // n_stages
-    fade = min(int(round(0.004 * sr)), max(4, stage_len // 16))
+    fade = min(int(round(0.006 * sr)), max(4, stage_len // 16))
     out = np.zeros_like(x)
 
     for s_idx, div in enumerate(divisions):
         s0 = s_idx * stage_len
         s1 = n if s_idx == n_stages - 1 else (s_idx + 1) * stage_len
-        chunk_len = max(16, int(round(float(div) * beat_samples)))
-        # Captura o micro-slice limpo no início do estágio
+        cur_len = s1 - s0
+        if cur_len <= 0:
+            continue
+        chunk_len = max(16, int(round(max(0.03125, float(div)) * beat_samples)))
         src_end = min(n, s0 + chunk_len)
-        grain = x[:, s0:src_end].copy()
+        grain = x[:, s0:src_end]
         if grain.shape[1] < 16:
             out[:, s0:s1] = x[:, s0:s1]
             continue
 
-        # Micro-envelope Hann nas pontas do grão para zero clique no loop
-        f = min(fade, grain.shape[1] // 4)
-        if f > 1:
-            ramp = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, f, dtype=np.float32)))
-            grain[:, :f] *= ramp[None, :]
-            grain[:, -f:] *= ramp[::-1][None, :]
-
-        g_len = grain.shape[1]
-        pos = s0
-        while pos < s1:
-            take = min(g_len, s1 - pos)
-            out[:, pos : pos + take] = grain[:, :take]
-            pos += take
+        chunk = _tile_power_complementary(grain, cur_len, fade)
+        if s_idx > 0 and s0 > 0:
+            f_join = min(fade, cur_len // 4, s0 // 4)
+            if f_join > 1:
+                chunk[:, :f_join] = _crossfade_power_complementary(
+                    out[:, s0 - f_join : s0], chunk[:, :f_join],
+                )
+        out[:, s0:s1] = chunk
 
     if hpf_start_hz is not None and hpf_end_hz is not None:
         out = effect_filter_sweep(out, sr, mode="hp", start_hz=hpf_start_hz, end_hz=hpf_end_hz, q=1.5)
@@ -883,9 +909,9 @@ def effect_slip_roll(
 
     out = x.copy()
     out[:, :roll_n] = rolled
-    xf = min(int(round(0.008 * sr)), roll_n // 4, (n - roll_n) // 2)
+    xf = _musical_fade_samples(sr, bpm, beats=0.125, max_samples=min(roll_n // 4, (n - roll_n) // 2))
     if xf > 1:
-        w = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
+        w = _raised_cosine_ramp(xf)[None, :]
         out[:, roll_n - xf : roll_n] = rolled[:, -xf:] * (1.0 - w) + x[:, roll_n - xf : roll_n] * w
     return out.astype(np.float32)
 
@@ -1229,10 +1255,10 @@ def apply_track_effects(
     effects: tuple[EffectSpec, ...] | list[EffectSpec],
     offset_seconds: float = 0.0,
 ) -> np.ndarray:
-    """Aplica uma lista de efeitos sincronizados em janelas específicas da faixa, com crossfade suave de borda."""
+    """Aplica efeitos sincronizados na faixa com envelopes musicais (1/8 a 1/4 de batida) nas bordas."""
     out = ensure_stereo(audio).copy()
     n = out.shape[1]
-    xfade = max(16, int(round(0.010 * sr)))  # 10 ms de crossfade de entrada/saída
+    crisp_in = max(16, int(round(0.005 * sr)))
 
     for spec in effects:
         t0 = grid.time(spec.at_beat) - offset_seconds
@@ -1248,14 +1274,25 @@ def apply_track_effects(
         # Se o efeito gerar cauda (echo_out / reverb_wash), mescla a cauda sobre o áudio seguinte
         proc_len = processed.shape[1]
         main_len = i1 - i0
-        main_part = processed[:, :main_len]
+        main_part = processed[:, :main_len].copy()
 
-        f = min(xfade, main_len // 4)
-        if f > 1:
-            w = np.linspace(0.0, 1.0, f, dtype=np.float32)
-            main_part[:, :f] = seg[:, :f] * (1.0 - w[None, :]) + main_part[:, :f] * w[None, :]
-            if proc_len == main_len:
-                main_part[:, -f:] = main_part[:, -f:] * (1.0 - w[None, :]) + seg[:, -f:] * w[None, :]
+        # Envelopes musicais de entrada (1/8 batida) e retorno ao seco (1/4 batida), preservando ataque de sub_drop
+        if spec.kind == "sub_drop":
+            f_in = min(crisp_in, main_len // 8)
+            f_out = _musical_fade_samples(sr, grid.bpm, beats=0.125, max_samples=main_len // 4)
+        elif spec.kind == "noise_riser":
+            f_in = _musical_fade_samples(sr, grid.bpm, beats=0.125, max_samples=main_len // 4)
+            f_out = _musical_fade_samples(sr, grid.bpm, beats=0.125, max_samples=main_len // 4)
+        else:
+            f_in = _musical_fade_samples(sr, grid.bpm, beats=0.125, max_samples=main_len // 4)
+            f_out = _musical_fade_samples(sr, grid.bpm, beats=0.25, max_samples=main_len // 4)
+
+        if f_in > 1:
+            w_in = _raised_cosine_ramp(f_in)[None, :]
+            main_part[:, :f_in] = seg[:, :f_in] * (1.0 - w_in) + main_part[:, :f_in] * w_in
+        if proc_len == main_len and f_out > 1:
+            w_out = _raised_cosine_ramp(f_out)[None, :]
+            main_part[:, -f_out:] = main_part[:, -f_out:] * (1.0 - w_out) + seg[:, -f_out:] * w_out
 
         out[:, i0:i1] = main_part
         if proc_len > main_len and i1 < n:

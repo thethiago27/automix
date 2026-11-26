@@ -56,6 +56,7 @@ from ..dsp import (
     apply_track_effects,
     design_lr4_3band,
     dj_color_filter,
+    effect_echo_out,
     ensure_stereo,
     estimate_alignment_lag,
     fit_length,
@@ -872,7 +873,47 @@ def _apply_stem_transition_shaping(
 # Wierstorf et al. 2017: subir a voz separada em até 6 dB trouxe degradação pequena mas perceptível; 12 dB degradou
 # quase sempre. Por isso o ganho da voz não passa de ±6 dB.
 _MASHUP_VOCAL_GAIN_LIMIT_DB = 6.0
+# De Man et al. 2014: voz principal fica ~−2.7 ± 1.6 LU frente à mix inteira (~−1.0 LU frente só ao instrumental)
+_MASHUP_VOCAL_TARGET_OVER_INST_DB = -1.0
 _MASHUP_SWAP_RAMP_S = 0.03  # rampa da troca de grave e do fim da voz (provisório: só evita clique)
+_MASHUP_SEAM_BLEND_S = 0.03  # crossfade curto na saída do stem de B de volta ao sinal bruto (evita degrau de timbre)
+_MASHUP_VOCAL_HPF_HZ = 110.0  # limpa vazamento de bumbo/sub-grave no stem de voz do Demucs
+_MASHUP_OTHER_DUCK_DB = 2.5  # abre espaço de 1–3.5 kHz em `other` de B quando a voz de A canta
+_MASHUP_VOCAL_ECHO_WET = 0.25  # cauda sutil de eco na saída da voz de A (evita corte seco)
+
+
+def _hpf_mashup_vocal(vocals: np.ndarray, sr: int, cutoff_hz: float = _MASHUP_VOCAL_HPF_HZ) -> np.ndarray:
+    """Passa-altas LR4 fase-zero (24 dB/oit) no stem de voz para remover vazamento de sub-grave/bumbo."""
+    if vocals.shape[1] < 32 or cutoff_hz <= 0.0:
+        return vocals.astype(np.float32)
+    wn = min(max(20.0, float(cutoff_hz)) / (0.5 * float(sr)), 0.45)
+    sos = signal.butter(2, wn, btype="highpass", output="sos")
+    padlen = 3 * (2 * sos.shape[0] + 1)
+    x64 = vocals.astype(np.float64)
+    out = signal.sosfiltfilt(sos, x64, axis=-1) if x64.shape[1] > padlen else signal.sosfilt(sos, x64, axis=-1)
+    return out.astype(np.float32)
+
+
+def _duck_presence_band(
+    audio: np.ndarray,
+    active_env: np.ndarray,
+    sr: int,
+    duck_db: float = _MASHUP_OTHER_DUCK_DB,
+) -> np.ndarray:
+    """Atenua suavemente a faixa de presença vocal (1–3.5 kHz) em `other` de B enquanto a voz de A canta."""
+    if audio.shape[1] < 64 or duck_db <= 0.0 or not np.any(active_env > 1e-3):
+        return audio
+    nyq = 0.5 * float(sr)
+    lo, hi = 1000.0 / nyq, min(3500.0 / nyq, 0.46)
+    if lo >= hi:
+        return audio
+    sos = signal.butter(2, [lo, hi], btype="bandpass", output="sos")
+    padlen = 3 * (2 * sos.shape[0] + 1)
+    x64 = audio.astype(np.float64)
+    band = signal.sosfiltfilt(sos, x64, axis=-1) if x64.shape[1] > padlen else signal.sosfilt(sos, x64, axis=-1)
+    cut_lin = 1.0 - 10.0 ** (-float(duck_db) / 20.0)
+    out = x64 - band * (cut_lin * active_env.astype(np.float64))[None, :]
+    return out.astype(np.float32)
 
 
 def _vocal_mashup_gains(
@@ -881,41 +922,92 @@ def _vocal_mashup_gains(
     beats_per_bar: int,
     sr: int,
     voc_gain: float = 1.0,
+    *,
+    swap_beat: int | None = None,
+    active_a: np.ndarray | None = None,
+    active_b: np.ndarray | None = None,
 ) -> dict[str, np.ndarray] | None:
     """Ganhos por amostra do mashup, posicionados nas batidas (a rampa de andamento já está em `beat_samples`).
 
-    - 1º compasso: bateria e "other" de A saem e os de B entram (equal-power); o grave troca seco no
-      1º tempo do 2º compasso, para os dois baixos não soarem juntos;
-    - miolo: a voz de A (com ganho `voc_gain`) sobre bateria, baixo e "other" de B; a voz de B fica muda;
-    - último compasso: a voz de A sai e a de B volta, as duas chegando ao fim antes da emenda com o solo de B.
+    - Compasso de entrada (`[swap_beat - bpb, swap_beat)`): bateria e "other" de A saem e os de B entram
+      (equal-power); o grave troca seco em `swap_beat` (1º tempo do 2º compasso, ou o drop de B em viradas
+      longas entregando drop), para os dois baixos não soarem juntos;
+    - Miolo (`[swap_beat, total_beats - bpb)`): voz de A (com ganho `voc_gain`) sobre bateria, baixo e
+      "other" de B; a voz de B fica muda (a menos que A termine de cantar antes e libere o espaço);
+    - Último compasso: a voz de A sai e a de B volta antes da emenda com o solo de B. Quando `active_a` e
+      `active_b` indicam canto nos dois decks no último compasso, a saída de A fecha antes da subida de B
+      para evitar choque dual-vocal.
 
     `beat_samples[k]` é a amostra da batida `k`, de 0 até o fim da virada. Devolve None quando não cabem
-    3 compassos (entrada, miolo e saída).
+    entrada, miolo e saída.
     """
     total_beats = len(beat_samples) - 1
     bpb = int(beats_per_bar)
-    if bpb < 1 or total_beats < 3 * bpb or n < 64:
+    swap_b = bpb if swap_beat is None else int(swap_beat)
+    if bpb < 1 or swap_b < bpb or total_beats < swap_b + 2 * bpb or n < 64:
         return None
-    s_entry = int(np.clip(beat_samples[bpb], 1, n - 2))
+    s_entry_start = int(np.clip(beat_samples[swap_b - bpb], 0, n - 3))
+    s_entry = int(np.clip(beat_samples[swap_b], max(1, s_entry_start + 1), n - 2))
     s_exit = int(np.clip(beat_samples[total_beats - bpb], s_entry + 1, n - 1))
-    ramp = max(1, min(int(round(_MASHUP_SWAP_RAMP_S * sr)), s_entry // 4, (n - s_exit) // 4))
+    ramp = max(1, min(int(round(_MASHUP_SWAP_RAMP_S * sr)), max(1, (s_entry - s_entry_start) // 4), (n - s_exit) // 4))
     idx = np.arange(n, dtype=np.float64)
 
     def _rise(i0: int, i1: int) -> np.ndarray:
         return np.clip((idx - i0) / float(max(1, i1 - i0)), 0.0, 1.0)
 
-    entry = _rise(0, s_entry)
+    entry = _rise(s_entry_start, s_entry)
     bass_b = _rise(s_entry - ramp, s_entry)
-    exit_a = _rise(s_exit, n - ramp)
+
+    # Janelas padrão de saída da voz de A e volta da voz de B (último compasso)
+    va0, va1 = s_exit, n - ramp
+    vb0, vb1 = s_exit, n - ramp
+
+    has_act_a = active_a is not None and len(active_a) == n
+    has_act_b = active_b is not None and len(active_b) == n
+    a_body_nz = np.flatnonzero(active_a[s_entry : n - ramp]) if has_act_a else np.empty(0, dtype=np.int64)
+    if has_act_a and len(a_body_nz) > 0:
+        last_a = int(s_entry + a_body_nz[-1])
+        # Se a voz de A termina naturalmente antes do fim (pausa >= 250 ms), encerra o fade ali em vez de
+        # esperar pelo compasso ou cortar no meio de outra frase
+        if last_a < n - ramp - int(round(0.25 * sr)) and last_a >= s_entry + (s_exit - s_entry) // 2:
+            va1 = min(n - ramp, last_a + ramp)
+            va0 = max(s_entry, last_a - min(int(round(0.15 * sr)), max(ramp, (va1 - s_entry) // 4)))
+
+    a_sings_exit = has_act_a and bool(np.any(active_a[s_exit : min(va1, n - ramp)]))
+    b_sings_exit = has_act_b and bool(np.any(active_b[s_exit : n - ramp]))
+    if a_sings_exit and b_sings_exit:
+        # Evita choque dual-vocal no último compasso: A fecha primeiro, B sobe em seguida
+        b_exit_nz = np.flatnonzero(active_b[s_exit : n - ramp])
+        b_first = int(s_exit + b_exit_nz[0])
+        s_mid = (s_exit + (n - ramp)) // 2
+        if s_exit + 4 * ramp <= b_first <= n - ramp - 4 * ramp:
+            split = max(s_exit + 2 * ramp, min(b_first, s_mid))
+        else:
+            split = s_mid
+        va0 = s_exit
+        va1 = min(va1, split)
+        vb0 = max(s_exit, va1)
+        vb1 = n - ramp
+    elif has_act_a and len(a_body_nz) > 0 and va1 < s_exit:
+        # A calou antes do último compasso: libera a voz de B logo depois para evitar vazio
+        vb0 = min(s_exit, va1 + ramp)
+        vb1 = min(n - ramp, vb0 + max(4 * ramp, (n - s_exit) // 2))
+
+    va1 = max(va0 + 1, min(va1, n - ramp))
+    vb1 = max(vb0 + 1, min(vb1, n - ramp))
+
+    exit_a = _rise(va0, va1)
     voc_a = (1.0 + (float(voc_gain) - 1.0) * entry) * np.cos(0.5 * np.pi * exit_a)
-    voc_a[idx >= n - ramp] = 0.0
+    voc_a[idx >= va1] = 0.0
+    voc_b = np.sin(0.5 * np.pi * _rise(vb0, vb1))
+    voc_b[idx >= vb1] = 1.0
     gains = {
         "inst_a": np.cos(0.5 * np.pi * entry),
         "bass_a": 1.0 - bass_b,
         "inst_b": np.sin(0.5 * np.pi * entry),
         "bass_b": bass_b,
         "voc_a": voc_a,
-        "voc_b": np.sin(0.5 * np.pi * _rise(s_exit, n - ramp)),
+        "voc_b": voc_b,
     }
     return {name: arr.astype(np.float32) for name, arr in gains.items()}
 
@@ -927,42 +1019,164 @@ def _apply_vocal_mashup_shaping(
     beat_samples: np.ndarray,
     beats_per_bar: int,
     cache_dir: Path | None,
+    *,
+    n: int | None = None,
+    pad_before_a: int = 0,
+    pad_before_b: int = 0,
+    warm: int = 0,
+    bpm: float = 120.0,
+    swap_beat: int | None = None,
+    vocal_echo_tail: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Mashup por stems: a voz de A sobre o instrumental de B, com a voz de B muda até o último compasso.
+    """Mashup por stems: a voz de A sobre o instrumental de B, com a voz de B muda até a saída.
 
-    Devolve `(deck_a, deck_b, voz_a)`. A voz de A sai separada para o render somá-la depois do EQ e do
-    fader de A; senão a descida do fader de A a apagaria no meio da virada. Devolve None (o render cai
-    para `vocal_bridge_a`) quando a virada não tem 3 compassos ou quando algum stem veio do separador
-    DSP, que é só um filtro de banda no canal central e não uma separação de verdade.
+    Aceita trechos com margem (`pad_before_*` antes da batida 0 e sobra depois de `n`) para o Demucs
+    não sofrer artefatos de borda nas emendas, e devolve `(deck_a, deck_b, voz_a)` com comprimento
+    `warm + n` (incluindo o aquecimento `[:warm]` já separado, sem degrau na entrada do isolador LR4).
+    A voz de A sai separada para o render passar pelo mesmo All-Pass do isolador e somá-la depois dos
+    faders. Devolve None (fallback para `vocal_bridge_a`) quando a virada não comporta entrada/miolo/saída
+    ou quando algum stem veio do separador DSP.
     """
-    n = min(seg_a.shape[1], seg_b.shape[1])
-    if _vocal_mashup_gains(beat_samples, n, beats_per_bar, sr) is None:
+    core_n = int(n) if n is not None else min(seg_a.shape[1] - pad_before_a, seg_b.shape[1] - pad_before_b)
+    if core_n < 64:
         return None
-    stems_a = separate_stems(seg_a[:, :n], sr=sr, cache_dir=cache_dir)
-    stems_b = separate_stems(seg_b[:, :n], sr=sr, cache_dir=cache_dir)
+    if _vocal_mashup_gains(beat_samples, core_n, beats_per_bar, sr, swap_beat=swap_beat) is None:
+        return None
+
+    stems_a = separate_stems(seg_a, sr=sr, cache_dir=cache_dir)
+    stems_b = separate_stems(seg_b, sr=sr, cache_dir=cache_dir)
     if stems_a.backend == "dsp" or stems_b.backend == "dsp":
         logger.warning("Mashup sem separação neural (Demucs); a virada usa a ponte vocal.")
         return None
 
-    # Volume da voz. AutoMashUpper e Lee et al. 2015 igualam o loudness das camadas antes de somar. Aqui a camada
-    # nova é o instrumental de B, então a voz de A sobe ou desce o que o instrumental de B tem a mais ou a menos
-    # que o de A, e o equilíbrio voz/instrumental de A se mantém (inferência minha).
-    total_beats = len(beat_samples) - 1
-    s_entry = int(np.clip(beat_samples[beats_per_bar], 0, n))
-    s_exit = int(np.clip(beat_samples[total_beats - beats_per_bar], s_entry, n))
-    inst_a = (stems_a.drums + stems_a.bass + stems_a.other)[:, s_entry:s_exit]
-    inst_b = (stems_b.drums + stems_b.bass + stems_b.other)[:, s_entry:s_exit]
-    lufs_a, lufs_b = measure_lufs(inst_a, sr), measure_lufs(inst_b, sr)
-    gain_db = 0.0
-    if lufs_a > -70.0 and lufs_b > -70.0:
-        gain_db = float(np.clip(lufs_b - lufs_a, -_MASHUP_VOCAL_GAIN_LIMIT_DB, _MASHUP_VOCAL_GAIN_LIMIT_DB))
+    # Limpa vazamento sub-grave (< 110 Hz) no stem de voz de A ainda com a margem inteira
+    voc_a_clean = _hpf_mashup_vocal(stems_a.vocals, sr)
 
-    g = _vocal_mashup_gains(beat_samples, n, beats_per_bar, sr, voc_gain=10.0 ** (gain_db / 20.0))
+    a0, a1 = int(pad_before_a), int(pad_before_a) + core_n
+    b0, b1 = int(pad_before_b), int(pad_before_b) + core_n
+    drums_a, bass_a, other_a = stems_a.drums[:, a0:a1], stems_a.bass[:, a0:a1], stems_a.other[:, a0:a1]
+    voc_a_seg = voc_a_clean[:, a0:a1]
+    drums_b, bass_b, other_b = stems_b.drums[:, b0:b1], stems_b.bass[:, b0:b1], stems_b.other[:, b0:b1]
+    voc_b_seg = stems_b.vocals[:, b0:b1]
+
+    active_a = _detect_active_vocal_mask(voc_a_seg, sr)
+    active_b = _detect_active_vocal_mask(voc_b_seg, sr)
+
+    # Nivelamento direto da voz ativa de A contra o instrumental de B no miolo:
+    # evita estourar a voz quando a saída de A é um breakdown quase a cappella (instrumental de A muito baixo)
+    # e mantém o teto de ±6 dB (Wierstorf et al. 2017).
+    total_beats = len(beat_samples) - 1
+    bpb = int(beats_per_bar)
+    swap_b = bpb if swap_beat is None else int(swap_beat)
+    s_entry = int(np.clip(beat_samples[swap_b], 0, core_n))
+    s_exit = int(np.clip(beat_samples[total_beats - bpb], s_entry, core_n))
+    inst_b_body = (drums_b + bass_b + other_b)[:, s_entry:s_exit]
+    voc_a_body = voc_a_seg[:, s_entry:s_exit]
+    act_body = active_a[s_entry:s_exit]
+    if int(np.sum(act_body)) >= int(round(0.45 * sr)):
+        lufs_voc_a = measure_lufs(voc_a_body[:, act_body], sr)
+    else:
+        lufs_voc_a = measure_lufs(voc_a_body, sr)
+    lufs_inst_b = measure_lufs(inst_b_body, sr)
+    gain_db = 0.0
+    if lufs_voc_a > -70.0 and lufs_inst_b > -70.0:
+        gain_db = float(
+            np.clip(
+                (lufs_inst_b + _MASHUP_VOCAL_TARGET_OVER_INST_DB) - lufs_voc_a,
+                -_MASHUP_VOCAL_GAIN_LIMIT_DB,
+                _MASHUP_VOCAL_GAIN_LIMIT_DB,
+            )
+        )
+
+    g = _vocal_mashup_gains(
+        beat_samples,
+        core_n,
+        bpb,
+        sr,
+        voc_gain=10.0 ** (gain_db / 20.0),
+        swap_beat=swap_beat,
+        active_a=active_a,
+        active_b=active_b,
+    )
     assert g is not None
-    a_out = stems_a.mix(drums=g["inst_a"], bass=g["bass_a"], vocals=0.0, other=g["inst_a"])
-    b_out = stems_b.mix(drums=g["inst_b"], bass=g["bass_b"], vocals=g["voc_b"], other=g["inst_b"])
-    voc_a = (stems_a.vocals * g["voc_a"][None, :]).astype(np.float32)
-    return a_out, b_out, voc_a
+
+    # Abre um leve espaço espectral (1–3.5 kHz, −2.5 dB) apenas em `other` de B enquanto a voz de A canta
+    voc_a_audible = (active_a & (g["voc_a"] > 0.15)).astype(np.float32)
+    duck_env = _smooth_gain_envelope(voc_a_audible, sr, smooth_ms=140.0) * g["inst_b"]
+    other_b_shaped = _duck_presence_band(other_b, duck_env, sr)
+
+    a_core = (
+        drums_a * g["inst_a"][None, :] + bass_a * g["bass_a"][None, :] + other_a * g["inst_a"][None, :]
+    ).astype(np.float32)
+    b_core = (
+        drums_b * g["inst_b"][None, :]
+        + bass_b * g["bass_b"][None, :]
+        + voc_b_seg * g["voc_b"][None, :]
+        + other_b_shaped * g["inst_b"][None, :]
+    ).astype(np.float32)
+
+    # Emenda suave dos stems recombinados de B de volta ao áudio bruto no fim da transição (evita degrau em `n`)
+    blend = min(int(round(_MASHUP_SEAM_BLEND_S * sr)), max(1, (core_n - s_exit) // 4))
+    if blend > 1:
+        w = np.linspace(0.0, 1.0, blend, dtype=np.float32)[None, :]
+        raw_b_tail = ensure_stereo(seg_b)[:, b1 - blend : b1]
+        b_core[:, -blend:] = (b_core[:, -blend:] * (1.0 - w) + raw_b_tail * w).astype(np.float32)
+
+    voc_a_core = (voc_a_seg * g["voc_a"][None, :]).astype(np.float32)
+
+    # Cauda sutil de eco ping-pong na saída da voz de A (desaparece antes da emenda com o solo de B)
+    if vocal_echo_tail:
+        nz_va = np.flatnonzero(g["voc_a"] > 1e-4)
+        exit_end = int(nz_va[-1]) + 1 if len(nz_va) > 0 else 0
+        beat_s = 60.0 / max(40.0, float(bpm))
+        echo_len = min(max(0, exit_end - s_entry), int(round(2.0 * beat_s * sr)))
+        echo_start = exit_end - echo_len
+        echo_limit = max(exit_end, core_n - int(round(0.15 * sr)))
+        if echo_len >= int(round(0.15 * sr)) and echo_limit > echo_start + 32:
+            wet = effect_echo_out(
+                voc_a_core[:, echo_start:exit_end],
+                sr,
+                bpm=float(bpm),
+                subdivision=0.5,
+                feedback=0.32,
+                wet_mix=_MASHUP_VOCAL_ECHO_WET,
+                dry_fade_start=0.5,
+                tone_low_hz=380.0,
+                tone_high_hz=3600.0,
+                tail_beats=2.0,
+                wet_only=True,
+            )
+            avail = min(wet.shape[1], echo_limit - echo_start)
+            if avail > 16:
+                tail_seg = wet[:, :avail].copy()
+                # Mantém a cauda discreta se a voz de B já estiver voltando
+                vb_slice = g["voc_b"][echo_start : echo_start + avail]
+                tail_seg *= (1.0 - 0.55 * vb_slice)[None, :]
+                fo = min(avail // 2, int(round(0.25 * sr)))
+                if fo > 1:
+                    tail_seg[:, -fo:] *= np.cos(0.5 * np.pi * np.linspace(0.0, 1.0, fo, dtype=np.float32))[None, :]
+                voc_a_core[:, echo_start : echo_start + avail] += tail_seg
+
+    w_len = max(0, int(warm))
+    if w_len == 0:
+        return a_core, b_core, voc_a_core
+
+    # Aquecimento `[:warm]` já separado: `a_warm` leva só o instrumental de A (sem degrau de voz no sample `warm`),
+    # `voc_a_warm` leva a voz de A contínua para o All-Pass, e `b_warm` é zero para o áudio pré-cue_in de B não
+    # vazar pelo isolador LR4 quando `gain_b[0] == 1.0`.
+    aw0 = max(0, a0 - w_len)
+    a_warm_inst = (stems_a.drums[:, aw0:a0] + stems_a.bass[:, aw0:a0] + stems_a.other[:, aw0:a0]).astype(np.float32)
+    voc_a_warm = voc_a_clean[:, aw0:a0].astype(np.float32)
+    if a_warm_inst.shape[1] < w_len:
+        miss = w_len - a_warm_inst.shape[1]
+        a_warm_inst = np.concatenate([np.zeros((2, miss), dtype=np.float32), a_warm_inst], axis=1)
+        voc_a_warm = np.concatenate([np.zeros((2, miss), dtype=np.float32), voc_a_warm], axis=1)
+    b_warm = np.zeros((2, w_len), dtype=np.float32)
+    return (
+        np.concatenate([a_warm_inst, a_core], axis=1),
+        np.concatenate([b_warm, b_core], axis=1),
+        np.concatenate([voc_a_warm, voc_a_core], axis=1),
+    )
 
 
 def _align_loop_slice_to_beat_duration(
@@ -1164,6 +1378,18 @@ def resolve_tempo_scale(bpm_a: float, bpm_b: float) -> float:
     return 1.0
 
 
+def _musical_xfade_samples(sr: int, bpm: float, beats: float, max_samples: int) -> int:
+    """Duração de envelope musical (1/8 a 1/4 de batida) em amostras com limites seguros."""
+    beat_sec = 60.0 / max(20.0, float(bpm))
+    sec = float(np.clip(float(beats) * beat_sec, 0.025, 0.300))
+    return min(max(16, int(round(sec * sr))), max(0, int(max_samples)))
+
+
+def _cosine_fade_ramp(n: int) -> np.ndarray:
+    """Rampa cosseno levantado (0.0 -> 1.0) com derivada nula nas pontas."""
+    return (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, n, dtype=np.float32)))).astype(np.float32)
+
+
 def _apply_insert_fx(
     buf: np.ndarray,
     sr: int,
@@ -1173,8 +1399,9 @@ def _apply_insert_fx(
     n: int,
     n_ext: int,
     stop_deck_after: bool = False,
+    return_to_dry_at_end: bool = True,
 ) -> None:
-    """Aplica FX pré-fader (Insert) com micro-crossfades suaves e zera após parada completa (brake/backspin)."""
+    """Aplica FX pré-fader (Insert) com envelopes musicais (1/8 a 1/4 de batida) e trava pós-stop."""
     i0 = max(0, min(n - 32, int(round(ramp.time(fx_spec.at_beat) * sr))))
     i1 = max(i0 + 32, min(n, int(round(ramp.time(fx_spec.at_beat + fx_spec.duration_beats) * sr))))
     dry_seg = buf[:, i0:i1].copy()
@@ -1184,34 +1411,39 @@ def _apply_insert_fx(
         return
 
     if stop_deck_after:
-        xf_in = min(int(round(0.005 * sr)), max(2, take // 8))
-        xf_out = min(int(round(0.005 * sr)), max(2, take // 8))
+        # Entrada suave (1/8 batida) e parada definitiva do deck (o próprio efeito já faz o brake/spin fade)
+        xf_in = _musical_xfade_samples(sr, avg_bpm, beats=0.125, max_samples=take // 4)
+        xf_out = min(int(round(0.012 * sr)), max(2, take // 8))
         buf[:, i0 : i0 + take] = fx_chunk[:, :take]
         if xf_in > 1:
-            w_in = np.linspace(0.0, 1.0, xf_in, dtype=np.float32)[None, :]
+            w_in = _cosine_fade_ramp(xf_in)[None, :]
             buf[:, i0 : i0 + xf_in] = dry_seg[:, :xf_in] * (1.0 - w_in) + buf[:, i0 : i0 + xf_in] * w_in
         if xf_out > 1:
-            w_out = np.linspace(1.0, 0.0, xf_out, dtype=np.float32)[None, :]
+            w_out = (1.0 - _cosine_fade_ramp(xf_out))[None, :]
             buf[:, i0 + take - xf_out : i0 + take] *= w_out
         buf[:, i0 + take : n_ext] = 0.0
         return
 
-    xf = min(int(round(0.008 * sr)), max(2, take // 8))
-    dry_tail = buf[:, i0 + take - xf : i0 + take].copy() if (xf > 1 and i0 + take < n_ext) else None
+    xf_in = _musical_xfade_samples(sr, avg_bpm, beats=0.125, max_samples=take // 4)
+    exit_beats = 0.125 if fx_spec.kind == "noise_riser" else 0.25
+    xf_out = _musical_xfade_samples(sr, avg_bpm, beats=exit_beats, max_samples=take // 4)
+    should_blend_out = return_to_dry_at_end or (i0 + take < n)
+    dry_tail = buf[:, i0 + take - xf_out : i0 + take].copy() if (should_blend_out and xf_out > 1) else None
     buf[:, i0 : i0 + take] = fx_chunk[:, :take]
-    if xf > 1:
-        w = np.linspace(0.0, 1.0, xf, dtype=np.float32)[None, :]
-        buf[:, i0 : i0 + xf] = dry_seg[:, :xf] * (1.0 - w) + buf[:, i0 : i0 + xf] * w
-        if dry_tail is not None:
-            buf[:, i0 + take - xf : i0 + take] = (
-                buf[:, i0 + take - xf : i0 + take] * (1.0 - w) + dry_tail * w
-            )
+    if xf_in > 1:
+        w_in = _cosine_fade_ramp(xf_in)[None, :]
+        buf[:, i0 : i0 + xf_in] = dry_seg[:, :xf_in] * (1.0 - w_in) + buf[:, i0 : i0 + xf_in] * w_in
+    if dry_tail is not None:
+        w_out = _cosine_fade_ramp(xf_out)[None, :]
+        buf[:, i0 + take - xf_out : i0 + take] = (
+            buf[:, i0 + take - xf_out : i0 + take] * (1.0 - w_out) + dry_tail * w_out
+        )
 
 
 def _accumulate_post_fader_wet(
     post_fader_bus: np.ndarray,
     dry_buf: np.ndarray,
-    wet_curve: np.ndarray,
+    wet_curve: np.ndarray | None,
     sr: int,
     avg_bpm: float,
     ramp: TempoRamp,
@@ -1219,12 +1451,19 @@ def _accumulate_post_fader_wet(
     n: int,
     n_ext: int,
 ) -> None:
-    """Processa send pré-fader isolado em MID+HI (>= 200 Hz) e soma cauda wet no barramento pós-fader."""
+    """Processa send pré-fader isolado em MID+HI (>= 200 Hz) e soma cauda wet no barramento pós-fader.
+
+    Quando `wet_curve` é fornecida, o ganho de envio segue a curva continuamente em `[0, 1]` sem degrau
+    de limiar; passe `wet_curve=None` apenas para envio integral não-automatizado.
+    """
     i0 = max(0, min(n - 32, int(round(ramp.time(fx_spec.at_beat) * sr))))
     i1 = max(i0 + 32, min(n, int(round(ramp.time(fx_spec.at_beat + fx_spec.duration_beats) * sr))))
     feed = dry_buf[:, i0:i1].copy()
-    if float(np.max(wet_curve)) > 0.05 and float(np.max(wet_curve[i0:i1])) > 0.05:
-        feed = (feed * wet_curve[i0:i1][None, :]).astype(np.float32)
+    if wet_curve is not None:
+        send_gain = np.clip(wet_curve[i0:i1], 0.0, 1.0).astype(np.float32)
+        if float(np.max(send_gain)) <= 0.0:
+            return
+        feed = (feed * send_gain[None, :]).astype(np.float32)
 
     raw_tb = float(fx_spec.params.get("tail_beats", 0.0))
     tail_beats = 2.0 if raw_tb <= 0.0 else raw_tb
@@ -1244,13 +1483,13 @@ def _accumulate_post_fader_wet(
     if take <= 0:
         return
     wet_seg = wet[:, :take].copy()
-    xf_in = min(int(round(0.005 * sr)), max(2, take // 8))
+    xf_in = _musical_xfade_samples(sr, avg_bpm, beats=0.125, max_samples=take // 6)
     if xf_in > 1:
-        wet_seg[:, :xf_in] *= np.linspace(0.0, 1.0, xf_in, dtype=np.float32)[None, :]
+        wet_seg[:, :xf_in] *= _cosine_fade_ramp(xf_in)[None, :]
     if i0 + take < n_ext:
-        xf_out = min(int(round(0.005 * sr)), max(2, take // 8))
+        xf_out = _musical_xfade_samples(sr, avg_bpm, beats=0.25, max_samples=take // 4)
         if xf_out > 1:
-            wet_seg[:, -xf_out:] *= np.linspace(1.0, 0.0, xf_out, dtype=np.float32)[None, :]
+            wet_seg[:, -xf_out:] *= (1.0 - _cosine_fade_ramp(xf_out))[None, :]
     post_fader_bus[:, i0 : i0 + take] += wet_seg
 
 
@@ -1395,9 +1634,10 @@ def render_transition(
     a_sel = a_full[:, pad - warm : pad + n_ext]
     b_sel = b_full[:, pad - kick_shift - warm : pad - kick_shift + n_ext]
 
-    # 6. Modelagem por stems (quando ativado) — sobre o trecho útil; o aquecimento segue intacto.
-    # No mashup a voz de A volta separada (`mashup_vocal`) e entra na soma depois dos faders.
-    mashup_vocal: np.ndarray | None = None
+    # 6. Modelagem por stems (quando ativado).
+    # No mashup passamos margem antes/depois para o Demucs (sem artefatos de borda) e devolvemos `warm + n`
+    # já separado; a voz de A (`mashup_vocal_w`) passa pelo mesmo All-Pass do isolador e entra depois dos faders.
+    mashup_vocal_w: np.ndarray | None = None
     if spec.use_stems and spec.stem_mode != "none":
         seg_a, seg_b = a_sel[:, warm : warm + n], b_sel[:, warm : warm + n]
         mashup = None
@@ -1407,16 +1647,34 @@ def render_transition(
             beat_samples = np.round(
                 np.asarray(ramp.time(np.arange(spec.beats + 1, dtype=np.float64))) * sr
             ).astype(np.int64)
+            b_origin = pad - kick_shift
+            a_ctx0, a_ctx1 = 0, min(a_full.shape[1], pad + n + pad)
+            b_ctx0, b_ctx1 = 0, min(b_full.shape[1], b_origin + n + pad)
+            raw_swap = spec.metrics.get("mashup_swap_beat")
+            swap_b = int(round(raw_swap)) if raw_swap is not None else None
             mashup = _apply_vocal_mashup_shaping(
-                seg_a, seg_b, sr, beat_samples, max(1, grid_a.beats_per_bar), stem_cache_dir,
+                a_full[:, a_ctx0:a_ctx1],
+                b_full[:, b_ctx0:b_ctx1],
+                sr,
+                beat_samples,
+                max(1, grid_a.beats_per_bar),
+                stem_cache_dir,
+                n=n,
+                pad_before_a=pad - a_ctx0,
+                pad_before_b=b_origin - b_ctx0,
+                warm=warm,
+                bpm=0.5 * (ramp.bpm_start + ramp.bpm_end),
+                swap_beat=swap_b,
             )
         if mashup is not None:
-            core_a, core_b, mashup_vocal = mashup
+            core_a_w, core_b_w, mashup_vocal_w = mashup
+            a_sel = np.concatenate([ensure_stereo(core_a_w)[:, : warm + n], a_sel[:, warm + n :]], axis=1)
+            b_sel = np.concatenate([ensure_stereo(core_b_w)[:, : warm + n], b_sel[:, warm + n :]], axis=1)
         else:
             mode = "vocal_bridge_a" if spec.stem_mode == "vocal_mashup_a" else spec.stem_mode
             core_a, core_b = _apply_stem_transition_shaping(seg_a, seg_b, sr, mode, stem_cache_dir)
-        a_sel = np.concatenate([a_sel[:, :warm], ensure_stereo(core_a)[:, :n], a_sel[:, warm + n :]], axis=1)
-        b_sel = np.concatenate([b_sel[:, :warm], ensure_stereo(core_b)[:, :n], b_sel[:, warm + n :]], axis=1)
+            a_sel = np.concatenate([a_sel[:, :warm], ensure_stereo(core_a)[:, :n], a_sel[:, warm + n :]], axis=1)
+            b_sel = np.concatenate([b_sel[:, :warm], ensure_stereo(core_b)[:, :n], b_sel[:, warm + n :]], axis=1)
 
     # 7. Curvas de automação (DDSP / ML ou template equal-power)
     curves = spec.curves or AutomationCurves.equal_power(33)
@@ -1432,39 +1690,65 @@ def render_transition(
     b_eq = apply_3band_isolator(
         b_sel, sr, g_low=_curve("eq_b_low"), g_mid=_curve("eq_b_mid"), g_high=_curve("eq_b_high"), crossover=crossover,
     )
+    # Voz do mashup alinhada em fase com o isolador (e com o solo de A) via All-Pass idêntico
+    mashup_vocal = (
+        apply_isolator_allpass(ensure_stereo(mashup_vocal_w), crossover)[:, warm : warm + n]
+        if mashup_vocal_w is not None
+        else None
+    )
 
-    # Filtro ressonante DJ Color FX (Cytomic TPT-SVF)
-    a_flt = dj_color_filter(a_eq, sr, _curve("filter_a_knob"))[:, warm:]
-    b_flt = dj_color_filter(b_eq, sr, _curve("filter_b_knob"))[:, warm:]
+    # Filtro ressonante DJ Color FX (Cytomic TPT-SVF) — ignora knob DDSP no deck se já houver insert filter_sweep
+    has_insert_flt_a = spec.fx_out is not None and spec.fx_out.kind == "filter_sweep"
+    has_insert_flt_b = spec.fx_in is not None and spec.fx_in.kind == "filter_sweep"
+    a_flt = (
+        a_eq[:, warm:].copy()
+        if has_insert_flt_a
+        else dj_color_filter(a_eq, sr, _curve("filter_a_knob"))[:, warm:]
+    )
+    b_flt = (
+        b_eq[:, warm:].copy()
+        if has_insert_flt_b
+        else dj_color_filter(b_eq, sr, _curve("filter_b_knob"))[:, warm:]
+    )
 
     # 8. Roteamento estrito Pré-Fader (Insert / Stop-Deck) vs Pós-Fader (Caudas Echo/Reverb/Spiral e Sub-Drop)
     avg_bpm = 0.5 * (ramp.bpm_start + ramp.bpm_end)
     fx_a_wet = _hold_curve(curves.sample_curve("fx_a_wet", n), relock)
     fx_b_wet = _hold_curve(curves.sample_curve("fx_b_wet", n), relock)
+    # Sem degrau lógico em 0.05: usa a curva continuamente quando existir automação wet;
+    # somente quando o plano não traz curva wet (ex.: curves=None ou curva toda zerada de template) usa envio 1.0.
+    wet_send_a = fx_a_wet if (spec.curves is not None and float(np.max(fx_a_wet)) > 0.0) else None
+    wet_send_b = fx_b_wet if (spec.curves is not None and float(np.max(fx_b_wet)) > 0.0) else None
     post_fader_bus = np.zeros((2, n_ext), dtype=np.float32)
 
     if spec.fx_out is not None:
         if spec.fx_out.kind in POST_FADER_FX_KINDS:
             _accumulate_post_fader_wet(
-                post_fader_bus, a_flt, fx_a_wet, sr, avg_bpm, ramp, spec.fx_out, n, n_ext,
+                post_fader_bus, a_flt, wet_send_a, sr, avg_bpm, ramp, spec.fx_out, n, n_ext,
             )
         else:
+            # Deck A sai para gain_a=0 ao fim da virada: não puxa seco de volta se fx_out termina na borda final
             _apply_insert_fx(
                 a_flt, sr, avg_bpm, ramp, spec.fx_out, n, n_ext,
                 stop_deck_after=(spec.fx_out.kind in STOP_DECK_FX_KINDS),
+                return_to_dry_at_end=(spec.fx_out.at_beat + spec.fx_out.duration_beats < float(spec.beats) - 0.05),
             )
 
     if spec.fx_in is not None:
         if spec.fx_in.kind in POST_FADER_FX_KINDS:
             _accumulate_post_fader_wet(
-                post_fader_bus, b_flt, fx_b_wet, sr, avg_bpm, ramp, spec.fx_in, n, n_ext,
+                post_fader_bus, b_flt, wet_send_b, sr, avg_bpm, ramp, spec.fx_in, n, n_ext,
             )
         elif spec.fx_in.kind == "sub_drop":
             _inject_sub_drop_post_fader(
                 post_fader_bus, b_flt, sr, avg_bpm, ramp, spec.fx_in, n, n_ext,
             )
         else:
-            _apply_insert_fx(b_flt, sr, avg_bpm, ramp, spec.fx_in, n, n_ext, stop_deck_after=False)
+            _apply_insert_fx(
+                b_flt, sr, avg_bpm, ramp, spec.fx_in, n, n_ext,
+                stop_deck_after=False,
+                return_to_dry_at_end=True,
+            )
 
     # 9. Faders finais sample-accurate + soma do barramento Pós-Fader (caudas intactas mesmo com ga == 0.0)
     ga = _hold_curve(curves.sample_curve("gain_a", n), relock)[None, :]

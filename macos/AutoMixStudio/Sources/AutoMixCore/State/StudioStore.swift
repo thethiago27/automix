@@ -969,11 +969,11 @@ public final class StudioStore {
     }
 
     @discardableResult
-    public func saveAiGatewayKey(_ apiKey: String) async -> LlmReviewHealth? {
+    public func saveGeminiKey(_ apiKey: String) async -> LlmReviewHealth? {
         do {
-            let res = try await api.saveAiGatewayKey(apiKey)
+            let res = try await api.saveGeminiKey(apiKey)
             updateLlmHealth(res.llmReview)
-            pushToast("Chave da Vercel AI Gateway salva")
+            pushToast("Chave Gemini salva")
             return res.llmReview
         } catch {
             pushToast(error.localizedDescription, kind: .err)
@@ -982,9 +982,9 @@ public final class StudioStore {
     }
 
     @discardableResult
-    public func deleteAiGatewayKey() async -> LlmReviewHealth? {
+    public func deleteGeminiKey() async -> LlmReviewHealth? {
         do {
-            let res = try await api.deleteAiGatewayKey()
+            let res = try await api.deleteGeminiKey()
             updateLlmHealth(res.llmReview)
             pushToast("Chave salva removida")
             return res.llmReview

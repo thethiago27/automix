@@ -642,9 +642,15 @@ class StyleLearner:
         if isinstance(skip, dict):
             self._skip = {k: max(0, int(skip.get(k, 0) or 0)) for k in ("listening", "reviews", "edits")}
         self._reset_at = _opt_float(raw.get("reset_at"))
-        # O modelo salvo só vale se as fontes não mudaram desde o ajuste; senão o próximo uso refaz
-        if isinstance(raw.get("model"), dict) and raw.get("source_counts") == self._source_counts():
-            model = StylePreferenceModel.from_dict(raw["model"])
+        # O modelo salvo só vale se as fontes e o vocabulário não mudaram desde o ajuste; senão o próximo uso refaz
+        saved_model = raw.get("model")
+        if (
+            isinstance(saved_model, dict)
+            and raw.get("source_counts") == self._source_counts()
+            and list(saved_model.get("styles") or []) == list(_STYLES)
+            and saved_model.get("features_version") == FEATURES_VERSION
+        ):
+            model = StylePreferenceModel.from_dict(saved_model)
             stats_raw = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
             stats = PreferenceStats(**{k: int(stats_raw.get(k, 0)) for k in PreferenceStats().to_dict()})
             self._state = _LearnerState(model=model, stats=stats, fitted=True,

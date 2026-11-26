@@ -18,14 +18,16 @@ public struct CreateMixSheetView: View {
     @State private var addTrackFx: Bool = true
     @State private var allowLoops: Bool = true
     @State private var allowCuts: Bool = true
+    @State private var allowMashups: Bool = true
 
     @State private var autoReview: Bool = false
-    @State private var reviewModel: String = "anthropic/claude-sonnet-5.5"
+    @State private var reviewModel: String = "gemini-4-hydrogen"
     @State private var reviewApiKey: String = ""
     @State private var saveReviewApiKey: Bool = true
     @State private var savingKey: Bool = false
     @State private var keyError: String?
     @State private var reviewInstructions: String = ""
+    @State private var reviewAudioListen: Bool = false
 
     @State private var excludedTrackIds: Set<String> = []
     @State private var showAdvanced: Bool = false
@@ -347,7 +349,7 @@ public struct CreateMixSheetView: View {
                                 ? (llmHealth?.keySource == .saved
                                     ? "Chave salva no aplicativo (\(llmHealth?.keyHint ?? "configurada"))."
                                     : "Um modelo de linguagem confere e corrige o mix logo depois de criado.")
-                                : "Cole a chave \(llmHealth?.envVar ?? "AI_GATEWAY_API_KEY") abaixo ou defina no terminal."
+                                : "Cole a chave \(llmHealth?.envVar ?? "GEMINI_API_KEY") abaixo ou defina no terminal."
                         )
                         .font(.caption)
                         .foregroundStyle(Color.studioMuted)
@@ -451,6 +453,16 @@ public struct CreateMixSheetView: View {
                 }
                 .toggleStyle(.switch)
 
+                Toggle(isOn: $allowMashups) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Mashups automáticos nas transições")
+                        Text("Mantém a voz da música que sai sobre o instrumental da próxima (requer Demucs).")
+                            .font(.caption)
+                            .foregroundStyle(Color.studioMuted)
+                    }
+                }
+                .toggleStyle(.switch)
+
                 if let learning = store.learning, !learning.isEmpty {
                     Text(
                         planner == .llm
@@ -490,20 +502,20 @@ public struct CreateMixSheetView: View {
         }
 
         if llmHealth?.configured != true {
-            let envVar = llmHealth?.envVar ?? "AI_GATEWAY_API_KEY"
+            let envVar = llmHealth?.envVar ?? "GEMINI_API_KEY"
             LabeledContent("Chave \(envVar)") {
                 HStack(spacing: 8) {
                     SecureField(
                         "Chave \(envVar)",
                         text: $reviewApiKey,
-                        prompt: Text("vck_…")
+                        prompt: Text("AIza…")
                     )
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .studioNumericFont(.callout)
 
                     Button("Salvar") {
-                        Task { await saveGatewayKey() }
+                        Task { await saveGeminiKey() }
                     }
                     .buttonStyle(.bordered)
                     .disabled(reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
@@ -530,17 +542,31 @@ public struct CreateMixSheetView: View {
             )
         )
         .textFieldStyle(.roundedBorder)
+
+        Toggle(isOn: $reviewAudioListen) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(planner == .llm ? "Escuta real das músicas e transições" : "Escuta real das transições na revisão")
+                Text(
+                    planner == .llm
+                        ? "O Gemini ouve trechos das músicas ao montar o set, pré-ouve viradas candidatas e confere o áudio final."
+                        : "Envia o áudio das viradas para o Gemini ouvir e validar de ouvido."
+                )
+                    .font(.caption)
+                    .foregroundStyle(Color.studioMuted)
+            }
+        }
+        .toggleStyle(.switch)
     }
 
     // MARK: - Actions
 
-    private func saveGatewayKey() async {
+    private func saveGeminiKey() async {
         let trimmed = reviewApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         savingKey = true
         keyError = nil
         defer { savingKey = false }
-        if await store.saveAiGatewayKey(trimmed) != nil {
+        if await store.saveGeminiKey(trimmed) != nil {
             reviewApiKey = ""
         } else {
             keyError = "Não foi possível salvar a chave."
@@ -565,6 +591,7 @@ public struct CreateMixSheetView: View {
             addTrackFx: addTrackFx,
             allowLoops: allowLoops,
             allowCuts: allowCuts,
+            allowMashups: allowMashups,
             ddspSteps: ddspSteps,
             // No modo IA a revisão final é sempre feita pelo servidor; o toggle vale só para o motor
             autoReview: planner == .engine && autoReview,
@@ -572,6 +599,7 @@ public struct CreateMixSheetView: View {
             reviewApiKey: (needsAI && !trimmedKey.isEmpty) ? trimmedKey : nil,
             saveReviewApiKey: needsAI && !trimmedKey.isEmpty && saveReviewApiKey,
             reviewInstructions: (needsAI && !trimmedInstr.isEmpty) ? trimmedInstr : nil,
+            reviewAudioListen: needsAI && reviewAudioListen,
             planner: planner
         )
         dismiss()

@@ -506,7 +506,7 @@ def test_loop_modes_loop_in_dual_loop_creativity_diversity_and_drum_swap(tmp_pat
     assert plan_stem.transitions[0].style == "stem_vocal_bridge"
     assert plan_stem.transitions[0].use_stems is True
 
-    # Verifica agendamento de filter_sweep FX quando style == "filter_sweep"
+    # Verifica que style == "filter_sweep" usa as curvas DDSP de filtro sem duplicar fx_out="filter_sweep"
     flt_net = TransitionPolicyNet()
     with torch.no_grad():
         for p in flt_net.style_head.parameters():
@@ -518,8 +518,13 @@ def test_loop_modes_loop_in_dual_loop_creativity_diversity_and_drum_swap(tmp_pat
         mix_mode="club", creativity="subtle", ddsp_steps=15, model_path=flt_ckpt,
     )).plan([a, c])
     assert plan_flt.transitions[0].style == "filter_sweep"
-    assert plan_flt.transitions[0].fx_out is not None
-    assert plan_flt.transitions[0].fx_out.kind == "filter_sweep"
+    assert plan_flt.transitions[0].fx_out is None
+    assert plan_flt.transitions[0].curves is not None
+    fa = np.asarray(plan_flt.transitions[0].curves.filter_a_knob)
+    fb = np.asarray(plan_flt.transitions[0].curves.filter_b_knob)
+    assert float(np.min(fa)) >= -1e-6 and float(np.min(np.diff(fa))) >= -1e-6
+    assert float(np.max(fb)) <= 1e-6 and float(np.min(np.diff(fb))) >= -1e-6
+    assert max(float(np.max(np.abs(fa))), float(np.max(np.abs(fb)))) > 0.02
 
 
 def test_schedule_solo_fx_vocal_protection_and_secondary_drop() -> None:

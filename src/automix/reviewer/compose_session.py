@@ -29,7 +29,7 @@ from ..planner.auto import (
 )
 from ..planner.cue_selector import CuePairDecision, _track_drops, choose_transition_length, rank_cue_pairs
 from ..planner.directives import PlanDirectiveError, PlanDirectives, TransitionChoice
-from ..planner.mashup import check_mashup
+from ..planner.mashup import find_mashup_cue_pair, resolve_mashup_pitch
 from ..planner.sequencer import (
     edge_harmonic_score,
     effective_bpm_distance,
@@ -253,7 +253,11 @@ class ComposeSession:
         a, b = self.aliases[from_alias], self.aliases[to_alias]
         opt = self.plan_options
         beats = dec.transition_beats
-        hm = harmonic_compatibility(a.key, b.key, allow_pitch_shift=opt.allow_pitch_shift)
+        win_a = (dec.cue_out_a - beats, dec.cue_out_a)
+        win_b = (dec.cue_in_b, dec.cue_in_b + beats)
+        ka = a.key_at_range(*win_a) if a.has_modulation else a.key
+        kb = b.key_at_range(*win_b) if b.has_modulation else b.key
+        hm = harmonic_compatibility(ka, kb, allow_pitch_shift=opt.allow_pitch_shift)
         shift_b = hm.pitch_shift if opt.allow_pitch_shift else 0
         ctx = window_context(a, b, dec.cue_out_a, dec.cue_in_b, beats, dec.archetype, opt)
         style, learned = engine_style_for_window(
@@ -266,10 +270,18 @@ class ComposeSession:
             if s == "stem_vocal_bridge" and not self.stems_available:
                 continue
             allowed.append(s)
-        mash = check_mashup(
+        mash, _ = resolve_mashup_pitch(
             a, b, dec.cue_out_a, dec.cue_in_b, beats,
-            style="stem_vocal_bridge", pitch_a=0, pitch_b=shift_b, camelot_score=hm.score, b_scale=ctx.b_scale,
-            has_loops=False, creativity=opt.creativity, neural_stems=_demucs_available(),
+            style="stem_vocal_bridge",
+            pitch_a=0,
+            hm=hm,
+            allow_pitch_shift=opt.allow_pitch_shift,
+            b_scale=ctx.b_scale,
+            has_loops=False,
+            creativity=opt.creativity,
+            neural_stems=_demucs_available(),
+            delivers_drop_b=ctx.delivers_drop_b,
+            allow_mashups=opt.allow_mashups,
         )
         oid = self._option_id(from_alias, to_alias, dec)
         option = TransitionOption(
@@ -321,7 +333,7 @@ class ComposeSession:
         not_allowed = [s for s in TRANSITION_STYLES if s not in o.allowed_styles]
         if not_allowed:
             view["not_allowed"] = not_allowed
-        if _demucs_available():  # sem separação neural o mashup nunca cabe; o prompt já diz isso
+        if _demucs_available() and self.plan_options.allow_mashups:
             view["mashup_possible"] = o.mashup_possible
         return view
 
@@ -345,20 +357,44 @@ class ComposeSession:
             lengths = [None, *[x for x in AUTO_LENGTHS if x != suggested]]
         seen: set[tuple[int, int, int]] = set()
         views: list[dict[str, Any]] = []
+        neural_mashup = _demucs_available() and opt.allow_mashups and opt.creativity != "subtle"
         for req in lengths:
             ranked = rank_cue_pairs(
                 a, b, hm.score, min_cue_in_a=0, requested_beats=req, mix_mode=opt.mix_mode, creativity=opt.creativity,
             )
             taken = 0
+            len_has_mashup = False
             for dec in ranked:
                 win = (dec.cue_out_a, dec.cue_in_b, dec.transition_beats)
                 if win in seen:
                     continue
                 seen.add(win)
-                views.append(self._option_view(self._make_option(from_alias, to_alias, dec)))
+                opt_obj = self._make_option(from_alias, to_alias, dec)
+                len_has_mashup = len_has_mashup or opt_obj.mashup_possible
+                views.append(self._option_view(opt_obj))
                 taken += 1
                 if taken >= OPTIONS_PER_LENGTH:
                     break
+            if neural_mashup and not len_has_mashup:
+                len_beats = int(req if req is not None else suggested)
+                dedicated = find_mashup_cue_pair(
+                    a, b,
+                    pitch_a=0,
+                    allow_pitch_shift=opt.allow_pitch_shift,
+                    n_beats=len_beats,
+                    min_cue_in_a=0,
+                    min_drop_sustain_until=None,
+                    mix_mode=opt.mix_mode,
+                    creativity=opt.creativity,
+                    neural_stems=True,
+                    allow_mashups=True,
+                )
+                if dedicated is not None:
+                    m_dec = dedicated[0]
+                    win = (m_dec.cue_out_a, m_dec.cue_in_b, m_dec.transition_beats)
+                    if win not in seen:
+                        seen.add(win)
+                        views.append(self._option_view(self._make_option(from_alias, to_alias, m_dec)))
         result = {
             "from": from_alias,
             "to": to_alias,
@@ -429,6 +465,7 @@ class ComposeSession:
                 "index": None,
                 "message": f"envie exatamente {n_tr} transições (uma por par vizinho da ordem); vieram {len(picks)}",
             })
+        chain_pitch = [0] * len(order)
         for k, raw in enumerate(picks[:n_tr]):
             pick = Pick(
                 index=k,
@@ -449,17 +486,44 @@ class ComposeSession:
                 errors.append({"index": k, "pair": f"{pair[0]}->{pair[1]}",
                                "message": f"a opção '{pick.option_id}' é do par {o.from_alias}->{o.to_alias}"})
                 continue
+            a, b = self.aliases[pair[0]], self.aliases[pair[1]]
+            d = o.decision
+            win_a = (d.cue_out_a - d.transition_beats, d.cue_out_a)
+            win_b = (d.cue_in_b, d.cue_in_b + d.transition_beats)
+            ka = (a.key_at_range(*win_a) if a.has_modulation else a.key).transpose(chain_pitch[k])
+            kb = b.key_at_range(*win_b) if b.has_modulation else b.key
+            hm_chain = harmonic_compatibility(ka, kb, allow_pitch_shift=self.plan_options.allow_pitch_shift)
             if pick.mashup:
-                if not o.mashup_possible:
+                ctx = window_context(
+                    a, b, d.cue_out_a, d.cue_in_b, d.transition_beats, d.archetype, self.plan_options,
+                )
+                mash, mash_hm = resolve_mashup_pitch(
+                    a, b, d.cue_out_a, d.cue_in_b, d.transition_beats,
+                    style="stem_vocal_bridge",
+                    pitch_a=chain_pitch[k],
+                    hm=hm_chain,
+                    allow_pitch_shift=self.plan_options.allow_pitch_shift,
+                    b_scale=ctx.b_scale,
+                    has_loops=False,
+                    creativity=self.plan_options.creativity,
+                    neural_stems=_demucs_available(),
+                    delivers_drop_b=ctx.delivers_drop_b,
+                    allow_mashups=self.plan_options.allow_mashups,
+                )
+                if not mash.ok:
+                    suffix = f" (com pitch_shift {chain_pitch[k]:+d} vindo da faixa anterior)" if chain_pitch[k] else ""
                     errors.append({"index": k, "pair": f"{pair[0]}->{pair[1]}",
-                                   "message": f"mashup não cabe nesta janela ({o.mashup_note})"})
+                                   "message": f"mashup não cabe nesta janela ({mash.reason}){suffix}"})
                     continue
+                chain_pitch[k + 1] = mash_hm.pitch_shift if self.plan_options.allow_pitch_shift else 0
                 pick.style = "stem_vocal_bridge"
-            elif pick.style not in o.allowed_styles:
-                errors.append({"index": k, "pair": f"{pair[0]}->{pair[1]}",
-                               "message": f"estilo '{pick.style}' não permitido aqui; permitidos: "
-                                          f"{', '.join(o.allowed_styles)}"})
-                continue
+            else:
+                chain_pitch[k + 1] = hm_chain.pitch_shift if self.plan_options.allow_pitch_shift else 0
+                if pick.style not in o.allowed_styles:
+                    errors.append({"index": k, "pair": f"{pair[0]}->{pair[1]}",
+                                   "message": f"estilo '{pick.style}' não permitido aqui; permitidos: "
+                                              f"{', '.join(o.allowed_styles)}"})
+                    continue
             parsed[k] = pick
 
         first = order[0]
@@ -608,6 +672,57 @@ class ComposeSession:
             should_cancel=self.should_cancel,
         )
         return plan, list(planner.fallbacks), missing
+
+    def build_option_preview_plan(
+        self,
+        option_id: str,
+        *,
+        style: str | None = None,
+        mashup: bool = False,
+    ) -> tuple[MixPlan, TransitionOption, str]:
+        """Monta um mini-MixPlan de 2 faixas para pré-ouvir uma opção candidata de transição."""
+        clean_id = str(option_id).strip()
+        o = self.options.get(clean_id)
+        if o is None:
+            raise ValueError(f"opção '{option_id}' desconhecida: chame list_transition_options primeiro")
+
+        chosen_style = "stem_vocal_bridge" if mashup else str(style or o.automix_style).strip()
+        if mashup and not o.mashup_possible:
+            raise ValueError(f"mashup não está disponível nesta janela ({o.mashup_note or 'indisponível'})")
+        if not mashup and chosen_style not in o.allowed_styles:
+            raise ValueError(
+                f"estilo '{chosen_style}' não permitido nesta janela; permitidos: {', '.join(o.allowed_styles)}"
+            )
+
+        a, b = self.aliases[o.from_alias], self.aliases[o.to_alias]
+        d = o.decision
+        directives = PlanDirectives(
+            order=[a.file, b.file],
+            choices={
+                0: TransitionChoice(
+                    cue_out_a=d.cue_out_a,
+                    cue_in_b=d.cue_in_b,
+                    beats=d.transition_beats,
+                    style=chosen_style,  # type: ignore[arg-type]
+                    mashup=mashup,
+                )
+            },
+            first_cue_in=0,
+            origin="llm",
+        )
+        preview_opts = dataclasses.replace(
+            self.plan_options,
+            ddsp_steps=min(40, max(10, int(self.plan_options.ddsp_steps))),
+            dry_run=False,
+        )
+        plan = AutoMixPlanner(preview_opts).plan(
+            [a, b],
+            self.analysis_paths or None,
+            directives=directives,
+            strict=False,
+            should_cancel=self.should_cancel,
+        )
+        return plan, o, chosen_style
 
     def chosen(self) -> list[dict[str, Any]]:
         """As escolhas do envio montado (ou do último), para o relatório."""

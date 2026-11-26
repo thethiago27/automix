@@ -144,6 +144,23 @@ def test_gui_full_studio_workflow(tmp_path: Path) -> None:
     assert upd_tr_back.status_code == 200
     assert upd_tr_back.json()["plan"]["transitions"][0]["curves"]["gain_b"][0] == 0.0
 
+    # Troca para crossfade: limpa FX, loops e stems e aplica equal-power puro (EQ plano 1.0, filtro 0.0)
+    upd_tr_xf = client.put("/api/plan/transitions/0", json={"style": "crossfade"})
+    assert upd_tr_xf.status_code == 200
+    xf_data = upd_tr_xf.json()["plan"]["transitions"][0]
+    assert xf_data["style"] == "crossfade"
+    assert xf_data["fx_out"] is None and xf_data["fx_in"] is None
+    assert xf_data["loop_a"] is None and xf_data["loop_b"] is None
+    assert xf_data["use_stems"] is False and xf_data["stem_mode"] == "none"
+    assert all(v == 1.0 for v in xf_data["curves"]["eq_a_low"])
+    assert all(v == 1.0 for v in xf_data["curves"]["eq_b_low"])
+    assert all(v == 0.0 for v in xf_data["curves"]["filter_a_knob"])
+    assert all(v == 0.0 for v in xf_data["curves"]["filter_b_knob"])
+    opt_xf = client.post("/api/plan/transitions/0/optimize", json={"steps": 20, "style": "crossfade"})
+    assert opt_xf.status_code == 200
+    assert all(v == 1.0 for v in opt_xf.json()["plan"]["transitions"][0]["curves"]["eq_a_low"])
+    assert opt_xf.json()["ddsp_metrics"]["improvement_pct"] == 0.0
+
     # Restaura filter_sweep para seguir o fluxo
     upd_tr3 = client.put(
         "/api/plan/transitions/0",

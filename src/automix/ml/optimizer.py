@@ -8,15 +8,21 @@ import numpy as np
 import torch
 
 from ..cancellation import CancelCheck, raise_if_cancelled
-from ..domain import AutomationCurves, BeatSpectralProfile, LoopSpec, TransitionStyle
+from ..domain import AutomationCurves, BeatSpectralProfile, EffectSpec, LoopSpec, TransitionStyle
 from .ddsp_mixer import (
+    STYLE_FILTER_LIMITS,
     DecodedCurves,
     DifferentiableDJMixer,
     TransitionContext,
     build_transition_context,
     decode_mixer_params,
+    encode_monotonic_dec,
+    encode_monotonic_inc,
+    encode_signed_sweep,
 )
 from .losses import PsychoacousticMixLoss, weights_for_style
+
+_POST_FADER_FX_KINDS: frozenset[str] = frozenset({"echo_out", "spiral_echo", "reverb_wash"})
 
 
 def _logit(x: np.ndarray, eps: float = 1e-3) -> np.ndarray:
@@ -25,65 +31,79 @@ def _logit(x: np.ndarray, eps: float = 1e-3) -> np.ndarray:
 
 
 def _initial_raw_for_style(style: TransitionStyle, n_points: int) -> np.ndarray:
-    """Semente inicial musicalmente sensata para acelerar a convergência do otimizador DDSP."""
+    """Semente inicial musicalmente sensata (e estritamente monotônica em faders/filtros/wet)."""
     u = np.linspace(0.0, 1.0, n_points, dtype=np.float32)
     raw = np.zeros((1, n_points, 12), dtype=np.float32)
+    sign_a, max_a, sign_b, max_b = STYLE_FILTER_LIMITS[style]
+
+    # Envios wet começam praticamente fechados (salvo estilos com cauda pós-fader)
+    raw[0, 0, 10] = -4.0
+    raw[0, 0, 11] = -4.0
+    # Filtros começam fechados até o estilo semear uma varredura expressiva
+    raw[0, 0, 8] = -3.5
+    raw[0, 0, 9] = -3.5
 
     if style in ("bass_swap", "loop_out_blend"):
         tmpl = AutomationCurves.bass_swap_template(n_points, swap_u=0.5)
-        raw[0, :, 0] = _logit(np.asarray(tmpl.gain_a))
-        raw[0, :, 1] = _logit(np.asarray(tmpl.gain_b))
+        raw[0, :, 0] = encode_monotonic_dec(np.asarray(tmpl.gain_a))
+        raw[0, :, 1] = encode_monotonic_inc(np.asarray(tmpl.gain_b))
         raw[0, :, 2] = _logit(np.asarray(tmpl.eq_a_low) / 1.15)
         raw[0, :, 3] = _logit(np.asarray(tmpl.eq_a_mid) / 1.15)
         raw[0, :, 4] = _logit(np.asarray(tmpl.eq_a_high) / 1.15)
         raw[0, :, 5] = _logit(np.asarray(tmpl.eq_b_low) / 1.15)
         raw[0, :, 6] = _logit(np.asarray(tmpl.eq_b_mid) / 1.15)
         raw[0, :, 7] = _logit(np.asarray(tmpl.eq_b_high) / 1.15)
-        raw[0, :, 10:12] = -4.0
     elif style == "filter_sweep":
         # A varre HPF positivo saindo; B abre de LPF negativo para flat
-        raw[0, :, 0] = _logit(np.clip(1.0 - u ** 1.4, 0.02, 0.98))
-        raw[0, :, 1] = _logit(np.clip(u ** 0.75, 0.02, 0.98))
+        raw[0, :, 0] = encode_monotonic_dec(np.clip(1.0 - u ** 1.4, 0.0, 1.0))
+        raw[0, :, 1] = encode_monotonic_inc(np.clip(u ** 0.75, 0.0, 1.0))
         raw[0, :, 2:8] = 1.4  # EQ perto de 1.0
-        raw[0, :, 8] = 0.85 * (u ** 1.3)       # HPF crescendo na faixa A
-        raw[0, :, 9] = -0.65 * ((1.0 - u) ** 1.3)  # LPF abrindo na faixa B
-        raw[0, :, 10:12] = -4.0
+        raw[0, :, 8] = encode_signed_sweep(
+            0.78 * (u ** 1.3), increasing_mag=True, max_abs=max_a, fixed_sign=sign_a,
+        )
+        raw[0, :, 9] = encode_signed_sweep(
+            -0.62 * ((1.0 - u) ** 1.3), increasing_mag=False, max_abs=max_b, fixed_sign=sign_b,
+        )
     elif style == "echo_out":
         # Entrega mais rápida no último terço com cauda de eco pós-fader em A
-        raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(12.0 * (u - 0.62))))
-        raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-12.0 * (u - 0.52))))
+        raw[0, :, 0] = encode_monotonic_dec(1.0 / (1.0 + np.exp(12.0 * (u - 0.62))))
+        raw[0, :, 1] = encode_monotonic_inc(1.0 / (1.0 + np.exp(-12.0 * (u - 0.52))))
         raw[0, :, 2:8] = 1.2
-        raw[0, :, 10] = 2.0 * u - 0.5  # FX wet crescendo na saída de A
-        raw[0, :, 11] = -4.0
+        raw[0, :, 10] = encode_signed_sweep(
+            0.72 * (u ** 1.3), increasing_mag=True, max_abs=0.85, fixed_sign=1,
+        )
     elif style in ("vinyl_brake_cut", "backspin_cut"):
         # Fader A cai íngreme para ~0.0 exatamente em u = 0.50 (fim do freio/backspin!)
-        raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(28.0 * (u - 0.36))), eps=1e-4)
-        raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-24.0 * (u - 0.48))), eps=1e-4)
+        raw[0, :, 0] = encode_monotonic_dec(1.0 / (1.0 + np.exp(28.0 * (u - 0.36))), eps=1e-5)
+        raw[0, :, 1] = encode_monotonic_inc(1.0 / (1.0 + np.exp(-24.0 * (u - 0.48))), eps=1e-5)
         raw[0, :, 2:8] = 1.2
-        raw[0, :, 10:12] = -4.0
     elif style in ("drop_swap", "riser_drop_swap"):
         # Troca limpa e rápida exatamente no meio (u=0.5); riser_drop_swap adiciona HPF crescente em A
-        raw[0, :, 0] = _logit(1.0 / (1.0 + np.exp(18.0 * (u - 0.52))))
-        raw[0, :, 1] = _logit(1.0 / (1.0 + np.exp(-18.0 * (u - 0.48))))
+        raw[0, :, 0] = encode_monotonic_dec(1.0 / (1.0 + np.exp(18.0 * (u - 0.52))))
+        raw[0, :, 1] = encode_monotonic_inc(1.0 / (1.0 + np.exp(-18.0 * (u - 0.48))))
         raw[0, :, 2] = _logit(1.0 / (1.0 + np.exp(24.0 * (u - 0.5))))
         raw[0, :, 5] = _logit(1.0 / (1.0 + np.exp(-24.0 * (u - 0.5))))
         raw[0, :, 3:5] = 1.2
         raw[0, :, 6:8] = 1.2
-        raw[0, :, 10:12] = -4.0
         if style == "riser_drop_swap":
-            raw[0, :, 8] = 0.75 * (u ** 1.2)
-            raw[0, :, 10] = 1.8 * u - 0.4
+            raw[0, :, 8] = encode_signed_sweep(
+                0.68 * (u ** 1.2), increasing_mag=True, max_abs=max_a, fixed_sign=sign_a,
+            )
+    elif style == "crossfade":
+        tmpl = AutomationCurves.equal_power(n_points)
+        raw[0, :, 0] = encode_monotonic_dec(np.asarray(tmpl.gain_a))
+        raw[0, :, 1] = encode_monotonic_inc(np.asarray(tmpl.gain_b))
+        raw[0, :, 2:8] = _logit(np.full(n_points, 1.0 / 1.15, dtype=np.float32))[:, None]
     else:  # eq_blend / stem_vocal_bridge
         tmpl = AutomationCurves.equal_power(n_points)
-        raw[0, :, 0] = _logit(np.asarray(tmpl.gain_a))
-        raw[0, :, 1] = _logit(np.asarray(tmpl.gain_b))
+        raw[0, :, 0] = encode_monotonic_dec(np.asarray(tmpl.gain_a))
+        raw[0, :, 1] = encode_monotonic_inc(np.asarray(tmpl.gain_b))
         # Bass swap suave por padrão mesmo em eq_blend
         swap = 1.0 / (1.0 + np.exp(-14.0 * (u - 0.5)))
         raw[0, :, 2] = _logit((1.0 - swap) / 1.15)
         raw[0, :, 5] = _logit(swap / 1.15)
         raw[0, :, 3:5] = 1.2
         raw[0, :, 6:8] = 1.2
-        raw[0, :, 10:12] = -4.0
 
     return raw
 
@@ -135,6 +155,8 @@ def optimize_transition_ddsp(
     loop_b: LoopSpec | None = None,
     stem_mode: str = "none",
     b_scale: float = 1.0,
+    fx_out: EffectSpec | None = None,
+    fx_in: EffectSpec | None = None,
 ) -> tuple[AutomationCurves, dict[str, float]]:
     """Otimiza as curvas contínuas de mixagem via gradiente através do DifferentiableDJMixer.
 
@@ -150,33 +172,56 @@ def optimize_transition_ddsp(
     )
     mixer = DifferentiableDJMixer()
     loss_fn = PsychoacousticMixLoss(weights_for_style(style))
-    allow_filter = style in (
-        "filter_sweep",
-        "echo_out",
-        "drop_swap",
-        "vinyl_brake_cut",
-        "backspin_cut",
-        "riser_drop_swap",
-        "loop_out_blend",
-    )
+    sign_a, max_a, sign_b, max_b = STYLE_FILTER_LIMITS[style]
+    allow_filter = (sign_a != 0 and max_a > 0.0) or (sign_b != 0 and max_b > 0.0)
+    # Evita dupla filtragem quando um insert `filter_sweep` explícito já atua no deck
+    allow_filter_a = not (fx_out is not None and fx_out.kind == "filter_sweep")
+    allow_filter_b = not (fx_in is not None and fx_in.kind == "filter_sweep")
+    # Só ativa envio wet no DDSP quando o deck tem FX pós-fader (ou estilo `echo_out` sem fx_out explícito)
+    allow_fx_a = (fx_out.kind in _POST_FADER_FX_KINDS) if fx_out is not None else (style == "echo_out")
+    allow_fx_b = (fx_in.kind in _POST_FADER_FX_KINDS) if fx_in is not None else False
 
     # Baseline equal-power para auditoria objetiva
-    baseline_metrics = evaluate_curves(ctx, AutomationCurves.equal_power(n_points), style=style)
+    equal_power_curves = AutomationCurves.equal_power(n_points)
+    baseline_metrics = evaluate_curves(ctx, equal_power_curves, style=style)
+
+    if style == "crossfade":
+        # Crossfade limpo: equal-power puro (EQ plano 1.0, filtro 0.0, sem FX wet), sem esculpir bandas via DDSP
+        raise_if_cancelled(should_cancel)
+        base_total = max(1e-6, baseline_metrics["total"])
+        result_terms = dict(baseline_metrics)
+        result_terms["baseline_loss"] = base_total
+        result_terms["improvement_pct"] = 0.0
+        return equal_power_curves, result_terms
 
     if init_curves is not None and len(init_curves.u) == n_points:
         raw_init = np.zeros((1, n_points, 12), dtype=np.float32)
-        raw_init[0, :, 0] = _logit(np.asarray(init_curves.gain_a))
-        raw_init[0, :, 1] = _logit(np.asarray(init_curves.gain_b))
+        raw_init[0, :, 0] = encode_monotonic_dec(np.asarray(init_curves.gain_a))
+        raw_init[0, :, 1] = encode_monotonic_inc(np.asarray(init_curves.gain_b))
         raw_init[0, :, 2] = _logit(np.asarray(init_curves.eq_a_low) / 1.15)
         raw_init[0, :, 3] = _logit(np.asarray(init_curves.eq_a_mid) / 1.15)
         raw_init[0, :, 4] = _logit(np.asarray(init_curves.eq_a_high) / 1.15)
         raw_init[0, :, 5] = _logit(np.asarray(init_curves.eq_b_low) / 1.15)
         raw_init[0, :, 6] = _logit(np.asarray(init_curves.eq_b_mid) / 1.15)
         raw_init[0, :, 7] = _logit(np.asarray(init_curves.eq_b_high) / 1.15)
-        raw_init[0, :, 8] = np.arctanh(np.clip(np.asarray(init_curves.filter_a_knob) / 0.85, -0.95, 0.95))
-        raw_init[0, :, 9] = np.arctanh(np.clip(np.asarray(init_curves.filter_b_knob) / 0.85, -0.95, 0.95))
-        raw_init[0, :, 10] = _logit(np.asarray(init_curves.fx_a_wet) / 0.85)
-        raw_init[0, :, 11] = _logit(np.asarray(init_curves.fx_b_wet) / 0.85)
+        raw_init[0, :, 8] = encode_signed_sweep(
+            np.asarray(init_curves.filter_a_knob),
+            increasing_mag=True,
+            max_abs=max_a if max_a > 0.0 else 0.85,
+            fixed_sign=sign_a if sign_a != 0 else None,
+        )
+        raw_init[0, :, 9] = encode_signed_sweep(
+            np.asarray(init_curves.filter_b_knob),
+            increasing_mag=False,
+            max_abs=max_b if max_b > 0.0 else 0.85,
+            fixed_sign=sign_b if sign_b != 0 else None,
+        )
+        raw_init[0, :, 10] = encode_signed_sweep(
+            np.asarray(init_curves.fx_a_wet), increasing_mag=True, max_abs=0.85, fixed_sign=1,
+        )
+        raw_init[0, :, 11] = encode_signed_sweep(
+            np.asarray(init_curves.fx_b_wet), increasing_mag=False, max_abs=0.85, fixed_sign=1,
+        )
     else:
         raw_init = _initial_raw_for_style(style, n_points)
 
@@ -191,7 +236,15 @@ def optimize_transition_ddsp(
     for _ in range(steps):
         raise_if_cancelled(should_cancel)
         opt.zero_grad()
-        dec = decode_mixer_params(params, allow_filter=allow_filter)
+        dec = decode_mixer_params(
+            params,
+            allow_filter=allow_filter,
+            style=style,
+            allow_filter_a=allow_filter_a,
+            allow_filter_b=allow_filter_b,
+            allow_fx_a=allow_fx_a,
+            allow_fx_b=allow_fx_b,
+        )
         mix = mixer(ctx, dec)
         loss, terms = loss_fn(ctx, dec, mix)
         loss.backward()

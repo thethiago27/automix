@@ -154,6 +154,7 @@ public enum TransitionStyle: String, Codable, CaseIterable, Hashable, Sendable, 
     case loop_out_blend
     case backspin_cut
     case riser_drop_swap
+    case crossfade
 
     public var id: String { rawValue }
 }
@@ -1841,7 +1842,7 @@ public struct LlmModelOption: Codable, Hashable, Sendable, Identifiable {
 public enum KeySourceKind: String, Codable, Hashable, Sendable {
     case saved
     case env
-    case oidc
+    case vertex
     case none
 }
 
@@ -1873,7 +1874,7 @@ public struct LlmReviewHealth: Codable, Hashable, Sendable {
         available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? false
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
         configured = try c.decodeIfPresent(Bool.self, forKey: .configured) ?? false
-        envVar = try c.decodeIfPresent(String.self, forKey: .envVar) ?? "AI_GATEWAY_API_KEY"
+        envVar = try c.decodeIfPresent(String.self, forKey: .envVar) ?? "GEMINI_API_KEY"
         if let rawSource = try c.decodeIfPresent(String.self, forKey: .keySource) {
             keySource = KeySourceKind(rawValue: rawSource)
         } else {
@@ -1881,7 +1882,7 @@ public struct LlmReviewHealth: Codable, Hashable, Sendable {
         }
         keyHint = try c.decodeIfPresent(String.self, forKey: .keyHint)
         hasSavedKey = try c.decodeIfPresent(Bool.self, forKey: .hasSavedKey)
-        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? "anthropic/claude-sonnet-5.5"
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? "gemini-4-hydrogen"
         suggestedModels = try c.decodeIfPresent([LlmModelOption].self, forKey: .suggestedModels) ?? []
     }
 }

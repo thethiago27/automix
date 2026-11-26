@@ -84,13 +84,9 @@ def default_fx_for_style(style: TransitionStyle, beats: int, camelot_score: floa
             },
         )
     if style == "filter_sweep":
-        dur = float(min(8, max(2, beats // 2)))
-        return EffectSpec(
-            kind="filter_sweep",
-            at_beat=float(max(0.0, beats - dur)),
-            duration_beats=dur,
-            params={"mode": "hp", "start_hz": 75.0, "end_hz": 2400.0, "q": 1.45},
-        )
+        # A varredura de filtro é controlada pelas curvas DDSP (`filter_a_knob` / `filter_b_knob`),
+        # sem empilhar um insert `fx_out="filter_sweep"` duplicado.
+        return None
     if style == "vinyl_brake_cut":
         brake_len = float(min(2.0, max(1.0, beats * 0.25)))
         return EffectSpec(
@@ -195,7 +191,7 @@ class ReviewSession:
             b_scale = resolve_tempo_scale(ea.bpm, eb.bpm)
             if b_scale == 0.5 and (len(ana_b.profile) < 4 or eb.cue_in + 2 * tr.beats > len(ana_b.profile)):
                 b_scale = 1.0
-            if tr.use_stems and tr.stem_mode == "vocal_mashup_a":
+            if tr.style != "crossfade" and tr.use_stems and tr.stem_mode == "vocal_mashup_a":
                 # Mashup: os stems fazem a virada; as curvas abertas só são avaliadas, como no planner
                 curves = AutomationCurves.stem_mashup_template(33)
                 ddsp_m = evaluate_transition_curves(
@@ -231,6 +227,8 @@ class ReviewSession:
                     loop_b=tr.loop_b,
                     stem_mode=tr.stem_mode,
                     b_scale=b_scale,
+                    fx_out=tr.fx_out,
+                    fx_in=tr.fx_in,
                 )
             pa = ana_a.profile.slice_beats(ea.cue_out - tr.beats, ea.cue_out)
             pb = ana_b.profile.slice_beats(eb.cue_in, eb.cue_in + tr.beats)
@@ -248,9 +246,13 @@ class ReviewSession:
             }
         else:
             curves = (
-                AutomationCurves.bass_swap_template(33)
-                if tr.style == "bass_swap"
-                else (tr.curves or AutomationCurves.equal_power(33))
+                AutomationCurves.equal_power(33)
+                if tr.style == "crossfade"
+                else (
+                    AutomationCurves.bass_swap_template(33)
+                    if tr.style == "bass_swap"
+                    else (tr.curves or AutomationCurves.equal_power(33))
+                )
             )
             metrics = dict(tr.metrics)
             metrics["camelot_compat"] = round(hm.score, 4)
@@ -622,8 +624,17 @@ class ReviewSession:
         if not new_use_stems:
             new_stem_mode = "none"
 
-        # Auto-coerência quando muda para stem_vocal_bridge ou habilita use_stems com drum_swap
-        if new_style == "stem_vocal_bridge" and not new_use_stems and use_stems is None:
+        # Auto-coerência quando muda para stem_vocal_bridge, crossfade ou habilita use_stems com drum_swap
+        if (
+            style is not None
+            and style != old.style
+            and new_style == "crossfade"
+            and use_stems is None
+            and stem_mode is None
+        ):
+            new_use_stems = False
+            new_stem_mode = "none"
+        elif new_style == "stem_vocal_bridge" and not new_use_stems and use_stems is None:
             new_use_stems = True
             new_stem_mode = "vocal_bridge_a" if old_audit.vocal_b_mean < 0.20 else "vocal_duck_a"
         elif new_use_stems and new_stem_mode == "none" and stem_mode is None:
@@ -651,11 +662,15 @@ class ReviewSession:
             except (ValueError, KeyError) as exc:
                 return {"ok": False, "error": f"fx_out inválido: {exc}"}
         elif style is not None and style != old.style:
-            if new_style in ("echo_out", "vinyl_brake_cut", "backspin_cut", "riser_drop_swap", "filter_sweep"):
+            if new_style == "crossfade":
+                new_fx_out = None
+            elif new_style in ("echo_out", "vinyl_brake_cut", "backspin_cut", "riser_drop_swap"):
                 new_fx_out = default_fx_for_style(new_style, new_beats, old_audit.camelot_score)
-            elif new_style in ("bass_swap", "eq_blend", "drop_swap", "stem_vocal_bridge", "loop_out_blend"):
+            elif new_style in (
+                "bass_swap", "eq_blend", "filter_sweep", "drop_swap", "stem_vocal_bridge", "loop_out_blend",
+            ):
                 if new_fx_out is not None and new_fx_out.kind in (
-                    "vinyl_brake", "backspin", "echo_out", "spiral_echo", "reverb_wash", "noise_riser",
+                    "vinyl_brake", "backspin", "echo_out", "spiral_echo", "reverb_wash", "noise_riser", "filter_sweep",
                 ):
                     new_fx_out = None
         elif new_fx_out is not None and new_fx_out.at_beat + new_fx_out.duration_beats > new_beats:
@@ -673,6 +688,8 @@ class ReviewSession:
                 new_fx_in = _parse_effect(fx_in, max_end=float(new_beats), min_start=0.0)
             except (ValueError, KeyError) as exc:
                 return {"ok": False, "error": f"fx_in inválido: {exc}"}
+        elif style is not None and style != old.style and new_style == "crossfade":
+            new_fx_in = None
         elif new_fx_in is not None and new_fx_in.at_beat + new_fx_in.duration_beats > new_beats:
             dur = min(new_fx_in.duration_beats, float(max(2, new_beats // 2)))
             new_fx_in = EffectSpec(kind=new_fx_in.kind, at_beat=0.0, duration_beats=dur, params=dict(new_fx_in.params))
@@ -686,6 +703,8 @@ class ReviewSession:
                 new_loop_a = LoopSpec.from_dict({**loop_a, "role": loop_a.get("role", "loop_out")})
             except (ValueError, KeyError) as exc:
                 return {"ok": False, "error": f"loop_a inválido: {exc}"}
+        elif style is not None and style != old.style and new_style == "crossfade":
+            new_loop_a = None
         elif style == "loop_out_blend" and new_loop_a is None:
             ana_a = self._analysis_for(ea)
             if ana_a is not None:
@@ -707,6 +726,8 @@ class ReviewSession:
                 new_loop_b = LoopSpec.from_dict({**loop_b, "role": loop_b.get("role", "loop_in")})
             except (ValueError, KeyError) as exc:
                 return {"ok": False, "error": f"loop_b inválido: {exc}"}
+        elif style is not None and style != old.style and new_style == "crossfade":
+            new_loop_b = None
         elif (
             style is not None
             and new_loop_b is None
@@ -753,6 +774,11 @@ class ReviewSession:
                     fx=tk.fx, loops=tk.loops, cuts=kept_cuts,
                 )
 
+        initial_curves = (
+            AutomationCurves.equal_power(33)
+            if (style is not None and style != old.style and new_style == "crossfade")
+            else old.curves
+        )
         candidate.transitions[transition_index] = TransitionSpec(
             from_id=old.from_id,
             to_id=old.to_id,
@@ -765,7 +791,7 @@ class ReviewSession:
             fx_in=new_fx_in,
             loop_a=new_loop_a,
             loop_b=new_loop_b,
-            curves=old.curves,
+            curves=initial_curves,
             metrics=dict(old.metrics),
         )
 

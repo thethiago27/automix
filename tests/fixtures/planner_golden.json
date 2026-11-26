@@ -351,7 +351,7 @@
    "Setlist otimizado (4 faixas, arco=warmup_peak_cooldown, modo=festival, criatividade=festival).",
    "t1->t2: riser_drop_swap [FX:noise_riser] (16 batidas, 124.0->124.5 BPM, 8A->8A [exact], DDSP <otimizado>).",
    "t2->t3: riser_drop_swap [FX:noise_riser] (16 batidas, 124.5->125.5 BPM, 8A->9A [adjacent_fifth], DDSP <otimizado>).",
-   "t3->t4: filter_sweep [FX:filter_sweep] (16 batidas, 125.5->125.0 BPM, 9A->9A [exact], DDSP <otimizado>)."
+   "t3->t4: filter_sweep (16 batidas, 125.5->125.0 BPM, 9A->9A [exact], DDSP <otimizado>)."
   ],
   "tracks": [
    {
@@ -520,17 +520,6 @@
    {
     "beats": 16,
     "from": "t3",
-    "fx_out": {
-     "at_beat": 8.0,
-     "duration_beats": 8.0,
-     "kind": "filter_sweep",
-     "params": {
-      "end_hz": 2400.0,
-      "mode": "hp",
-      "q": 1.45,
-      "start_hz": 75.0
-     }
-    },
     "metrics": {
      "camelot_compat": 1.0,
      "harmonic_clash": 0.0,
@@ -558,7 +547,7 @@
    "Setlist otimizado (4 faixas, arco=ascending, modo=club, criatividade=club).",
    "t1->t2: riser_drop_swap [FX:noise_riser] (16 batidas, 124.0->124.5 BPM, 8A->8A [exact], DDSP <otimizado>).",
    "t2->t3: riser_drop_swap [FX:noise_riser] (16 batidas, 124.5->125.0 BPM, 8A->9A [adjacent_fifth], DDSP <otimizado>).",
-   "t3->t4: filter_sweep [FX:filter_sweep] (16 batidas, 125.0->125.5 BPM, 9A->9A [exact], DDSP <otimizado>)."
+   "t3->t4: filter_sweep (16 batidas, 125.0->125.5 BPM, 9A->9A [exact], DDSP <otimizado>)."
   ],
   "tracks": [
    {
@@ -761,17 +750,6 @@
    {
     "beats": 16,
     "from": "t3",
-    "fx_out": {
-     "at_beat": 8.0,
-     "duration_beats": 8.0,
-     "kind": "filter_sweep",
-     "params": {
-      "end_hz": 2400.0,
-      "mode": "hp",
-      "q": 1.45,
-      "start_hz": 75.0
-     }
-    },
     "metrics": {
      "camelot_compat": 1.0,
      "harmonic_clash": 0.0,
@@ -1371,7 +1349,7 @@
    "Setlist otimizado (4 faixas, arco=warmup_peak_cooldown, modo=quick_mix, criatividade=club).",
    "t1->t2: riser_drop_swap [FX:noise_riser] (16 batidas, 124.0->124.5 BPM, 8A->8A [exact], DDSP <otimizado>).",
    "t2->t3: riser_drop_swap [FX:noise_riser] (16 batidas, 124.5->125.5 BPM, 8A->9A [adjacent_fifth], DDSP <otimizado>).",
-   "t3->t4: filter_sweep [FX:filter_sweep] (16 batidas, 125.5->125.0 BPM, 9A->9A [exact], DDSP <otimizado>)."
+   "t3->t4: filter_sweep (16 batidas, 125.5->125.0 BPM, 9A->9A [exact], DDSP <otimizado>)."
   ],
   "tracks": [
    {
@@ -1520,17 +1498,6 @@
    {
     "beats": 16,
     "from": "t3",
-    "fx_out": {
-     "at_beat": 8.0,
-     "duration_beats": 8.0,
-     "kind": "filter_sweep",
-     "params": {
-      "end_hz": 2400.0,
-      "mode": "hp",
-      "q": 1.45,
-      "start_hz": 75.0
-     }
-    },
     "metrics": {
      "camelot_compat": 1.0,
      "harmonic_clash": 0.0,
@@ -1616,7 +1583,7 @@
    "Estilo e inicialização guiados por TransitionPolicyNet (<tmp>/const_0.pt).",
    "t1->t2: bass_swap (64 batidas, 124.0->125.0 BPM, 8A->8A [exact], DDSP <otimizado>).",
    "t2->t3: bass_swap (64 batidas, 125.0->125.5 BPM, 8A->9A [adjacent_fifth], DDSP <otimizado>).",
-   "t3->t4: filter_sweep [FX:filter_sweep] (64 batidas, 125.5->126.0 BPM, 9A->10A [adjacent_fifth], DDSP <otimizado>).",
+   "t3->t4: filter_sweep (64 batidas, 125.5->126.0 BPM, 9A->10A [adjacent_fifth], DDSP <otimizado>).",
    "t4->t5: bass_swap (64 batidas, 126.0->124.5 BPM, 10A->10B [pitch_shift(+1):relative], DDSP <otimizado>)."
   ],
   "tracks": [
@@ -1775,17 +1742,6 @@
    {
     "beats": 64,
     "from": "t3",
-    "fx_out": {
-     "at_beat": 56.0,
-     "duration_beats": 8.0,
-     "kind": "filter_sweep",
-     "params": {
-      "end_hz": 2400.0,
-      "mode": "hp",
-      "q": 1.45,
-      "start_hz": 75.0
-     }
-    },
     "metrics": {
      "camelot_compat": 0.92,
      "harmonic_clash": 0.317,

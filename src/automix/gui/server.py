@@ -87,9 +87,9 @@ from ..reviewer import (
     audit_mix_plan,
     compose_mix_plan,
     composed_transitions_for_training,
-    delete_saved_gateway_key,
+    delete_saved_gemini_key,
     delete_saved_review,
-    get_gateway_status,
+    get_llm_status,
     list_saved_reviews,
     load_saved_review,
     record_review_for_training,
@@ -97,7 +97,7 @@ from ..reviewer import (
     review_mix_plan,
     reviewed_transitions_from_result,
     save_compose_failure_archive,
-    save_gateway_key,
+    save_gemini_key,
     save_review_archive,
 )
 from ..reviewer.session import default_fx_for_style
@@ -166,6 +166,7 @@ class AutoPlanRequest(BaseModel):
     add_track_fx: bool = True
     allow_loops: bool = True
     allow_cuts: bool = True
+    allow_mashups: bool = True
     ddsp_steps: int = Field(default=100, ge=10, le=500)
     model_path: str | None = None  # ignorado: o app usa o modelo embutido (a CLI ainda aceita `--model`)
     auto_review: bool = False
@@ -175,6 +176,7 @@ class AutoPlanRequest(BaseModel):
     review_instructions: str | None = None
     review_allow_reorder: bool = True
     review_audio_audit: bool = False
+    review_audio_listen: bool = False
     review_max_turns: int = Field(default=10, ge=1, le=20)
     # Quem monta o mix: o motor AutoMix ("engine") ou a IA ("llm", que usa `review_model`/`review_api_key`/
     # `review_instructions` e sempre termina com o ajuste da revisão, sem reordenar)
@@ -191,10 +193,11 @@ class ReviewPlanRequest(BaseModel):
     allow_reorder: bool = True
     allow_audio_audit: bool = True
     include_diagnostic_image: bool = False
+    include_transition_audio: bool = False
     user_instructions: str | None = None
 
 
-class SaveGatewayKeyRequest(BaseModel):
+class SaveGeminiKeyRequest(BaseModel):
     api_key: str
 
 
@@ -861,21 +864,21 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             "effects": list(EFFECT_KINDS),
             "mix_modes": list(MIX_MODES),
             "creativity_levels": list(CREATIVITY_LEVELS),
-            "llm_review": get_gateway_status(studio_root=studio.studio_root),
+            "llm_review": get_llm_status(studio_root=studio.studio_root),
         }
 
-    @app.put("/api/settings/ai-gateway-key")
-    def put_ai_gateway_key(req: SaveGatewayKeyRequest) -> dict[str, Any]:
+    @app.put("/api/settings/gemini-key")
+    def put_gemini_key(req: SaveGeminiKeyRequest) -> dict[str, Any]:
         try:
-            save_gateway_key(req.api_key, studio_root=studio.studio_root)
+            save_gemini_key(req.api_key, studio_root=studio.studio_root)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"llm_review": get_gateway_status(studio_root=studio.studio_root)}
+        return {"llm_review": get_llm_status(studio_root=studio.studio_root)}
 
-    @app.delete("/api/settings/ai-gateway-key")
-    def remove_ai_gateway_key() -> dict[str, Any]:
-        delete_saved_gateway_key(studio_root=studio.studio_root)
-        return {"llm_review": get_gateway_status(studio_root=studio.studio_root)}
+    @app.delete("/api/settings/gemini-key")
+    def remove_gemini_key() -> dict[str, Any]:
+        delete_saved_gemini_key(studio_root=studio.studio_root)
+        return {"llm_review": get_llm_status(studio_root=studio.studio_root)}
 
     @app.get("/api/reviews")
     def list_project_reviews() -> dict[str, Any]:
@@ -1229,7 +1232,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         if uses_llm and req.review_api_key and req.review_api_key.strip() and req.save_review_api_key:
-            save_gateway_key(req.review_api_key, studio_root=studio.studio_root)
+            save_gemini_key(req.review_api_key, studio_root=studio.studio_root)
 
         analyses = [r.analysis for r in selected]
         ana_paths = {r.analysis.file: str(r.analysis_json) for r in selected if r.analysis_json}
@@ -1247,6 +1250,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 add_track_fx=req.add_track_fx,
                 allow_loops=req.allow_loops,
                 allow_cuts=req.allow_cuts,
+                allow_mashups=req.allow_mashups,
                 ddsp_steps=req.ddsp_steps,
                 base_dir=studio.workspace_dir,
                 # Modelo embutido (sem treino manual): igual à regra até o usuário mostrar preferir outro estilo
@@ -1296,6 +1300,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     ddsp_steps=req.ddsp_steps,
                     allow_reorder=allow_reorder,
                     allow_audio_audit=req.review_audio_audit,
+                    include_transition_audio=req.review_audio_listen,
                     user_instructions=req.review_instructions,
                     base_dir=studio.workspace_dir,
                     studio_root=studio.studio_root,
@@ -1402,6 +1407,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                         model_id=req.review_model,
                         api_key=req.review_api_key,
                         max_turns=req.compose_max_turns,
+                        include_audio_listen=req.review_audio_listen,
                         user_instructions=req.review_instructions,
                         studio_root=studio.studio_root,
                     ),
@@ -1409,6 +1415,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     progress=_compose_log,
                     should_cancel=job.should_cancel,
                     analysis_paths=ana_paths,
+                    stem_cache_dir=studio.stem_cache_dir,
                 )
             except ComposeFailed as exc:
                 details = getattr(exc, "details", None)
@@ -1477,7 +1484,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
     @app.post("/api/plan/review")
     def review_active_plan(req: ReviewPlanRequest, if_match: IfMatch = None) -> dict[str, Any]:
-        """Executa revisão e correção automática do MixPlan ativo via LLM (Vercel AI Gateway).
+        """Executa revisão e correção automática do MixPlan ativo via Google Gemini (Antigravity SDK).
 
         A revisão trabalha sobre uma cópia do plano na versão lida agora; no fim, só aplica se o plano
         ainda está nessa versão (`_finish_review`).
@@ -1494,7 +1501,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             if plan is None:
                 raise HTTPException(status_code=400, detail="Crie um mix antes de pedir a revisão da IA.")
             if req.api_key and req.api_key.strip() and req.save_api_key:
-                save_gateway_key(req.api_key, studio_root=studio.studio_root)
+                save_gemini_key(req.api_key, studio_root=studio.studio_root)
             plan_snapshot = copy.deepcopy(plan)
             analyses_map = _collect_plan_analyses_from_studio()
             base_dir = studio.plan_base_dir
@@ -1524,6 +1531,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     allow_reorder=req.allow_reorder,
                     allow_audio_audit=req.allow_audio_audit,
                     include_diagnostic_image=req.include_diagnostic_image,
+                    include_transition_audio=req.include_transition_audio,
                     user_instructions=req.user_instructions,
                     base_dir=base_dir,
                     studio_root=studio.studio_root,
@@ -1878,8 +1886,17 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         if not use_stems:
             stem_mode = "none"
 
-        # Auto-coerência de stems ao mudar para stem_vocal_bridge sem explicitar use_stems/stem_mode
+        # Auto-coerência de stems ao mudar para crossfade ou stem_vocal_bridge sem explicitar use_stems/stem_mode
         if (
+            req.style is not None
+            and req.style != old.style
+            and style == "crossfade"
+            and req.use_stems is None
+            and req.stem_mode is None
+        ):
+            use_stems = False
+            stem_mode = "none"
+        elif (
             req.style is not None
             and req.style != old.style
             and style == "stem_vocal_bridge"
@@ -1912,12 +1929,24 @@ def create_app(state: StudioState | None = None) -> FastAPI:
 
         # Auto-coerência de FX e Loops ao trocar de estilo pela interface sem especificar manualmente
         if req.style is not None and req.style != old.style:
-            if req.fx_out is None and not req.clear_fx_out:
-                if style in ("echo_out", "vinyl_brake_cut", "backspin_cut", "riser_drop_swap", "filter_sweep"):
+            if style == "crossfade":
+                if req.fx_out is None and not req.clear_fx_out:
+                    fx_out = None
+                if req.fx_in is None and not req.clear_fx_in:
+                    fx_in = None
+                if req.loop_a is None and not req.clear_loop_a:
+                    loop_a = None
+                if req.loop_b is None and not req.clear_loop_b:
+                    loop_b = None
+            elif req.fx_out is None and not req.clear_fx_out:
+                if style in ("echo_out", "vinyl_brake_cut", "backspin_cut", "riser_drop_swap"):
                     fx_out = default_fx_for_style(style, beats)  # type: ignore[arg-type]
-                elif style in ("bass_swap", "eq_blend", "drop_swap", "stem_vocal_bridge", "loop_out_blend"):
+                elif style in (
+                    "bass_swap", "eq_blend", "filter_sweep", "drop_swap", "stem_vocal_bridge", "loop_out_blend",
+                ):
                     if fx_out is not None and fx_out.kind in (
                         "vinyl_brake", "backspin", "echo_out", "spiral_echo", "reverb_wash", "noise_riser",
+                        "filter_sweep",
                     ):
                         fx_out = None
             if style == "loop_out_blend" and loop_a is None and not req.clear_loop_a:
@@ -1951,6 +1980,9 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             curves = AutomationCurves.equal_power(33)
         elif req.template == "bass_swap":
             curves = AutomationCurves.bass_swap_template(33)
+        elif req.style is not None and req.style != old.style and style == "crossfade":
+            # Crossfade limpo: substitui curvas anteriores de EQ/filtro por equal-power puro
+            curves = AutomationCurves.equal_power(33)
         elif stem_mode == "vocal_mashup_a" and old.stem_mode != "vocal_mashup_a":
             # No mashup os stems fazem a virada; com as curvas antigas o fader de B entraria devagar demais
             curves = AutomationCurves.stem_mashup_template(33)
@@ -2048,7 +2080,21 @@ def create_app(state: StudioState | None = None) -> FastAPI:
         kb = rec_b.analysis.key.transpose(tr_b.pitch_shift_semitones)
         hm = harmonic_compatibility(ka, kb, allow_pitch_shift=False)
 
-        if old.use_stems and old.stem_mode == "vocal_mashup_a":
+        use_stems = old.use_stems
+        stem_mode = old.stem_mode
+        fx_out = old.fx_out
+        fx_in = old.fx_in
+        loop_a = old.loop_a
+        loop_b = old.loop_b
+        if style == "crossfade" and style != old.style:
+            use_stems = False
+            stem_mode = "none"
+            fx_out = None
+            fx_in = None
+            loop_a = None
+            loop_b = None
+
+        if style != "crossfade" and use_stems and stem_mode == "vocal_mashup_a":
             # Mashup: os stems fazem a virada; otimizar os faders faria B entrar devagar sob a voz de A
             curves = AutomationCurves.stem_mashup_template(33)
             ddsp_metrics = evaluate_transition_curves(
@@ -2062,7 +2108,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 bpm_a=tr_a.bpm,
                 bpm_b=tr_b.bpm,
                 camelot_score=hm.score,
-                stem_mode=old.stem_mode,
+                stem_mode=stem_mode,
             )
         else:
             curves, ddsp_metrics = optimize_transition_ddsp(
@@ -2076,6 +2122,11 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                 bpm_b=tr_b.bpm,
                 camelot_score=hm.score,
                 steps=req.steps,
+                loop_a=loop_a,
+                loop_b=loop_b,
+                stem_mode=stem_mode,
+                fx_out=fx_out,
+                fx_in=fx_in,
             )
 
         full_metrics = _evaluate_transition_metrics(studio, plan, idx, curves, style, old.beats)
@@ -2087,12 +2138,12 @@ def create_app(state: StudioState | None = None) -> FastAPI:
             style=style,  # type: ignore[arg-type]
             beats=old.beats,
             tempo_ramp=old.tempo_ramp,
-            use_stems=old.use_stems,
-            stem_mode=old.stem_mode,
-            fx_out=old.fx_out,
-            fx_in=old.fx_in,
-            loop_a=old.loop_a,
-            loop_b=old.loop_b,
+            use_stems=use_stems,
+            stem_mode=stem_mode,
+            fx_out=fx_out,
+            fx_in=fx_in,
+            loop_a=loop_a,
+            loop_b=loop_b,
             curves=curves,
             metrics=full_metrics,
         )
@@ -2467,6 +2518,7 @@ def create_app(state: StudioState | None = None) -> FastAPI:
                     style=style, bpm_a=entry_a.bpm, bpm_b=entry_b.bpm, camelot_score=camelot,
                     steps=120, init_curves=None, should_cancel=job.should_cancel,
                     loop_a=stub.loop_a, loop_b=stub.loop_b, stem_mode=stub.stem_mode, b_scale=b_scale,
+                    fx_out=stub.fx_out, fx_in=stub.fx_in,
                 )
                 variants[side] = _style_variant(plan, idx, style, curves, camelot, base_dir=base_dir)
             studio.jobs.update(job, progress=0.45, message=ab_test_step(1))

@@ -104,7 +104,7 @@ class TransitionPolicyNet(nn.Module):
         ctx: TransitionContext,
         allow_filter: bool = True,
     ) -> tuple[TransitionStyle, dict[TransitionStyle, float], AutomationCurves]:
-        """Executa inferência para uma única transição (retrocompatível com checkpoints de 7 ou 10 estilos)."""
+        """Executa inferência para uma única transição (retrocompatível com checkpoints de 7, 10 ou 11 estilos)."""
         self.eval()
         device = next(self.parameters()).device
         logits, dec = self.forward(ctx.seq_features.to(device), allow_filter=allow_filter)

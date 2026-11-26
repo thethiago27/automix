@@ -16,7 +16,8 @@ final class ModelDecodingTests: XCTestCase {
           "has_ffmpeg": true,
           "styles": [
             "bass_swap", "eq_blend", "filter_sweep", "echo_out", "stem_vocal_bridge",
-            "drop_swap", "vinyl_brake_cut", "loop_out_blend", "backspin_cut", "riser_drop_swap"
+            "drop_swap", "vinyl_brake_cut", "loop_out_blend", "backspin_cut", "riser_drop_swap",
+            "crossfade"
           ],
           "effects": [
             "filter_sweep", "echo_out", "reverb_wash", "beat_repeat", "vinyl_brake",
@@ -27,16 +28,16 @@ final class ModelDecodingTests: XCTestCase {
           "creativity_levels": ["subtle", "club", "festival"],
           "llm_review": {
             "available": true,
-            "provider": "vercel-ai-gateway",
+            "provider": "google-antigravity",
             "configured": true,
-            "env_var": "AI_GATEWAY_API_KEY",
+            "env_var": "GEMINI_API_KEY",
             "key_source": "saved",
-            "key_hint": "vck_...9x2a",
+            "key_hint": "AIza...9x2a",
             "has_saved_key": true,
-            "default_model": "anthropic/claude-sonnet-4.5",
+            "default_model": "gemini-4-hydrogen",
             "suggested_models": [
-              {"id": "anthropic/claude-sonnet-4.5", "label": "Claude Sonnet 4.5", "note": "Equilibrado"},
-              {"id": "openai/gpt-5", "label": "GPT-5", "note": "Raciocínio profundo"}
+              {"id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen", "note": "Equilibrado"},
+              {"id": "gemini-4-neon", "label": "Gemini 4 Neon", "note": "Raciocínio multimodal"}
             ]
           }
         }
@@ -47,13 +48,14 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(health.device, "mps")
         XCTAssertEqual(health.activeProjectId, "proj-1")
         XCTAssertTrue(health.hasFfmpeg)
-        XCTAssertEqual(health.styles.count, 10)
+        XCTAssertEqual(health.styles.count, 11)
+        XCTAssertTrue(health.styles.contains(.crossfade))
         XCTAssertEqual(health.effects.count, 15)
         XCTAssertEqual(health.mixModes, [.full, .club, .quick_mix, .festival])
         XCTAssertEqual(health.creativityLevels, [.subtle, .club, .festival])
         XCTAssertEqual(health.llmReview?.available, true)
         XCTAssertEqual(health.llmReview?.keySource, .saved)
-        XCTAssertEqual(health.llmReview?.keyHint, "vck_...9x2a")
+        XCTAssertEqual(health.llmReview?.keyHint, "AIza...9x2a")
         XCTAssertEqual(health.llmReview?.hasSavedKey, true)
         XCTAssertEqual(health.llmReview?.suggestedModels.count, 2)
     }
@@ -592,7 +594,7 @@ final class ModelDecodingTests: XCTestCase {
           "project_id": "proj-1",
           "project_name": "Club Friday",
           "plan_path": "/tmp/proj/mix.yaml",
-          "model_id": "anthropic/claude-sonnet-4.5",
+          "model_id": "gemini-4-neon",
           "verdict": "improved",
           "summary": "Corrigidos os conflitos de grave e alinhamento de compasso.",
           "highlights": ["Bass clash reduzido em 62%"],
@@ -743,7 +745,7 @@ final class ModelDecodingTests: XCTestCase {
         {
           "review": {
             "review_id": "rev_pending_1",
-            "model_id": "anthropic/claude-sonnet-4.5",
+            "model_id": "gemini-4-neon",
             "verdict": "impeccable",
             "summary": "Ótima estrutura, pequenos ajustes sugeridos.",
             "highlights": ["Transição 1 impecável"],

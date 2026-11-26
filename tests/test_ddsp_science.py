@@ -137,14 +137,16 @@ def test_tension_release_loss_allows_predrop_dip_and_full_release() -> None:
     u = np.linspace(0.0, 1.0, t)
 
     # Curva plana (sem dip pré-drop)
+    from automix.ml.ddsp_mixer import encode_monotonic_dec, encode_monotonic_inc
+
     ga_flat = np.cos(0.5 * np.pi * u)
     gb_flat = np.sin(0.5 * np.pi * u)
     flat_raw = torch.zeros((1, t, 12))
-    flat_raw[0, :, 0] = torch.logit(torch.tensor(np.clip(ga_flat, 1e-3, 1 - 1e-3)))
-    flat_raw[0, :, 1] = torch.logit(torch.tensor(np.clip(gb_flat, 1e-3, 1 - 1e-3)))
+    flat_raw[0, :, 0] = torch.from_numpy(encode_monotonic_dec(ga_flat))
+    flat_raw[0, :, 1] = torch.from_numpy(encode_monotonic_inc(gb_flat))
     flat_raw[0, :, 2:8] = 1.5
-    flat_raw[0, :, 10:12] = -6.0
-    dec_flat = decode_mixer_params(flat_raw, allow_filter=False)
+    flat_raw[0, 0, 10:12] = -6.0
+    dec_flat = decode_mixer_params(flat_raw, allow_filter=False, allow_fx_a=False, allow_fx_b=False)
 
     # Curva com dip de -7.5 dB no Low em u ∈ [0.25, 0.50) e soltura plena em u ≥ 0.50
     dip_amp = np.ones(t, dtype=np.float32)
@@ -158,16 +160,16 @@ def test_tension_release_loss_allows_predrop_dip_and_full_release() -> None:
     eq_b_low = np.where(u < 0.50, 0.01, 1.0)
 
     dip_raw = torch.zeros((1, t, 12))
-    dip_raw[0, :, 0] = torch.logit(torch.tensor(np.clip(ga_dip, 1e-3, 1 - 1e-3)))
-    dip_raw[0, :, 1] = torch.logit(torch.tensor(np.clip(gb_dip, 1e-3, 1 - 1e-3)))
+    dip_raw[0, :, 0] = torch.from_numpy(encode_monotonic_dec(ga_dip))
+    dip_raw[0, :, 1] = torch.from_numpy(encode_monotonic_inc(gb_dip))
     dip_raw[0, :, 2] = torch.logit(torch.tensor(np.clip(eq_a_low / 1.15, 1e-3, 1 - 1e-3)))
     dip_raw[0, :, 5] = torch.logit(torch.tensor(np.clip(eq_b_low / 1.15, 1e-3, 1 - 1e-3)))
     dip_raw[0, :, 3] = torch.logit(torch.tensor(np.clip(np.where(u < 0.50, 1.0, 0.01) / 1.15, 1e-3, 1 - 1e-3)))
     dip_raw[0, :, 4] = torch.logit(torch.tensor(np.clip(np.where(u < 0.50, 1.0, 0.01) / 1.15, 1e-3, 1 - 1e-3)))
     dip_raw[0, :, 6] = torch.logit(torch.tensor(np.clip(np.where(u < 0.50, 0.01, 1.0) / 1.15, 1e-3, 1 - 1e-3)))
     dip_raw[0, :, 7] = torch.logit(torch.tensor(np.clip(np.where(u < 0.50, 0.01, 1.0) / 1.15, 1e-3, 1 - 1e-3)))
-    dip_raw[0, :, 10:12] = -6.0
-    dec_dip = decode_mixer_params(dip_raw, allow_filter=False)
+    dip_raw[0, 0, 10:12] = -6.0
+    dec_dip = decode_mixer_params(dip_raw, allow_filter=False, allow_fx_a=False, allow_fx_b=False)
 
     loss_flat, terms_flat = loss_fn(ctx, dec_flat, mixer(ctx, dec_flat))
     loss_dip, terms_dip = loss_fn(ctx, dec_dip, mixer(ctx, dec_dip))
@@ -267,5 +269,88 @@ def test_infer_acoustic_style_target_breaks_bass_swap_funnel() -> None:
         infer_acoustic_style_target(124.0, 124.0, 0.05, 0.45, 0.0, tiv_similarity=0.40, creativity="club")
         == "filter_sweep"
     )
+    assert (
+        infer_acoustic_style_target(124.0, 124.0, 0.05, 0.15, 0.0, creativity="subtle")
+        == "crossfade"
+    )
     # Retrocompatibilidade posicional preservada
     assert infer_acoustic_style_target(124.0, 124.0, 0.0, 0.10, 0.0) == "bass_swap"
+
+
+def test_ddsp_monotonic_faders_style_filters_and_wet_smoothness() -> None:
+    """Faders, filtros e envios wet são monotônicos por construção, filtros respeitam estilo e wet entra na suavidade."""
+    from automix.domain import TRANSITION_STYLES, AutomationCurves
+    from automix.ml.ddsp_mixer import DecodedCurves
+
+    torch.manual_seed(7)
+    adv_raw = torch.randn(4, 33, 12) * 4.0
+
+    # 1. Mesmo sob entradas adversárias, faders, filtros e envios wet nunca invertem direção
+    for style in TRANSITION_STYLES:
+        dec = decode_mixer_params(adv_raw, allow_filter=True, style=style)
+        assert torch.all(dec.gain_a[:, 1:] <= dec.gain_a[:, :-1] + 1e-6), f"{style}: gain_a não-monotônico"
+        assert torch.all(dec.gain_b[:, 1:] >= dec.gain_b[:, :-1] - 1e-6), f"{style}: gain_b não-monotônico"
+        assert torch.allclose(dec.gain_a[:, 0], torch.ones(4), atol=1e-6)
+        assert torch.allclose(dec.gain_a[:, -1], torch.zeros(4), atol=1e-6)
+        assert torch.allclose(dec.gain_b[:, 0], torch.zeros(4), atol=1e-6)
+        assert torch.allclose(dec.gain_b[:, -1], torch.ones(4), atol=1e-6)
+        assert torch.all(dec.fx_a_wet[:, 1:] >= dec.fx_a_wet[:, :-1] - 1e-6)
+        assert torch.all(dec.fx_b_wet[:, 1:] <= dec.fx_b_wet[:, :-1] + 1e-6)
+
+        if style in ("bass_swap", "eq_blend", "stem_vocal_bridge", "crossfade"):
+            assert float(dec.filter_a_knob.abs().max()) == 0.0
+            assert float(dec.filter_b_knob.abs().max()) == 0.0
+            if style == "crossfade":
+                for eq_t in (
+                    dec.eq_a_low, dec.eq_a_mid, dec.eq_a_high,
+                    dec.eq_b_low, dec.eq_b_mid, dec.eq_b_high,
+                ):
+                    assert torch.allclose(eq_t, torch.ones_like(eq_t), atol=1e-6)
+        elif style == "filter_sweep":
+            assert torch.all(dec.filter_a_knob >= -1e-6)
+            assert torch.all(dec.filter_a_knob[:, 1:] >= dec.filter_a_knob[:, :-1] - 1e-6)
+            assert torch.all(dec.filter_b_knob <= 1e-6)
+            assert torch.all(dec.filter_b_knob[:, 1:] >= dec.filter_b_knob[:, :-1] - 1e-6)
+        elif style in ("riser_drop_swap", "echo_out", "drop_swap", "vinyl_brake_cut", "backspin_cut"):
+            assert torch.all(dec.filter_a_knob >= -1e-6)
+            assert float(dec.filter_b_knob.abs().max()) == 0.0
+
+    # 2. Penalidade de suavidade inclui fx_a_wet/fx_b_wet e penaliza oscilações curtas e faders não-monotônicos
+    prof_a = _make_profile(64, low_db=-10.0, mid_db=-12.0, high_db=-14.0)
+    prof_b = _make_profile(64, low_db=-10.0, mid_db=-12.0, high_db=-14.0)
+    ctx = build_transition_context(prof_a, prof_b, cue_out_a=64, cue_in_b=0, n_beats=16, n_points=33)
+    mixer = DifferentiableDJMixer()
+    loss_fn = PsychoacousticMixLoss(weights_for_style("echo_out"))
+
+    u = torch.linspace(0.0, 1.0, 33).unsqueeze(0)
+    one = torch.ones((1, 33))
+    zero = torch.zeros((1, 33))
+    smooth_wet = 0.7 * u
+    jagged_wet = torch.tensor([[0.7 if i % 2 == 1 else 0.05 for i in range(33)]], dtype=torch.float32)
+
+    dec_smooth_wet = DecodedCurves(1.0 - u, u, one, one, one, one, one, one, zero, zero, smooth_wet, zero)
+    dec_jagged_wet = DecodedCurves(1.0 - u, u, one, one, one, one, one, one, zero, zero, jagged_wet, zero)
+    s_smooth = float(loss_fn.per_sample_terms(ctx, dec_smooth_wet, mixer(ctx, dec_smooth_wet))["smoothness"].item())
+    s_jagged = float(loss_fn.per_sample_terms(ctx, dec_jagged_wet, mixer(ctx, dec_jagged_wet))["smoothness"].item())
+    assert s_jagged > s_smooth * 10.0, f"wet oscilante não foi penalizado ({s_smooth:.4f} vs {s_jagged:.4f})"
+
+    # 3. Otimização real preserva monotonicidade e saltos curtos em filter_sweep e echo_out
+    for style in ("filter_sweep", "echo_out", "bass_swap"):
+        curves, _ = optimize_transition_ddsp(prof_a, prof_b, 64, 0, 16, style=style, steps=60)  # type: ignore[arg-type]
+        ga = np.asarray(curves.gain_a)
+        gb = np.asarray(curves.gain_b)
+        fa = np.asarray(curves.filter_a_knob)
+        fb = np.asarray(curves.filter_b_knob)
+        fxa = np.asarray(curves.fx_a_wet)
+        assert float(np.max(np.diff(ga))) <= 1e-5
+        assert float(np.min(np.diff(gb))) >= -1e-5
+        assert float(np.min(np.diff(fa))) >= -1e-5
+        assert float(np.min(np.diff(fb))) >= -1e-5
+        assert float(np.min(np.diff(fxa))) >= -1e-5
+        assert float(np.max(np.abs(np.diff(fxa)))) < 0.25
+
+    # 4. Estilo crossfade retorna equal-power puro (EQ plano 1.0, filtro 0.0, sem FX wet)
+    xf_curves, xf_metrics = optimize_transition_ddsp(prof_a, prof_b, 64, 0, 16, style="crossfade", steps=40)
+    assert xf_curves == AutomationCurves.equal_power(33)
+    assert xf_metrics["improvement_pct"] == 0.0
+    assert np.isfinite(xf_metrics["total"])

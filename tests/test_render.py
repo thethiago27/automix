@@ -495,3 +495,99 @@ def test_solo_loop_expands_before_fx_preserving_riser_and_post_loop_sub_drop() -
     sub_during_loop = float(np.sqrt(np.mean(sub_band[:, int(6.05 * sr) : int(7.5 * sr)] ** 2)))
     sub_at_drop = float(np.sqrt(np.mean(sub_band[:, int(8.02 * sr) : int(8.9 * sr)] ** 2)))
     assert sub_at_drop > 0.02 and sub_at_drop > sub_during_loop * 10.0
+
+
+def test_post_fader_wet_routing_is_continuous_across_005_threshold() -> None:
+    """Regressão: limiar 0.05 no wet causava salto invertido (~5% vs 100%, +26 dB) entre 0.049 e 0.051."""
+    from automix.domain import TempoRamp
+    from automix.render.engine import _accumulate_post_fader_wet
+
+    sr = 44100
+    bpm = 120.0
+    ramp = TempoRamp(bpm_start=bpm, bpm_end=bpm, beats=8.0, curve="constant")
+    n = int(round(ramp.duration * sr))
+    t = np.arange(n, dtype=np.float32) / sr
+    dry = np.stack([0.30 * np.sin(2.0 * np.pi * 1000.0 * t)] * 2, axis=0).astype(np.float32)
+    fx = EffectSpec(kind="echo_out", at_beat=0.0, duration_beats=4.0, params={"tail_beats": 2.0})
+
+    bus_lo = np.zeros_like(dry)
+    bus_hi = np.zeros_like(dry)
+    bus_zero = np.zeros_like(dry)
+    _accumulate_post_fader_wet(bus_lo, dry, np.full(n, 0.049, dtype=np.float32), sr, bpm, ramp, fx, n, n)
+    _accumulate_post_fader_wet(bus_hi, dry, np.full(n, 0.051, dtype=np.float32), sr, bpm, ramp, fx, n, n)
+    _accumulate_post_fader_wet(bus_zero, dry, np.zeros(n, dtype=np.float32), sr, bpm, ramp, fx, n, n)
+
+    rms_lo = float(np.sqrt(np.mean(bus_lo**2)))
+    rms_hi = float(np.sqrt(np.mean(bus_hi**2)))
+    assert float(np.max(np.abs(bus_zero))) == 0.0
+    assert rms_hi > rms_lo > 0.0
+    ratio = rms_hi / rms_lo
+    assert abs(ratio - (0.051 / 0.049)) < 0.02, f"degrau no roteamento wet: razão={ratio:.3f} (esperado ~1.041)"
+
+
+def test_insert_fx_musical_exit_and_no_double_filter_sweep() -> None:
+    """Regressão: insert FX usa saída musical (sem tranco de 8 ms) e não empilha filtro DDSP + fx_out=filter_sweep."""
+    from automix.domain import TempoRamp
+    from automix.render.engine import _apply_insert_fx
+
+    sr = 44100
+    bpm = 120.0
+    ramp = TempoRamp(bpm_start=bpm, bpm_end=bpm, beats=8.0, curve="constant")
+    n = int(round(ramp.duration * sr))
+    t = np.arange(n, dtype=np.float32) / sr
+    buf = np.stack([
+        0.40 * np.sin(2.0 * np.pi * 80.0 * t) + 0.20 * np.sin(2.0 * np.pi * 900.0 * t),
+    ] * 2, axis=0).astype(np.float32)
+    fx = EffectSpec(
+        kind="filter_sweep", at_beat=2.0, duration_beats=4.0, params={"mode": "hp", "start_hz": 80.0, "end_hz": 2400.0},
+    )
+    _apply_insert_fx(buf, sr, bpm, ramp, fx, n, n, stop_deck_after=False, return_to_dry_at_end=True)
+
+    sos_lo = signal.butter(4, 180.0 / (0.5 * sr), btype="lowpass", output="sos")
+    lo = signal.sosfiltfilt(sos_lo, buf[0])
+    end_idx = int(round(ramp.time(6.0) * sr))
+    rms_before = float(np.sqrt(np.mean(lo[end_idx - int(0.030 * sr) : end_idx - int(0.010 * sr)] ** 2)))
+    rms_after = float(np.sqrt(np.mean(lo[end_idx : end_idx + int(0.020 * sr)] ** 2)))
+    jump_db = 20.0 * np.log10((rms_after + 1e-12) / (rms_before + 1e-12))
+    assert abs(jump_db) < 4.0, f"salto espectral abrupto no insert FX ({jump_db:+.1f} dB)"
+
+    # Dupla filtragem bloqueada: quando fx_out='filter_sweep' existe, filter_a_knob DDSP não é empilhado em série
+    n_deck = sr * 16
+    td = np.arange(n_deck, dtype=np.float32) / sr
+    audio_a = np.stack([0.30 * np.sin(2.0 * np.pi * 240.0 * td)] * 2, axis=0).astype(np.float32)
+    audio_b = np.zeros_like(audio_a)
+    grid = BeatGrid.regular(bpm=bpm, count=64)
+    ea = TrackEntry(id="a", file="a.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=24)
+    eb = TrackEntry(id="b", file="b.wav", bpm=bpm, key="8A", lufs=-14.0, cue_in=0, cue_out=24)
+    u = np.linspace(0.0, 1.0, 33)
+    ones = tuple(1.0 for _ in u)
+    zeros = tuple(0.0 for _ in u)
+    c_with_knob = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(float(1.0 - x) for x in u),
+        gain_b=tuple(float(x) for x in u),
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=tuple(float(0.8 * x) for x in u),
+        filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    c_zero_knob = AutomationCurves(
+        u=c_with_knob.u,
+        gain_a=c_with_knob.gain_a, gain_b=c_with_knob.gain_b,
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=zeros, filter_b_knob=zeros,
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    rtr_both = render_transition(
+        audio_a, grid, ea, audio_b, grid, eb,
+        TransitionSpec(from_id="a", to_id="b", style="filter_sweep", beats=8, fx_out=fx, curves=c_with_knob),
+        sr,
+    )
+    rtr_only_fx = render_transition(
+        audio_a, grid, ea, audio_b, grid, eb,
+        TransitionSpec(from_id="a", to_id="b", style="filter_sweep", beats=8, fx_out=fx, curves=c_zero_knob),
+        sr,
+    )
+    assert np.allclose(rtr_both.audio, rtr_only_fx.audio, atol=1e-5)

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from automix.analysis import analyze_track
 from automix.cancellation import OperationCancelled
+from automix.gui.state import generate_demo_tracks
 from automix.planner import PlanOptions
+from automix.reviewer import render_library_track_previews
 from automix.reviewer.compose_session import ComposeFailed, ComposeSession
 from automix.reviewer.composer import compose_mix_plan
 from automix.reviewer.models import ComposeOptions
 from tests.test_planner_golden import _long4
-from tests.test_reviewer import _assistant_text_msg, _assistant_tool_msg, _make_scripted_model
+from tests.test_reviewer import _assistant_text_msg, _assistant_tool_msg, _make_scripted_factory
 
 ORDER = ["m1", "m2", "m3", "m4"]
 
@@ -136,13 +140,13 @@ def _list_calls(order: list[str]) -> list[tuple[str, dict[str, Any]]]:
     return [("list_transition_options", {"from_track": x, "to_track": y}) for x, y in zip(order, order[1:])]
 
 
-def _compose(responses, *, max_turns: int = 8, should_cancel=None, model=None):
-    model = model or _make_scripted_model(responses)[0]
+def _compose(responses, *, max_turns: int = 8, should_cancel=None, agent_factory=None):
+    factory = agent_factory or _make_scripted_factory(responses)
     return compose_mix_plan(
         _long4(),
         options=ComposeOptions(max_turns=max_turns, user_instructions="mais energia no fim"),
         plan_options=PlanOptions(ddsp_steps=2),
-        model=model,
+        agent_factory=factory,
         should_cancel=should_cancel,
     )
 
@@ -150,14 +154,14 @@ def _compose(responses, *, max_turns: int = 8, should_cancel=None, model=None):
 def test_agent_composes_a_mix_with_its_own_order_and_styles() -> None:
     order = ["m2", "m1", "m3", "m4"]
     picks = _chain(_session(), order, style_override={0: "echo_out"})
-    model, prov = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg(_list_calls(order)),
         _assistant_tool_msg([("submit_mix", {"order": order, "transitions": picks})]),
         _assistant_tool_msg([("finalize_composition", {
             "summary": "Começa no m2 e sobe até o m4.", "highlights": ["echo na primeira virada"],
         })]),
     ])
-    res = _compose([], model=model)
+    res = _compose([], agent_factory=factory)
     files = {f"m{i + 1}": a.file for i, a in enumerate(_long4())}
     assert res.order == [files[x] for x in order]
     assert res.plan.transitions[0].style == "echo_out"
@@ -167,7 +171,7 @@ def test_agent_composes_a_mix_with_its_own_order_and_styles() -> None:
     assert res.plan.notes[0].startswith("Setlist escolhido pela IA")
     assert res.turns_used == 3 and res.usage["input_tokens"] > 0
     assert all(m.get("phase") == "compose" for m in res.transcript)
-    assert prov._calls[0]["tool_names"] == [
+    assert factory.calls[0]["tool_names"] == [
         "inspect_track", "list_transition_options", "submit_mix", "finalize_composition",
     ]
     res.plan.validate()
@@ -225,11 +229,83 @@ def test_cancel_during_composition_raises() -> None:
 
 def test_model_resolution_goes_through_the_reviewer_module(monkeypatch: pytest.MonkeyPatch) -> None:
     picks = _chain(_session(), ORDER)
-    model, _ = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg(_list_calls(ORDER)),
         _assistant_tool_msg([("submit_mix", {"order": ORDER, "transitions": picks})]),
         _assistant_tool_msg([("finalize_composition", {"summary": "ok"})]),
     ])
-    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", lambda *a, **k: model)
+    monkeypatch.setattr("automix.reviewer.agent.create_antigravity_agent", factory)
     res = compose_mix_plan(_long4(), options=ComposeOptions(), plan_options=PlanOptions(ddsp_steps=2))
     assert res.summary == "ok"
+
+
+def test_composer_multimodal_audio_listening_and_option_preview(tmp_path: Path) -> None:
+    """No modo Criar com IA com escuta real, o compositor ouve prévias das faixas e pré-ouve opções candidatas."""
+    paths = generate_demo_tracks(tmp_path / "demo_comp")[:2]
+    analyses = [analyze_track(p, prefer_neural_beats=False) for p in paths]
+    opts = PlanOptions(ddsp_steps=10, base_dir=tmp_path)
+
+    # 1. Prévias curtas da biblioteca geram TrackAudioClip válidos
+    pre_sess = ComposeSession(analyses, opts)
+    track_clips = render_library_track_previews(pre_sess.aliases, base_dir=tmp_path, duration_seconds=4.0)
+    assert len(track_clips) == 2
+    assert [c.alias for c in track_clips] == ["m1", "m2"]
+    assert all(c.mime_type in ("audio/mp3", "audio/wav") and len(c.data) > 500 for c in track_clips)
+
+    # Descobre o primeiro option_id determinístico para m1 -> m2
+    opt_list = pre_sess.list_transition_options("m1", "m2")["options"]
+    first_opt = opt_list[0]
+    preview_style = next(
+        s for s in ("filter_sweep", "bass_swap", "eq_blend", "echo_out") if s not in first_opt.get("not_allowed", [])
+    )
+
+    factory = _make_scripted_factory([
+        _assistant_tool_msg([("list_transition_options", {"from_track": "m1", "to_track": "m2"})]),
+        _assistant_tool_msg([
+            ("preview_transition_option", {
+                "option_id": first_opt["id"],
+                "style": preview_style,
+                "lead_seconds": 1.5,
+            }),
+        ]),
+        _assistant_text_msg("Aguardando o áudio da opção candidata para ouvir."),
+        # Segunda chamada `agent.chat` na mesma sessão entrega o áudio renderizado da opção candidata
+        _assistant_tool_msg([
+            ("submit_mix", {
+                "order": ["m1", "m2"],
+                "transitions": [{"option_id": first_opt["id"], "style": preview_style, "reason": "aprovado de ouvido"}],
+            }),
+        ]),
+        _assistant_tool_msg([
+            ("finalize_composition", {
+                "summary": "Ordem e virada validadas de ouvido.",
+                "highlights": ["Pré-escuta da virada m1→m2 aprovada"],
+            }),
+        ]),
+    ])
+
+    logs: list[str] = []
+    res = compose_mix_plan(
+        analyses,
+        options=ComposeOptions(max_turns=8, include_audio_listen=True),
+        plan_options=opts,
+        agent_factory=factory,
+        progress=logs.append,
+    )
+
+    assert res.summary == "Ordem e virada validadas de ouvido."
+    assert res.plan.transitions[0].style == preview_style
+    assert len(factory.calls) == 1
+    assert "preview_transition_option" in factory.calls[0]["tool_names"]
+    # Duas chamadas `agent.chat`: inicial (2 prévias de faixas) + follow-up (1 prévia de transição candidata)
+    assert factory.calls[0]["chat_calls"] == 2
+    assert len(factory.calls[0]["audio_attachments"]) == 2
+    assert len(factory.calls[0]["audio_attachments"][0]) == 2
+    assert len(factory.calls[0]["audio_attachments"][1]) == 1
+    assert preview_style in (factory.calls[0]["audio_attachments"][1][0].description or "")
+    file_parts = [p for m in res.transcript for p in m["parts"] if p.get("kind") == "file"]
+    assert len(file_parts) == 3
+    assert all(p["media_type"] in ("audio/mp3", "audio/wav") and p["size_bytes"] > 500 for p in file_parts)
+    assert any("Renderizando prévias de áudio" in line for line in logs)
+    assert any("Enviando prévia de áudio" in line for line in logs)
+    res.plan.validate()

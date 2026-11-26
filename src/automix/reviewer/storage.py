@@ -1,4 +1,4 @@
-"""Armazenamento seguro da chave do AI Gateway e arquivo completo de outputs das revisões LLM."""
+"""Armazenamento seguro da chave Gemini e arquivo completo de outputs das revisões LLM."""
 
 from __future__ import annotations
 
@@ -8,18 +8,17 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import ai
 import pydantic
 
 if TYPE_CHECKING:
     from .models import ReviewResult
 
 SECRETS_FILENAME = "secrets.json"
+GEMINI_SECRET_FIELD = "gemini_api_key"
 SAFE_REVIEW_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
 
 
@@ -81,37 +80,37 @@ def _atomic_write_text(path: Path, text: str, *, mode: int | None = None) -> Non
                 pass
 
 
-def load_saved_gateway_key(studio_root: Path | None = None) -> str | None:
-    """Carrega a chave salva em `secrets.json` (se existir e não estiver vazia)."""
+def load_saved_gemini_key(studio_root: Path | None = None) -> str | None:
+    """Carrega a chave Gemini salva em `secrets.json` (se existir e não estiver vazia)."""
     data = _read_secrets_dict(secrets_file_path(studio_root))
-    raw = data.get("ai_gateway_api_key")
+    raw = data.get(GEMINI_SECRET_FIELD)
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     return None
 
 
-def save_gateway_key(api_key: str, studio_root: Path | None = None) -> Path:
-    """Salva a chave do Vercel AI Gateway com permissão `0o600` e gravação atômica."""
+def save_gemini_key(api_key: str, studio_root: Path | None = None) -> Path:
+    """Salva a chave `GEMINI_API_KEY` com permissão `0o600` e gravação atômica."""
     clean = (api_key or "").strip()
     if not clean:
-        raise ValueError("A chave AI_GATEWAY_API_KEY não pode ficar vazia.")
+        raise ValueError("A chave GEMINI_API_KEY não pode ficar vazia.")
     path = secrets_file_path(studio_root)
     data = _read_secrets_dict(path)
-    data["ai_gateway_api_key"] = clean
+    data[GEMINI_SECRET_FIELD] = clean
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     _atomic_write_text(path, payload, mode=0o600)
     return path
 
 
-def delete_saved_gateway_key(studio_root: Path | None = None) -> bool:
-    """Remove a chave salva de `secrets.json` (e apaga o arquivo se ficar vazio)."""
+def delete_saved_gemini_key(studio_root: Path | None = None) -> bool:
+    """Remove a chave Gemini salva de `secrets.json` (e apaga o arquivo se ficar vazio)."""
     path = secrets_file_path(studio_root)
     if not path.exists():
         return False
     data = _read_secrets_dict(path)
-    if "ai_gateway_api_key" not in data:
+    if GEMINI_SECRET_FIELD not in data:
         return False
-    data.pop("ai_gateway_api_key", None)
+    data.pop(GEMINI_SECRET_FIELD, None)
     if not data:
         try:
             path.unlink(missing_ok=True)
@@ -123,22 +122,26 @@ def delete_saved_gateway_key(studio_root: Path | None = None) -> bool:
     return True
 
 
-def resolve_gateway_api_key(
+def resolve_gemini_api_key(
     api_key: str | None = None,
     *,
     studio_root: Path | None = None,
-) -> tuple[str | None, Literal["explicit", "saved", "env", "oidc", "none"]]:
-    """Resolve a chave ativa na ordem: explícita > salva no app > variável de ambiente > OIDC."""
+) -> tuple[str | None, Literal["explicit", "saved", "env", "vertex", "none"]]:
+    """Resolve a credencial ativa na ordem: explícita > salva no app > variável de ambiente > Vertex ADC."""
     if api_key and api_key.strip():
         return api_key.strip(), "explicit"
-    saved = load_saved_gateway_key(studio_root=studio_root)
+    saved = load_saved_gemini_key(studio_root=studio_root)
     if saved:
         return saved, "saved"
-    env_key = os.environ.get("AI_GATEWAY_API_KEY", "").strip()
-    if env_key:
-        return env_key, "env"
-    if os.environ.get("VERCEL") == "1" or os.environ.get("VERCEL_OIDC_TOKEN", "").strip():
-        return None, "oidc"
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        env_key = os.environ.get(env_name, "").strip()
+        if env_key:
+            return env_key, "env"
+    if (
+        os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower() in ("true", "1")
+        or os.environ.get("GOOGLE_GENAI_USE_ENTERPRISE", "").strip().lower() in ("true", "1")
+    ):
+        return None, "vertex"
     return None, "none"
 
 
@@ -177,90 +180,262 @@ def _to_json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _serialize_usage(usage: Any) -> dict[str, int] | None:
+def serialize_usage_metadata(usage: Any) -> dict[str, int]:
+    """Normaliza `UsageMetadata` do Google Antigravity SDK para o formato padrão do AutoMix."""
     if usage is None:
-        return None
-    out = {
-        "input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
-        "output_tokens": int(getattr(usage, "output_tokens", 0) or 0),
-        "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+        return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    if isinstance(usage, dict):
+        inp = int(usage.get("input_tokens") or usage.get("prompt_token_count") or 0)
+        cand = int(usage.get("candidates_token_count") or 0)
+        thoughts = usage.get("thoughts_token_count", usage.get("reasoning_tokens"))
+        out = int(usage.get("output_tokens") or (cand + int(thoughts or 0)))
+        tot = int(usage.get("total_tokens") or usage.get("total_token_count") or (inp + out))
+        cached = usage.get("cached_content_token_count", usage.get("cache_read_tokens"))
+    else:
+        inp = int(getattr(usage, "prompt_token_count", None) or getattr(usage, "input_tokens", None) or 0)
+        cand = int(getattr(usage, "candidates_token_count", None) or 0)
+        thoughts = getattr(usage, "thoughts_token_count", None)
+        if thoughts is None:
+            thoughts = getattr(usage, "reasoning_tokens", None)
+        raw_out = getattr(usage, "output_tokens", None)
+        out = int(raw_out) if raw_out is not None else int(cand + int(thoughts or 0))
+        raw_tot = getattr(usage, "total_token_count", None) or getattr(usage, "total_tokens", None)
+        tot = int(raw_tot) if raw_tot is not None else (inp + out)
+        cached = getattr(usage, "cached_content_token_count", None)
+        if cached is None:
+            cached = getattr(usage, "cache_read_tokens", None)
+
+    result: dict[str, int] = {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": tot,
     }
-    for key in ("reasoning_tokens", "cache_read_tokens", "cache_write_tokens"):
-        val = getattr(usage, key, None)
-        if val is not None:
-            out[key] = int(val)
-    return out
+    if thoughts is not None:
+        result["reasoning_tokens"] = int(thoughts)
+    if cached is not None:
+        result["cache_read_tokens"] = int(cached)
+    return result
 
 
-def serialize_ai_messages(
-    messages: Sequence[ai.messages.Message],
+def serialize_file_attachment(
+    data: bytes | bytearray | str,
     *,
-    phase: str = "agent",
-    start_index: int = 0,
-) -> list[dict[str, Any]]:
-    """Serializa todas as mensagens do SDK `ai` (raciocínio, texto, tool calls e retornos) para JSON."""
-    serialized: list[dict[str, Any]] = []
-    assistant_turn = 0
+    media_type: str,
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Serializa apenas os metadados de um anexo multimodal (nunca grava bytes crus na transcrição)."""
+    size_bytes = len(data) if isinstance(data, (bytes, bytearray, str)) else 0
+    return {
+        "kind": "file",
+        "media_type": str(media_type),
+        "filename": filename,
+        "size_bytes": size_bytes,
+    }
 
-    for offset, msg in enumerate(messages):
-        if msg.role == "assistant":
-            assistant_turn += 1
-        turn = assistant_turn if msg.role in ("assistant", "tool") else 0
 
-        parts_out: list[dict[str, Any]] = []
-        for part in msg.parts:
-            kind = getattr(part, "kind", "unknown")
-            if kind in ("text", "reasoning"):
-                parts_out.append({"kind": kind, "text": str(getattr(part, "text", ""))})
-            elif kind in ("tool_call", "builtin_tool_call"):
-                raw_args = str(getattr(part, "tool_args", "") or "")
-                parsed_args: Any = raw_args
-                if raw_args.strip():
-                    try:
-                        parsed_args = _to_json_safe(json.loads(raw_args))
-                    except Exception:
-                        parsed_args = raw_args
-                parts_out.append({
-                    "kind": kind,
-                    "tool_call_id": str(getattr(part, "tool_call_id", "")),
-                    "tool_name": str(getattr(part, "tool_name", "")),
-                    "tool_args": parsed_args,
-                    "tool_args_raw": raw_args,
-                })
-            elif kind in ("tool_result", "builtin_tool_return"):
-                parts_out.append({
-                    "kind": kind,
-                    "tool_call_id": str(getattr(part, "tool_call_id", "")),
-                    "tool_name": str(getattr(part, "tool_name", "")),
-                    "is_error": bool(getattr(part, "is_error", False)),
-                    "result": _to_json_safe(getattr(part, "result", None)),
-                })
-            elif kind == "file":
-                raw_data = getattr(part, "data", b"")
-                size_bytes = len(raw_data) if isinstance(raw_data, (bytes, bytearray, str)) else 0
-                parts_out.append({
-                    "kind": "file",
-                    "media_type": str(getattr(part, "media_type", "")),
-                    "filename": getattr(part, "filename", None),
-                    "size_bytes": size_bytes,
-                })
+class TranscriptRecorder:
+    """Constrói a transcrição estruturada do Google Antigravity SDK no formato JSON/Markdown do estúdio."""
+
+    def __init__(self, *, phase: str = "agent", start_index: int = 0) -> None:
+        self.phase = phase
+        self.start_index = int(start_index)
+        self._messages: list[dict[str, Any]] = []
+        self._current_assistant: dict[str, Any] | None = None
+        self._current_tool: dict[str, Any] | None = None
+        self._current_step_key: str | None = None
+        self._assistant_turn = 0
+        self._pending_call_ids: dict[str, list[str]] = {}
+        self._recorded_result_ids: set[str] = set()
+        self._call_seq = 0
+
+    @property
+    def turns_used(self) -> int:
+        return self._assistant_turn
+
+    @property
+    def has_pending_calls(self) -> bool:
+        return any(bool(q) for q in self._pending_call_ids.values())
+
+    def _new_id(self, prefix: str) -> str:
+        return f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+    def _flush_tool(self) -> None:
+        if self._current_tool is not None:
+            if self._current_tool["parts"]:
+                self._messages.append(self._current_tool)
+            self._current_tool = None
+
+    def _flush_assistant(self) -> None:
+        if self._current_assistant is not None:
+            if self._current_assistant["parts"]:
+                self._messages.append(self._current_assistant)
+            self._current_assistant = None
+
+    def _ensure_assistant(self, step_key: str | None = None) -> dict[str, Any]:
+        # Se vier continuação do mesmo passo do modelo (ex.: chamadas paralelas de ferramentas),
+        # mantém o mesmo número de turno sem inflar `turns_used`.
+        same_step = step_key is not None and step_key == self._current_step_key
+        if self._current_tool is not None:
+            self._flush_tool()
+        if self._current_assistant is None:
+            if not same_step or self._assistant_turn == 0:
+                self._assistant_turn += 1
+            if step_key is not None:
+                self._current_step_key = step_key
+            self._current_assistant = {
+                "id": self._new_id("ast"),
+                "role": "assistant",
+                "phase": self.phase,
+                "turn": self._assistant_turn,
+                "parts": [],
+            }
+        elif step_key is not None and self._current_step_key is None:
+            self._current_step_key = step_key
+        return self._current_assistant
+
+    def add_system(self, text: str) -> None:
+        self._flush_assistant()
+        self._flush_tool()
+        self._current_step_key = None
+        self._messages.append({
+            "id": self._new_id("sys"),
+            "role": "system",
+            "phase": self.phase,
+            "turn": 0,
+            "parts": [{"kind": "text", "text": str(text)}],
+        })
+
+    def add_user(self, text: str, *, attachments: list[dict[str, Any]] | None = None) -> None:
+        self._flush_assistant()
+        self._flush_tool()
+        self._current_step_key = None
+        parts: list[dict[str, Any]] = [{"kind": "text", "text": str(text)}]
+        if attachments:
+            parts.extend(dict(a) for a in attachments)
+        self._messages.append({
+            "id": self._new_id("usr"),
+            "role": "user",
+            "phase": self.phase,
+            "turn": 0,
+            "parts": parts,
+        })
+
+    def add_thought(self, text: str, *, step_key: str | None = None) -> None:
+        if not text:
+            return
+        msg = self._ensure_assistant(step_key=step_key)
+        parts = msg["parts"]
+        if parts and parts[-1].get("kind") == "reasoning":
+            parts[-1]["text"] += str(text)
+        else:
+            parts.append({"kind": "reasoning", "text": str(text)})
+
+    def add_text(self, text: str, *, step_key: str | None = None) -> None:
+        if not text:
+            return
+        msg = self._ensure_assistant(step_key=step_key)
+        parts = msg["parts"]
+        if parts and parts[-1].get("kind") == "text":
+            parts[-1]["text"] += str(text)
+        else:
+            parts.append({"kind": "text", "text": str(text)})
+
+    def add_tool_call(
+        self,
+        tool_name: str,
+        tool_args: Any,
+        *,
+        tool_call_id: str | None = None,
+        step_key: str | None = None,
+    ) -> str:
+        msg = self._ensure_assistant(step_key=step_key)
+        self._call_seq += 1
+        call_id = (tool_call_id or "").strip() or f"call_{self._call_seq}_{tool_name}"
+        safe_args = _to_json_safe(tool_args if tool_args is not None else {})
+        raw_args = json.dumps(safe_args, ensure_ascii=False)
+        msg["parts"].append({
+            "kind": "tool_call",
+            "tool_call_id": call_id,
+            "tool_name": str(tool_name),
+            "tool_args": safe_args,
+            "tool_args_raw": raw_args,
+        })
+        self._pending_call_ids.setdefault(str(tool_name), []).append(call_id)
+        return call_id
+
+    def add_tool_result(
+        self,
+        tool_name: str,
+        result: Any,
+        *,
+        tool_call_id: str | None = None,
+        is_error: bool = False,
+    ) -> None:
+        self._flush_assistant()
+        name = str(tool_name)
+        resolved_id = (tool_call_id or "").strip()
+        if not resolved_id:
+            queue = self._pending_call_ids.get(name)
+            if queue:
+                resolved_id = queue.pop(0)
             else:
-                parts_out.append({"kind": str(kind), "data": _to_json_safe(part)})
+                self._call_seq += 1
+                resolved_id = f"call_{self._call_seq}_{name}"
+        elif resolved_id in self._recorded_result_ids:
+            return
+        else:
+            queue = self._pending_call_ids.get(name)
+            if queue and resolved_id in queue:
+                queue.remove(resolved_id)
 
-        entry: dict[str, Any] = {
-            "index": start_index + offset,
-            "id": str(getattr(msg, "id", "")),
-            "role": str(msg.role),
-            "phase": phase,
-            "turn": turn,
-            "parts": parts_out,
-        }
-        usage_dict = _serialize_usage(getattr(msg, "usage", None))
-        if usage_dict is not None:
-            entry["usage"] = usage_dict
-        serialized.append(entry)
+        self._recorded_result_ids.add(resolved_id)
+        if self._current_tool is None:
+            self._current_tool = {
+                "id": self._new_id("tol"),
+                "role": "tool",
+                "phase": self.phase,
+                "turn": self._assistant_turn,
+                "parts": [],
+            }
+        self._current_tool["parts"].append({
+            "kind": "tool_result",
+            "tool_call_id": resolved_id,
+            "tool_name": name,
+            "is_error": bool(is_error),
+            "result": _to_json_safe(result),
+        })
 
-    return serialized
+    def last_assistant_text(self) -> str:
+        candidates = list(self._messages)
+        if self._current_assistant is not None:
+            candidates.append(self._current_assistant)
+        for msg in reversed(candidates):
+            if msg.get("role") != "assistant":
+                continue
+            chunks = [
+                str(p.get("text") or "")
+                for p in (msg.get("parts") or [])
+                if p.get("kind") == "text"
+            ]
+            joined = "".join(chunks).strip()
+            if joined:
+                return joined
+        return ""
+
+    def finalize(self, *, usage: dict[str, int] | None = None) -> list[dict[str, Any]]:
+        self._flush_assistant()
+        self._flush_tool()
+        if usage and usage.get("total_tokens"):
+            for msg in reversed(self._messages):
+                if msg.get("role") == "assistant":
+                    msg["usage"] = dict(usage)
+                    break
+        out: list[dict[str, Any]] = []
+        for offset, msg in enumerate(self._messages):
+            entry = dict(msg)
+            entry["index"] = self.start_index + offset
+            out.append(entry)
+        return out
 
 
 def _format_timestamp(ts: Any) -> str:

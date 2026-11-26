@@ -3,7 +3,7 @@ import AutoMixCore
 import SwiftUI
 
 /// Folha de revisão do mix com IA (paridade completa com `ReviewModal.tsx`):
-/// - Chave Vercel AI Gateway (`PUT`/`DELETE`), modelo sugerido/personalizado e opções avançadas
+/// - Chave Google Gemini (`PUT`/`DELETE`), modelo sugerido/personalizado e opções avançadas
 /// - Progresso ao vivo com logs
 /// - Conflito pendente (`PendingReviewData`) com Aplicar / Descartar
 /// - Relatório da última revisão (`ReviewReportData`)
@@ -19,7 +19,7 @@ public struct ReviewSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var modalTab: ModalTab = .review
-    @State private var modelId: String = "anthropic/claude-sonnet-5.5"
+    @State private var modelId: String = "gemini-4-hydrogen"
     @State private var customModel: String = ""
     @State private var apiKey: String = ""
     @State private var saveKey: Bool = true
@@ -32,6 +32,7 @@ public struct ReviewSheetView: View {
     @State private var allowReorder: Bool = true
     @State private var allowAudioAudit: Bool = true
     @State private var includeDiagImg: Bool = false
+    @State private var includeTransitionAudio: Bool = false
     @State private var maxTurns: Int = 10
     @State private var ddspSteps: Int = 120
     @State private var showAdvanced: Bool = false
@@ -57,7 +58,7 @@ public struct ReviewSheetView: View {
     }
 
     private var defaultModel: String {
-        llmHealth?.defaultModel ?? "anthropic/claude-sonnet-5.5"
+        llmHealth?.defaultModel ?? "gemini-4-hydrogen"
     }
 
     private var isConfigured: Bool {
@@ -415,7 +416,7 @@ public struct ReviewSheetView: View {
 
     @ViewBuilder
     private var configurationSection: some View {
-        let envVar = llmHealth?.envVar ?? "AI_GATEWAY_API_KEY"
+        let envVar = llmHealth?.envVar ?? "GEMINI_API_KEY"
 
         if llmHealth?.configured == true {
             HStack(spacing: 10) {
@@ -458,13 +459,13 @@ public struct ReviewSheetView: View {
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("Chave \(envVar)") {
                     HStack(spacing: 8) {
-                        SecureField("Chave \(envVar)", text: $apiKey, prompt: Text("vck_…"))
+                        SecureField("Chave \(envVar)", text: $apiKey, prompt: Text("AIza…"))
                             .labelsHidden()
                             .textFieldStyle(.roundedBorder)
                             .studioNumericFont(.callout)
 
                         Button("Salvar chave") {
-                            Task { await saveGatewayKey() }
+                            Task { await saveGeminiKey() }
                         }
                         .buttonStyle(.bordered)
                         .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || savingKey)
@@ -486,7 +487,7 @@ public struct ReviewSheetView: View {
             ForEach(llmHealth?.suggestedModels ?? []) { m in
                 Text(m.label).tag(m.id)
             }
-            Text("Outro (Anthropic ou Google Gemini)…").tag("__custom__")
+            Text("Outro (Google Gemini)…").tag("__custom__")
         }
 
         if modelId != "__custom__",
@@ -501,13 +502,13 @@ public struct ReviewSheetView: View {
                 TextField(
                     "Modelo personalizado",
                     text: $customModel,
-                    prompt: Text("ex.: anthropic/claude-sonnet-5.5 ou google/gemini-4-neon")
+                    prompt: Text("ex.: gemini-4-neon ou gemini-3.8-flash")
                 )
                 .textFieldStyle(.roundedBorder)
                 .studioNumericFont(.callout)
 
                 if customModelInvalid {
-                    Text("Apenas modelos Anthropic (anthropic/…) ou Google Gemini (google/gemini-…) são permitidos.")
+                    Text("Apenas modelos Google Gemini (gemini-…) são permitidos.")
                         .font(.caption)
                         .foregroundStyle(Color.studioWarn)
                 }
@@ -525,6 +526,16 @@ public struct ReviewSheetView: View {
             .textFieldStyle(.roundedBorder)
             .lineLimit(2...4)
         }
+
+        Toggle(isOn: $includeTransitionAudio) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Escuta real das transições")
+                Text("Envia o áudio renderizado das viradas para o Gemini ouvir diretamente (batida, graves, vozes e FX).")
+                    .font(.caption)
+                    .foregroundStyle(Color.studioMuted)
+            }
+        }
+        .toggleStyle(.switch)
 
         DisclosureGroup("Opções avançadas", isExpanded: $showAdvanced) {
             Toggle(isOn: $allowAudioAudit) {
@@ -1222,13 +1233,13 @@ public struct ReviewSheetView: View {
         Task { await loadReviewDetail(reviewId) }
     }
 
-    private func saveGatewayKey() async {
+    private func saveGeminiKey() async {
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         savingKey = true
         keyError = nil
         defer { savingKey = false }
-        if await store.saveAiGatewayKey(trimmed) != nil {
+        if await store.saveGeminiKey(trimmed) != nil {
             apiKey = ""
             showKeyInput = false
         } else {
@@ -1240,7 +1251,7 @@ public struct ReviewSheetView: View {
         removingKey = true
         keyError = nil
         defer { removingKey = false }
-        _ = await store.deleteAiGatewayKey()
+        _ = await store.deleteGeminiKey()
         showKeyInput = false
     }
 
@@ -1256,6 +1267,7 @@ public struct ReviewSheetView: View {
             allowReorder: allowReorder,
             allowAudioAudit: allowAudioAudit,
             includeDiagnosticImage: includeDiagImg,
+            includeTransitionAudio: includeTransitionAudio,
             userInstructions: trimmedInstr.isEmpty ? nil : trimmedInstr
         )
         Task {
@@ -1265,15 +1277,17 @@ public struct ReviewSheetView: View {
     }
 
     private func keySourceDescription(envVar: String) -> String {
-        guard let llmHealth else { return "AI Gateway autenticado" }
+        guard let llmHealth else { return "Google Gemini autenticado" }
         let hint = llmHealth.keyHint.map { " · \($0)" } ?? ""
         switch llmHealth.keySource {
         case .saved:
             return "Chave salva no aplicativo\(hint)"
         case .env:
             return "Variável \(envVar)\(hint)"
+        case .vertex:
+            return "Vertex AI autenticado (ADC)"
         default:
-            return "AI Gateway autenticado (\(llmHealth.keySource?.rawValue ?? "ativo"))"
+            return "Google Gemini autenticado (\(llmHealth.keySource?.rawValue ?? "ativo"))"
         }
     }
 
@@ -1301,12 +1315,18 @@ public struct ReviewSheetView: View {
 
     static func isAllowedLlmModel(_ id: String) -> Bool {
         var clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.lowercased().hasPrefix("gateway:") {
-            clean = String(clean.dropFirst("gateway:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLower = clean.lowercased()
+        for prefix in ["google/", "models/"] {
+            if rawLower.hasPrefix(prefix), rawLower.dropFirst(prefix.count).hasPrefix("gemini-") {
+                clean = String(clean.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
         }
         let lower = clean.lowercased()
-        return (lower.hasPrefix("anthropic/") && lower.count > "anthropic/".count)
-            || (lower.hasPrefix("google/gemini-") && lower.count > "google/gemini-".count)
+        if lower.contains("/") || lower.contains(":") {
+            return false
+        }
+        return lower.hasPrefix("gemini-") && lower.count > "gemini-".count
     }
 
     static func formatDateTime(_ ts: Double?) -> String {

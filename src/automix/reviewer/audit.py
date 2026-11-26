@@ -7,16 +7,23 @@ e o painel de diagnóstico instantâneo na GUI.
 from __future__ import annotations
 
 import copy
+import io
 import math
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 import torch
+from scipy import signal
 
 from ..analysis import load_audio, vocal_boundary_cleanliness
+from ..cancellation import CancelCheck, raise_if_cancelled
 from ..domain import (
     AutomationCurves,
     BeatGrid,
@@ -33,15 +40,18 @@ from ..domain import (
 )
 from ..dsp import (
     design_lr4_3band,
+    ensure_stereo,
     measure_lufs,
     measure_momentary_lufs_curve,
     measure_short_term_lufs_curve,
     measure_true_peak_db,
     normalize_loudness,
     split_3band,
+    true_peak_limiter,
 )
 from ..io import load_analysis
 from ..ml import build_transition_context, evaluate_curves, optimize_transition_ddsp
+from ..ml.ddsp_mixer import _filter_band_response
 from ..planner.cue_selector import _track_drops, find_best_loop_out
 from ..planner.sequencer import bpm_compatibility, effective_bpm_distance, target_energy_curve, track_energy
 from ..render import (
@@ -72,6 +82,7 @@ DEFENSIVE_STYLES: tuple[str, ...] = (
     "riser_drop_swap",
     "loop_out_blend",
     "drum_swap",
+    "crossfade",
 )
 
 # Efeitos de saída/parada que levam o sinal seco a zero e não devem ser usados no meio (solo) da faixa
@@ -206,6 +217,77 @@ def load_plan_analyses(
         if ana is not None:
             out[entry.id] = ana
     return out
+
+
+def _count_direction_reversals(arr: np.ndarray, eps: float = 0.01) -> int:
+    """Conta quantas vezes a derivada de uma curva inverte de sinal acima da tolerância `eps`."""
+    if len(arr) < 3:
+        return 0
+    d = np.diff(arr)
+    last_sign = 0
+    reversals = 0
+    for v in d:
+        if v > eps:
+            s = 1
+        elif v < -eps:
+            s = -1
+        else:
+            continue
+        if last_sign != 0 and s != last_sign:
+            reversals += 1
+        last_sign = s
+    return reversals
+
+
+def _analyze_curve_quality(curves: AutomationCurves) -> dict[str, float | int]:
+    """Mede monotonicidade de faders, reversões de direção e variação total (TV) das curvas DDSP."""
+    ga = np.asarray(curves.gain_a, dtype=np.float64)
+    gb = np.asarray(curves.gain_b, dtype=np.float64)
+    fa = np.asarray(curves.filter_a_knob, dtype=np.float64)
+    fb = np.asarray(curves.filter_b_knob, dtype=np.float64)
+    fxa = np.asarray(curves.fx_a_wet, dtype=np.float64)
+    fxb = np.asarray(curves.fx_b_wet, dtype=np.float64)
+    eqs = [
+        np.asarray(getattr(curves, name), dtype=np.float64)
+        for name in ("eq_a_low", "eq_a_mid", "eq_a_high", "eq_b_low", "eq_b_mid", "eq_b_high")
+    ]
+
+    ga_back = float(np.sum(np.maximum(0.0, np.diff(ga))))
+    gb_back = float(np.sum(np.maximum(0.0, -np.diff(gb))))
+    fader_backtrack = ga_back + gb_back
+    fader_rev = _count_direction_reversals(ga, eps=0.008) + _count_direction_reversals(gb, eps=0.008)
+
+    fa_rev = _count_direction_reversals(fa, eps=0.015)
+    fb_rev = _count_direction_reversals(fb, eps=0.015)
+    filter_rev = fa_rev + fb_rev
+    filter_tv = float(np.sum(np.abs(np.diff(fa))) + np.sum(np.abs(np.diff(fb))))
+
+    fxa_rev = _count_direction_reversals(fxa, eps=0.015)
+    fxb_rev = _count_direction_reversals(fxb, eps=0.015)
+    fx_rev = fxa_rev + fxb_rev
+    fx_tv = float(np.sum(np.abs(np.diff(fxa))) + np.sum(np.abs(np.diff(fxb))))
+    fx_max_jump = max(
+        float(np.max(np.abs(np.diff(fxa)))) if len(fxa) > 1 else 0.0,
+        float(np.max(np.abs(np.diff(fxb)))) if len(fxb) > 1 else 0.0,
+    )
+
+    eq_revs = [_count_direction_reversals(e, eps=0.02) for e in eqs]
+    eq_tvs = [float(np.sum(np.abs(np.diff(e)))) for e in eqs]
+    eq_max_rev = max(eq_revs) if eq_revs else 0
+    eq_max_tv = max(eq_tvs) if eq_tvs else 0.0
+
+    return {
+        "fader_backtrack": fader_backtrack,
+        "fader_reversals": fader_rev,
+        "filter_reversals": filter_rev,
+        "filter_tv": filter_tv,
+        "fx_reversals": fx_rev,
+        "fx_tv": fx_tv,
+        "fx_max_jump": fx_max_jump,
+        "eq_max_reversals": eq_max_rev,
+        "eq_max_tv": eq_max_tv,
+        "total_reversals": fader_rev + filter_rev + fx_rev + sum(eq_revs),
+    }
 
 
 def _section_at_beat(ana: TrackAnalysis | None, beat: int) -> str:
@@ -653,12 +735,34 @@ def audit_mix_plan(
         curves = tr.curves or AutomationCurves.equal_power(33)
         has_curves = tr.curves is not None
 
-        # Calcula simultaneidade máxima de grave nas curvas (eq_a_low * gain_a * eq_b_low * gain_b)
+        # Calcula simultaneidade máxima de grave nas curvas (incluindo atenuação de grave do filtro DDSP).
+        # No mashup (`vocal_mashup_a`) os stems fazem a troca seca do baixo e as curvas ficam abertas
+        # de propósito; medir simultaneidade bruta nas curvas daria falso positivo de choque de grave.
         ga = np.asarray(curves.gain_a, dtype=np.float64)
         gb = np.asarray(curves.gain_b, dtype=np.float64)
         el_a = np.asarray(curves.eq_a_low, dtype=np.float64)
         el_b = np.asarray(curves.eq_b_low, dtype=np.float64)
-        max_sim_bass = float(np.max((ga * el_a) * (gb * el_b)))
+        if tr.use_stems and tr.stem_mode == "vocal_mashup_a":
+            max_sim_bass = 0.0
+        else:
+            with torch.no_grad():
+                fl_a_t, _, _ = _filter_band_response(torch.tensor(curves.filter_a_knob, dtype=torch.float32))
+                fl_b_t, _, _ = _filter_band_response(torch.tensor(curves.filter_b_knob, dtype=torch.float32))
+            fl_a = fl_a_t.numpy().astype(np.float64)
+            fl_b = fl_b_t.numpy().astype(np.float64)
+            max_sim_bass = float(np.max((ga * el_a * fl_a) * (gb * el_b * fl_b)))
+
+        curve_q = _analyze_curve_quality(curves)
+        fader_backtrack = float(curve_q["fader_backtrack"])
+        fader_reversals = int(curve_q["fader_reversals"])
+        filter_reversals = int(curve_q["filter_reversals"])
+        filter_tv = float(curve_q["filter_tv"])
+        fx_reversals = int(curve_q["fx_reversals"])
+        fx_tv = float(curve_q["fx_tv"])
+        fx_max_jump = float(curve_q["fx_max_jump"])
+        eq_max_reversals = int(curve_q["eq_max_reversals"])
+        eq_max_tv = float(curve_q["eq_max_tv"])
+        total_curve_reversals = int(curve_q["total_reversals"])
 
         # Avaliação DDSP real nos espectros das faixas se análises estiverem carregadas
         b_scale = resolve_tempo_scale(ea.bpm, eb.bpm)
@@ -694,6 +798,7 @@ def audit_mix_plan(
             voc_b_mean = float(torch.mean(ctx.vocal_b).item())
             voc_overlap = float(torch.mean(ctx.vocal_a * ctx.vocal_b).item())
             harm_clash = float(torch.mean(ctx.tonnetz_dist).item())
+            low_presence = float(torch.sqrt(torch.mean(ctx.low_a) * torch.mean(ctx.low_b)).item())
 
             ea_en = ana_a.profile.energy_normalized()
             eb_en = ana_b.profile.energy_normalized()
@@ -717,6 +822,7 @@ def audit_mix_plan(
             voc_overlap = float(tr.metrics.get("vocal_overlap", 0.0))
             harm_clash = float(tr.metrics.get("harmonic_clash", 0.25))
             energy_jump = 0.0
+            low_presence = 0.25
 
         # Checagem de bounds de fx_out / fx_in
         fx_bounds_ok = True
@@ -750,10 +856,61 @@ def audit_mix_plan(
                 ),
                 suggestion="Execute update_transition(..., reoptimize_ddsp=True) para otimizar as curvas.",
             ))
+        else:
+            if fader_backtrack > 0.03 or fader_reversals > 0:
+                issues.append(AuditIssue(
+                    severity="critical" if fader_backtrack > 0.20 else "warning",
+                    target=target_tag,
+                    code="CURVE_NON_MONOTONIC",
+                    message=(
+                        f"Faders da transição #{idx} ({ea.id}->{eb.id}) invertem direção "
+                        f"(recuo acumulado={fader_backtrack:.2f}, reversões={fader_reversals}), "
+                        "podendo soar como bombeamento/engasgo."
+                    ),
+                    suggestion="Re-otimize as curvas DDSP com faders estritamente monotônicos.",
+                ))
 
-        if ddsp_bass > 0.14 or max_sim_bass > 0.36:
+            unsmooth_reasons: list[str] = []
+            if filter_reversals >= 2 or filter_tv > 2.2:
+                unsmooth_reasons.append(f"filtros (reversões={filter_reversals}, TV={filter_tv:.2f})")
+            if fx_reversals >= 2 or fx_max_jump > 0.30 or fx_tv > 2.0:
+                unsmooth_reasons.append(
+                    f"envios FX (reversões={fx_reversals}, salto={fx_max_jump:.2f}, TV={fx_tv:.2f})"
+                )
+            if eq_max_reversals >= 4 or eq_max_tv > 2.4:
+                unsmooth_reasons.append(f"EQ (reversões_max={eq_max_reversals}, TV_max={eq_max_tv:.2f})")
+            if ddsp_smooth > 0.12:
+                unsmooth_reasons.append(f"ddsp_smoothness={ddsp_smooth:.3f}")
+            if unsmooth_reasons:
+                severe_unsmooth = (
+                    ddsp_smooth > 0.25
+                    or fx_max_jump > 0.45
+                    or filter_tv > 3.2
+                    or filter_reversals >= 6
+                    or fx_reversals >= 8
+                )
+                issues.append(AuditIssue(
+                    severity="critical" if severe_unsmooth else "warning",
+                    target=target_tag,
+                    code="CURVE_UNSMOOTH",
+                    message=(
+                        f"Automação instável/oscilante na transição #{idx} ({ea.id}->{eb.id}): "
+                        + "; ".join(unsmooth_reasons)
+                        + "."
+                    ),
+                    suggestion="Re-otimize as curvas DDSP para eliminar reversões e variação total excessiva.",
+                ))
+
+        # Em `crossfade` o EQ é plano por definição e `ddsp_bass` é invariante à escala de volume do grave:
+        # só acusa choque de grave quando há energia real de sub-grave nos dois decks ao mesmo tempo.
+        eff_ddsp_bass = (
+            ddsp_bass * float(np.clip(low_presence / 0.25, 0.0, 1.0))
+            if tr.style == "crossfade"
+            else ddsp_bass
+        )
+        if eff_ddsp_bass > 0.14 or (tr.style != "crossfade" and max_sim_bass > 0.36):
             issues.append(AuditIssue(
-                severity="critical" if ddsp_bass > 0.18 else "warning",
+                severity="critical" if eff_ddsp_bass > 0.18 else "warning",
                 target=target_tag,
                 code="BASS_CLASH_HIGH",
                 message=(
@@ -762,7 +919,7 @@ def audit_mix_plan(
                 ),
                 suggestion="Use estilo 'bass_swap' ou re-otimize DDSP com mais passos para troca limpa de sub-grave.",
             ))
-        elif ddsp_bass > 0.085:
+        elif eff_ddsp_bass > 0.085:
             issues.append(AuditIssue(
                 severity="warning",
                 target=target_tag,
@@ -797,7 +954,7 @@ def audit_mix_plan(
             ))
 
         if hm_cur.score < 0.60:
-            blend_long = tr.style in ("eq_blend", "bass_swap") and tr.beats >= 16
+            blend_long = tr.style in ("eq_blend", "bass_swap", "crossfade") and tr.beats >= 16
             sev = "critical" if (hm_cur.score < 0.45 and blend_long) else "warning"
             pitch_hint = (
                 f" Pitch-shift de {hm_opt.pitch_shift:+d}st em {eb.id} eleva compatibilidade para {hm_opt.score:.2f}."
@@ -848,7 +1005,7 @@ def audit_mix_plan(
                 ),
             ))
 
-        if ddsp_imp < 5.0 and has_curves:
+        if tr.style != "crossfade" and ddsp_imp < 5.0 and has_curves:
             issues.append(AuditIssue(
                 severity="warning",
                 target=target_tag,
@@ -952,8 +1109,8 @@ def audit_mix_plan(
         elif bpm_diff_pct > 8.0 and tr.beats <= 8 and is_defensive:
             bpm_part = min(14.0, bpm_part + 4.0)
 
-        bass_part = 20.0 * float(np.clip(1.0 - ddsp_bass / 0.22, 0.0, 1.0))
-        if max_sim_bass > 0.38:
+        bass_part = 20.0 * float(np.clip(1.0 - eff_ddsp_bass / 0.22, 0.0, 1.0))
+        if tr.style != "crossfade" and max_sim_bass > 0.38:
             bass_part *= 0.75
 
         voc_pen = max(effective_vocal_risk * 1.4, ddsp_voc * (1.2 if has_clean_loop_a else 3.0))
@@ -961,7 +1118,23 @@ def audit_mix_plan(
 
         imp_norm = float(np.clip((ddsp_imp + 5.0) / 35.0, 0.0, 1.0))
         loud_norm = float(np.clip(1.0 - ddsp_loud / 0.28, 0.0, 1.0))
-        ddsp_part = 20.0 * (0.55 * imp_norm + 0.45 * loud_norm)
+        # Penaliza curvas com faders não-monotônicos, reversões ou variação total excessiva
+        curve_pen = 0.0
+        if has_curves:
+            curve_pen += min(6.0, fader_backtrack * 14.0 + (1.5 if fader_reversals > 0 else 0.0))
+            curve_pen += min(4.0, max(0.0, ddsp_smooth - 0.06) * 20.0)
+            curve_pen += min(3.0, max(0, filter_reversals - 1) * 0.75 + max(0.0, filter_tv - 2.0) * 1.5)
+            curve_pen += min(
+                3.0,
+                max(0, fx_reversals - 1) * 0.45
+                + max(0.0, fx_max_jump - 0.25) * 5.0
+                + max(0.0, fx_tv - 1.8) * 1.0,
+            )
+            curve_pen += min(2.0, max(0, eq_max_reversals - 3) * 0.5 + max(0.0, eq_max_tv - 2.2) * 1.2)
+        if tr.style == "crossfade":
+            ddsp_part = max(0.0, 20.0 * loud_norm - min(12.0, curve_pen))
+        else:
+            ddsp_part = max(0.0, 20.0 * (0.55 * imp_norm + 0.45 * loud_norm) - min(12.0, curve_pen))
 
         hygiene_part = 5.0
         if not fx_bounds_ok or not has_curves:
@@ -1016,6 +1189,8 @@ def audit_mix_plan(
             ddsp_band_balance=round(ddsp_bal, 4),
             ddsp_smoothness=round(ddsp_smooth, 4),
             max_simultaneous_bass=round(max_sim_bass, 3),
+            curve_reversals=total_curve_reversals,
+            fader_backtrack=round(fader_backtrack, 4),
             fx_out=tr.fx_out.to_dict() if tr.fx_out else None,
             fx_in=tr.fx_in.to_dict() if tr.fx_in else None,
             loop_a=tr.loop_a.to_dict() if tr.loop_a else None,
@@ -1276,10 +1451,19 @@ def check_post_render_failures(
             vb = np.where(u_beats < 0.78, vb * 0.20, vb)
             va = np.where(u_beats >= 0.65, va * 0.15, va)
         elif tr.use_stems and tr.stem_mode == "vocal_mashup_a":
-            # A voz de A passa por fora dos faders e sai no último compasso, quando a de B volta (render)
+            # A voz de A passa por fora dos faders e sai no último compasso; se B também canta ali,
+            # o render encerra A na 1ª metade do último compasso e sobe B na 2ª para evitar choque dual-vocal.
+            bpb = float(max(1, ana_a.grid.beats_per_bar))
             beat_idx = np.arange(tr.beats, dtype=np.float64)
-            va = pa.vocal_activity.astype(np.float64) * np.clip((tr.beats - beat_idx) / 4.0, 0.0, 1.0)
-            vb = vb * np.clip((beat_idx - (tr.beats - 4.0)) / 4.0, 0.0, 1.0)
+            exit_start = max(0.0, float(tr.beats) - bpb)
+            b_sings_in_exit = bool(np.any(pb.vocal_activity[int(exit_start) :] > 0.30))
+            if b_sings_in_exit:
+                half = 0.5 * bpb
+                va = pa.vocal_activity.astype(np.float64) * np.clip((exit_start + half - beat_idx) / half, 0.0, 1.0)
+                vb = vb * np.clip((beat_idx - (exit_start + half)) / half, 0.0, 1.0)
+            else:
+                va = pa.vocal_activity.astype(np.float64) * np.clip((float(tr.beats) - beat_idx) / bpb, 0.0, 1.0)
+                vb = vb * np.clip((beat_idx - exit_start) / bpb, 0.0, 1.0)
         avg_bpm = 0.5 * (ea.bpm + eb.bpm)
         beat_sec = (
             (tr_core.shape[1] / float(eff_sr)) / float(max(1, tr.beats))
@@ -1471,9 +1655,9 @@ def repair_transition_post_render(
         actions.append("Ativado stem_mode='vocal_duck_a' para eliminar choque vocal > 2.0 s")
         need_reopt = True
 
-    # (d) Reparo de excesso de sub-grave: muda eq_blend -> bass_swap e re-otimiza DDSP
+    # (d) Reparo de excesso de sub-grave: muda eq_blend/crossfade -> bass_swap e re-otimiza DDSP
     if "EXCESSIVE_SUB_BASS_SURGE" in codes:
-        if new_style == "eq_blend":
+        if new_style in ("eq_blend", "crossfade"):
             new_style = "bass_swap"
         actions.append("Re-otimizado DDSP com troca limpa de sub-graves")
         need_reopt = True
@@ -1498,6 +1682,8 @@ def repair_transition_post_render(
             loop_b=new_loop_b,
             stem_mode=new_stem_mode,
             b_scale=b_scale,
+            fx_out=new_fx_out,
+            fx_in=tr.fx_in,
         )
         if "POST_STOP_LEAKAGE" in codes and new_fx_out is not None and new_curves is not None:
             stop_u = (new_fx_out.at_beat + new_fx_out.duration_beats) / max(1.0, float(tr.beats))
@@ -1538,14 +1724,52 @@ def repair_transition_post_render(
     return repaired, actions
 
 
-def audit_rendered_transition(
+@dataclass(frozen=True)
+class TrackAudioClip:
+    """Trecho curto de uma faixa da biblioteca codificado para escuta multimodal na composição."""
+
+    alias: str
+    name: str
+    start_seconds: float
+    duration_seconds: float
+    section: str
+    data: bytes
+    mime_type: str
+    filename: str
+    description: str
+
+
+@dataclass(frozen=True)
+class TransitionAudioClip:
+    """Clipe de áudio renderizado de uma transição (solo A + virada + solo B) pronto para escuta multimodal."""
+
+    transition_index: int
+    from_id: str
+    to_id: str
+    from_name: str
+    to_name: str
+    style: str
+    beats: int
+    duration_seconds: float
+    lead_in_seconds: float
+    transition_seconds: float
+    lead_out_seconds: float
+    data: bytes
+    mime_type: str
+    filename: str
+    description: str
+
+
+def _render_transition_context(
     plan: MixPlan,
     transition_index: int,
     analyses: dict[str, TrackAnalysis] | None = None,
     base_dir: Path | None = None,
     stem_cache_dir: Path | None = None,
-) -> AudioTransitionAudit:
-    """Renderiza a transição no motor DSP e mede LUFS Momentary/Short-Term, grave, kick e falhas."""
+    *,
+    lead_seconds: float = 2.5,
+) -> dict[str, Any]:
+    """Renderiza uma transição isolada com contexto curto antes/depois (sem renderizar o set inteiro)."""
     if not (0 <= transition_index < len(plan.transitions)):
         raise IndexError(f"índice de transição inválido: {transition_index}")
 
@@ -1571,8 +1795,9 @@ def audit_rendered_transition(
     grid_a = ana_a.grid if ana_a else BeatGrid.regular(ea.bpm, ea.cue_out + 16)
     grid_b = ana_b.grid if ana_b else BeatGrid.regular(eb.bpm, eb.cue_out + 16)
 
-    margin_a = 4.0 + 10.0 * grid_a.period
-    margin_b = 4.0 + 10.0 * grid_b.period
+    lead_sec = float(max(0.5, min(6.0, lead_seconds)))
+    margin_a = max(4.0, lead_sec + 1.5) + 10.0 * grid_a.period
+    margin_b = max(4.0, lead_sec + 1.5) + 10.0 * grid_b.period
     region_a = (grid_a.time(ea.cue_out - tr.beats) - margin_a, grid_a.time(ea.cue_out) + margin_a)
     region_b = (grid_b.time(eb.cue_in) - margin_b, grid_b.time(eb.cue_in + tr.beats) + margin_b)
     deck_a, grid_a = prepare_deck(audio_a, sr, ea, grid_a, region=region_a)
@@ -1592,8 +1817,6 @@ def audit_rendered_transition(
         stem_cache_dir=stem_cache_dir,
     )
 
-    # Monta contexto curto (2.5s antes + virada + 2.5s depois) para medir continuidade real
-    lead_sec = 2.5
     xf = int(round(0.015 * sr))
     crossover = design_lr4_3band(sr, plan.master.crossover_low_hz, plan.master.crossover_high_hz)
     tr_start_a = rtr.a_handoff_seconds if rtr.a_handoff_seconds is not None else grid_a.time(ea.cue_out - tr.beats)
@@ -1621,6 +1844,311 @@ def audit_rendered_transition(
         TimelinePart(audio=after_audio, lead=lead_n, lead_coherence=rtr.b_seam_coherence),
     ]
     full, _ = assemble_timeline(timeline, sr)
+    return {
+        "sr": sr,
+        "tr": tr,
+        "ea": ea,
+        "eb": eb,
+        "deck_b": deck_b,
+        "grid_b": grid_b,
+        "rtr": rtr,
+        "before_audio": before_audio,
+        "tr_core": tr_core,
+        "after_audio": after_audio,
+        "full": full,
+    }
+
+
+def encode_audio_for_llm(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    prefer_mp3: bool = True,
+    bitrate: str = "128k",
+) -> tuple[bytes, str, str]:
+    """Codifica áudio estéreo para anexo `types.Audio` (MP3 128 kbps via ffmpeg ou WAV 22.05 kHz PCM16)."""
+    stereo = ensure_stereo(audio).astype(np.float32, copy=True)
+    if stereo.shape[1] == 0:
+        stereo = np.zeros((2, max(1, int(0.1 * sr))), dtype=np.float32)
+
+    # Limiter true-peak e micro-fade nas extremidades para audição limpa sem cliques
+    limited = true_peak_limiter(stereo, sr, ceiling_db=-1.0)
+    fade = min(max(32, int(round(0.12 * sr))), limited.shape[1] // 4)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[None, :]
+        limited[:, :fade] *= ramp
+        limited[:, -fade:] *= ramp[:, ::-1]
+
+    ffmpeg = shutil.which("ffmpeg") if prefer_mp3 else None
+    if ffmpeg:
+        try:
+            with tempfile.TemporaryDirectory(prefix="automix_llm_audio_") as tmp:
+                wav_path = Path(tmp) / "clip.wav"
+                mp3_path = Path(tmp) / "clip.mp3"
+                sf.write(str(wav_path), limited.T, sr, subtype="PCM_16")
+                proc = subprocess.run(
+                    [
+                        ffmpeg, "-y", "-v", "error",
+                        "-i", str(wav_path),
+                        "-codec:a", "libmp3lame",
+                        "-b:a", bitrate,
+                        "-ar", str(sr),
+                        str(mp3_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode == 0 and mp3_path.exists() and mp3_path.stat().st_size > 0:
+                    return mp3_path.read_bytes(), "audio/mp3", ".mp3"
+        except Exception:
+            pass
+
+    # Fallback portátil offline sem ffmpeg: WAV 22.05 kHz estéreo 16-bit (metade do peso de 44.1 kHz)
+    target_sr = sr
+    out_audio = limited
+    if sr > 22050:
+        g = math.gcd(22050, sr)
+        out_audio = signal.resample_poly(limited, 22050 // g, sr // g, axis=1).astype(np.float32)
+        target_sr = 22050
+    buf = io.BytesIO()
+    sf.write(buf, np.clip(out_audio, -1.0, 1.0).T, target_sr, format="WAV", subtype="PCM_16")
+    return buf.getvalue(), "audio/wav", ".wav"
+
+
+def render_transition_audio_clip(
+    plan: MixPlan,
+    transition_index: int,
+    analyses: dict[str, TrackAnalysis] | None = None,
+    base_dir: Path | None = None,
+    stem_cache_dir: Path | None = None,
+    *,
+    lead_seconds: float = 2.5,
+    prefer_mp3: bool = True,
+) -> TransitionAudioClip:
+    """Renderiza e codifica o áudio real de uma transição (solo A + virada + solo B) para o Gemini ouvir."""
+    ctx = _render_transition_context(
+        plan,
+        transition_index,
+        analyses=analyses,
+        base_dir=base_dir,
+        stem_cache_dir=stem_cache_dir,
+        lead_seconds=lead_seconds,
+    )
+    sr = int(ctx["sr"])
+    tr: TransitionSpec = ctx["tr"]
+    ea: TrackEntry = ctx["ea"]
+    eb: TrackEntry = ctx["eb"]
+    full: np.ndarray = ctx["full"]
+    before_audio: np.ndarray = ctx["before_audio"]
+    tr_core: np.ndarray = ctx["tr_core"]
+    after_audio: np.ndarray = ctx["after_audio"]
+
+    data, mime_type, ext = encode_audio_for_llm(full, sr, prefer_mp3=prefer_mp3)
+    lead_in_sec = round(before_audio.shape[1] / float(sr), 2)
+    tr_sec = round(tr_core.shape[1] / float(sr), 2)
+    lead_out_sec = round(after_audio.shape[1] / float(sr), 2)
+    total_sec = round(full.shape[1] / float(sr), 2)
+
+    from_name = Path(ea.file).stem
+    to_name = Path(eb.file).stem
+    filename = f"transition_{transition_index:02d}_{tr.from_id}_to_{tr.to_id}{ext}"
+    tr_end_mark = round(min(total_sec, lead_in_sec + tr_sec), 1)
+    description = (
+        f"Transição #{transition_index} ({tr.from_id} '{from_name}' → {tr.to_id} '{to_name}' | "
+        f"{tr.style}, {tr.beats} batidas): 0.0–{lead_in_sec:.1f}s solo A, "
+        f"{lead_in_sec:.1f}–{tr_end_mark:.1f}s virada, {tr_end_mark:.1f}–{total_sec:.1f}s solo B."
+    )
+    return TransitionAudioClip(
+        transition_index=transition_index,
+        from_id=tr.from_id,
+        to_id=tr.to_id,
+        from_name=from_name,
+        to_name=to_name,
+        style=tr.style,
+        beats=tr.beats,
+        duration_seconds=total_sec,
+        lead_in_seconds=lead_in_sec,
+        transition_seconds=tr_sec,
+        lead_out_seconds=lead_out_sec,
+        data=data,
+        mime_type=mime_type,
+        filename=filename,
+        description=description,
+    )
+
+
+def render_plan_transition_audios(
+    plan: MixPlan,
+    analyses: dict[str, TrackAnalysis] | None = None,
+    base_dir: Path | None = None,
+    stem_cache_dir: Path | None = None,
+    *,
+    lead_seconds: float = 2.5,
+    max_clips: int = 8,
+    max_total_bytes: int = 12 * 1024 * 1024,
+    priority_indices: Sequence[int] | None = None,
+    prefer_mp3: bool = True,
+    should_cancel: CancelCheck | None = None,
+) -> list[TransitionAudioClip]:
+    """Renderiza clipes de áudio das transições do plano respeitando orçamento de clipes e tamanho total."""
+    n_tr = len(plan.transitions)
+    if n_tr == 0:
+        return []
+
+    if priority_indices is not None:
+        ordered = [i for i in priority_indices if 0 <= i < n_tr]
+        for i in range(n_tr):
+            if i not in ordered:
+                ordered.append(i)
+    else:
+        ordered = list(range(n_tr))
+
+    selected_indices = ordered[: max(1, int(max_clips))]
+    clips: list[TransitionAudioClip] = []
+    total_bytes = 0
+    for idx in selected_indices:
+        raise_if_cancelled(should_cancel)
+        try:
+            clip = render_transition_audio_clip(
+                plan,
+                idx,
+                analyses=analyses,
+                base_dir=base_dir,
+                stem_cache_dir=stem_cache_dir,
+                lead_seconds=lead_seconds,
+                prefer_mp3=prefer_mp3,
+            )
+        except Exception:
+            continue
+        if clips and total_bytes + len(clip.data) > max_total_bytes:
+            break
+        clips.append(clip)
+        total_bytes += len(clip.data)
+
+    clips.sort(key=lambda c: c.transition_index)
+    return clips
+
+
+def render_track_preview_clip(
+    analysis: TrackAnalysis,
+    alias: str,
+    *,
+    base_dir: Path | None = None,
+    at_beat: int | None = None,
+    duration_seconds: float = 8.0,
+    target_lufs: float = -14.0,
+    prefer_mp3: bool = True,
+) -> TrackAudioClip:
+    """Recorta e codifica um trecho representativo de uma faixa (drop/highlight) para o compositor ouvir."""
+    src_path = _resolve_path(analysis.file, base_dir)
+    if not src_path.exists() or not src_path.is_file():
+        raise FileNotFoundError(f"arquivo de áudio não encontrado para prévia: {src_path}")
+
+    sr = 44100
+    audio, _ = load_audio(src_path, sr=sr)
+    total_sec = audio.shape[1] / float(sr)
+    clip_dur = float(max(2.0, min(15.0, duration_seconds, total_sec)))
+
+    if at_beat is not None:
+        start_beat = max(0, min(len(analysis.grid) - 1, int(at_beat)))
+    elif analysis.highlights:
+        start_beat = int(analysis.highlights[0].start_beat)
+    elif analysis.drop is not None:
+        start_beat = max(0, int(analysis.drop) - 4)
+    else:
+        start_beat = max(0, len(analysis.grid) // 3)
+
+    start_sec = float(analysis.grid.time(start_beat)) if len(analysis.grid) > 0 else 0.0
+    start_sec = max(0.0, min(start_sec, max(0.0, total_sec - clip_dur)))
+    i0 = int(round(start_sec * sr))
+    i1 = min(audio.shape[1], max(i0 + int(0.5 * sr), int(round((start_sec + clip_dur) * sr))))
+    seg = audio[:, i0:i1].copy()
+    seg, _ = normalize_loudness(seg, sr, target_lufs=target_lufs)
+    data, mime_type, ext = encode_audio_for_llm(seg, sr, prefer_mp3=prefer_mp3, bitrate="96k")
+
+    actual_dur = round(seg.shape[1] / float(sr), 2)
+    end_sec = round(start_sec + actual_dur, 1)
+    section = _section_at_beat(analysis, start_beat)
+    name = Path(analysis.file).stem
+    safe_alias = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in str(alias))
+    filename = f"track_{safe_alias}{ext}"
+    description = (
+        f"Faixa {alias} ('{name}' | {analysis.bpm:.1f} BPM, {analysis.key.camelot}): "
+        f"trecho {start_sec:.1f}–{end_sec:.1f}s ({section})."
+    )
+    return TrackAudioClip(
+        alias=alias,
+        name=name,
+        start_seconds=round(start_sec, 2),
+        duration_seconds=actual_dur,
+        section=section,
+        data=data,
+        mime_type=mime_type,
+        filename=filename,
+        description=description,
+    )
+
+
+def render_library_track_previews(
+    aliases: dict[str, TrackAnalysis],
+    *,
+    base_dir: Path | None = None,
+    max_clips: int = 8,
+    duration_seconds: float = 8.0,
+    max_total_bytes: int = 8 * 1024 * 1024,
+    prefer_mp3: bool = True,
+    should_cancel: CancelCheck | None = None,
+) -> list[TrackAudioClip]:
+    """Renderiza prévias curtas das músicas da biblioteca respeitando orçamento de clipes e tamanho."""
+    clips: list[TrackAudioClip] = []
+    total_bytes = 0
+    for alias, ana in list(aliases.items())[: max(1, int(max_clips))]:
+        raise_if_cancelled(should_cancel)
+        try:
+            clip = render_track_preview_clip(
+                ana,
+                alias,
+                base_dir=base_dir,
+                duration_seconds=duration_seconds,
+                prefer_mp3=prefer_mp3,
+            )
+        except Exception:
+            continue
+        if clips and total_bytes + len(clip.data) > max_total_bytes:
+            break
+        clips.append(clip)
+        total_bytes += len(clip.data)
+    return clips
+
+
+def audit_rendered_transition(
+    plan: MixPlan,
+    transition_index: int,
+    analyses: dict[str, TrackAnalysis] | None = None,
+    base_dir: Path | None = None,
+    stem_cache_dir: Path | None = None,
+) -> AudioTransitionAudit:
+    """Renderiza a transição no motor DSP e mede LUFS Momentary/Short-Term, grave, kick e falhas."""
+    ctx = _render_transition_context(
+        plan,
+        transition_index,
+        analyses=analyses,
+        base_dir=base_dir,
+        stem_cache_dir=stem_cache_dir,
+        lead_seconds=2.5,
+    )
+    sr = int(ctx["sr"])
+    tr: TransitionSpec = ctx["tr"]
+    eb: TrackEntry = ctx["eb"]
+    deck_b: np.ndarray = ctx["deck_b"]
+    grid_b: BeatGrid = ctx["grid_b"]
+    rtr = ctx["rtr"]
+    before_audio: np.ndarray = ctx["before_audio"]
+    tr_core: np.ndarray = ctx["tr_core"]
+    after_audio: np.ndarray = ctx["after_audio"]
+    full: np.ndarray = ctx["full"]
 
     lufs_before = measure_lufs(before_audio, sr)
     lufs_during = measure_lufs(tr_core, sr)

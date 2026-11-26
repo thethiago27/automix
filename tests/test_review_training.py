@@ -57,7 +57,7 @@ from automix.reviewer import ReviewOptions, review_mix_plan, reviewed_transition
 from tests.test_reviewer import (
     _assistant_tool_msg,
     _make_flawed_plan,
-    _make_scripted_model,
+    _make_scripted_factory,
     _make_synthetic_analysis,
 )
 
@@ -182,7 +182,7 @@ def test_pair_with_analyses_matches_by_path_and_loads_missing_json(tmp_path: Pat
 
 def _scripted_review():
     plan, analyses = _make_flawed_plan()
-    model, _ = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg([
             ("update_track_settings", {
                 "track_id": "t1", "cue_out": 56, "clear_solo_fx": True, "reason": "alinhar ao compasso",
@@ -204,7 +204,8 @@ def _scripted_review():
         _assistant_tool_msg([("finalize_review", {"verdict": "improved", "summary": "Mix corrigido."})]),
     ])
     res = review_mix_plan(
-        plan, analyses, options=ReviewOptions(ddsp_steps=40, max_turns=6, allow_audio_audit=False), model=model,
+        plan, analyses, options=ReviewOptions(ddsp_steps=40, max_turns=6, allow_audio_audit=False),
+        agent_factory=factory,
     )
     return res, analyses
 

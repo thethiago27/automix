@@ -165,6 +165,12 @@ public enum MusicMetadata {
             desc: "Constrói tensão com Noise Riser + corte de grave e explode direto no drop da próxima música.",
             color: "#ec4899"
         ),
+        .crossfade: TransitionStyleMeta(
+            title: "Crossfade",
+            dj: "Crossfade",
+            desc: "Transição limpa só no volume (equal-power), sem EQ, filtros nem efeitos — ideal quando um efeito DJ não casa.",
+            color: "#38bdf8"
+        ),
     ]
 
     // MARK: - Modos de Mix & Criatividade

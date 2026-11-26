@@ -546,3 +546,61 @@ def test_ebu_momentary_and_short_term_lufs_curves() -> None:
     assert float(np.min(momentary)) <= -50.0, f"Momentary falhou em capturar dip de 0.5 s ({np.min(momentary):.1f})"
     assert float(np.min(short_term)) > ref_lufs - 1.5, f"Short-term caiu demais ({np.min(short_term):.1f})"
     assert abs(float(np.max(momentary)) - ref_lufs) < 0.25
+
+
+def test_beat_repeat_overlap_add_has_no_volume_holes() -> None:
+    """Regressão: effect_beat_repeat concatenava grãos com Hann sem overlap-add, criando ~18 buracos mudos."""
+    sr = 44100
+    bpm = 120.0
+    beat_n = int(round((60.0 / bpm) * sr))
+    n = 4 * beat_n
+    t = np.arange(n, dtype=np.float32) / sr
+    sig = np.stack([0.35 * np.sin(2.0 * np.pi * 440.0 * t)] * 2, axis=0).astype(np.float32)
+
+    out = effect_beat_repeat(sig, sr=sr, bpm=bpm, divisions=(0.5, 0.25, 0.125), hpf_start_hz=None, hpf_end_hz=None)
+    assert out.shape == sig.shape
+    assert np.all(np.isfinite(out))
+
+    # Janela curta de 2 ms: nenhum buraco de volume (> 6 dB abaixo da mediana) entre grãos ou estágios
+    w = int(round(0.002 * sr))
+    env = np.sqrt(np.convolve(out[0] ** 2, np.ones(w) / w, mode="valid"))
+    med = float(np.median(env))
+    deepest_db = 20.0 * np.log10((float(np.min(env)) + 1e-12) / (med + 1e-12))
+    assert deepest_db > -6.0, f"beat_repeat criou buraco de volume ({deepest_db:.1f} dB abaixo da mediana)"
+
+
+def test_solo_fx_exit_uses_musical_envelope_without_spectral_snap() -> None:
+    """Regressão: saída de 10 ms em filter_sweep solo fazia o grave saltar +42 dB em ~20 ms."""
+    from scipy import signal as sps
+    from automix.dsp import apply_track_effects
+
+    sr = 44100
+    bpm = 120.0
+    grid = BeatGrid.regular(bpm=bpm, count=24)
+    n = int(round(8.0 * sr))
+    t = np.arange(n, dtype=np.float32) / sr
+    sig = np.stack([
+        0.40 * np.sin(2.0 * np.pi * 80.0 * t) + 0.22 * np.sin(2.0 * np.pi * 900.0 * t),
+        0.40 * np.sin(2.0 * np.pi * 80.0 * t) + 0.22 * np.sin(2.0 * np.pi * 900.0 * t),
+    ], axis=0).astype(np.float32)
+
+    spec = EffectSpec(
+        kind="filter_sweep",
+        at_beat=4.0,
+        duration_beats=4.0,
+        params={"mode": "hp", "start_hz": 80.0, "end_hz": 2400.0, "q": 1.45},
+    )
+    out = apply_track_effects(sig, sr, grid, [spec])
+    sos_lo = sps.butter(4, 180.0 / (0.5 * sr), btype="lowpass", output="sos")
+    lo = sps.sosfiltfilt(sos_lo, out[0])
+
+    # O corte de grave realmente atuou no miolo do sweep
+    mid_idx = int(round(grid.time(7.2) * sr))
+    end_idx = int(round(grid.time(8.0) * sr))
+    rms_mid = float(np.sqrt(np.mean(lo[mid_idx : mid_idx + int(0.05 * sr)] ** 2)))
+    rms_before_exit = float(np.sqrt(np.mean(lo[end_idx - int(0.030 * sr) : end_idx - int(0.010 * sr)] ** 2)))
+    rms_after_exit = float(np.sqrt(np.mean(lo[end_idx : end_idx + int(0.020 * sr)] ** 2)))
+
+    assert 20.0 * np.log10((rms_mid + 1e-12) / (rms_after_exit + 1e-12)) < -18.0
+    exit_jump_db = 20.0 * np.log10((rms_after_exit + 1e-12) / (rms_before_exit + 1e-12))
+    assert abs(exit_jump_db) < 4.0, f"retorno ao seco abrupto na saída do filter_sweep ({exit_jump_db:+.1f} dB)"

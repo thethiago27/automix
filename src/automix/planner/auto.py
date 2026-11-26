@@ -53,7 +53,7 @@ from .cue_selector import (
     select_internal_cuts,
 )
 from .directives import PlanDirectiveError, PlanDirectives, TransitionChoice
-from .mashup import MashupCheck, check_mashup
+from .mashup import MASHUP_STYLES, MashupCheck, find_mashup_cue_pair, resolve_mashup_pitch
 from .sequencer import effective_bpm_distance, sequence_tracks
 
 _STYLE_ROTATION_POOL: tuple[TransitionStyle, ...] = (
@@ -89,6 +89,7 @@ class PlanOptions:
     add_track_fx: bool = True
     allow_loops: bool = True
     allow_cuts: bool = True
+    allow_mashups: bool = True
     ddsp_steps: int = 120
     model_path: str | Path | None = None  # rede treinada pela CLI (`automix train`); o app usa `style_model`
     base_dir: Path | None = None
@@ -603,6 +604,7 @@ class AutoMixPlanner:
         recent_styles: list[TransitionStyle] = []
         learned_count = 0  # transições em que o modelo embutido trocou o estilo da regra
         min_sustain_until_a: int | None = None
+        prev_was_mashup = False
         stems_available = self.opt.use_stems or _demucs_available()
         neural_stems = _demucs_available()
 
@@ -772,7 +774,7 @@ class AutoMixPlanner:
             fx_in: EffectSpec | None = None
             loop_a: LoopSpec | None = None
             loop_b: LoopSpec | None = None
-            use_stems = self.opt.use_stems or (style == "stem_vocal_bridge")
+            use_stems = False if style == "crossfade" else (self.opt.use_stems or (style == "stem_vocal_bridge"))
             stem_mode: str = "none"
 
             tail_b = 4.0 if n_beats >= 16 else 2.0
@@ -794,13 +796,9 @@ class AutoMixPlanner:
                     ),
                 )
             elif style == "filter_sweep":
-                sweep_dur = float(min(8, max(2, n_beats // 2)))
-                fx_out = EffectSpec(
-                    kind="filter_sweep",
-                    at_beat=float(max(0.0, n_beats - sweep_dur)),
-                    duration_beats=sweep_dur,
-                    params={"mode": "hp", "start_hz": 75.0, "end_hz": 2400.0, "q": 1.45},
-                )
+                # A varredura de filtro HPF (A) / LPF (B) é feita diretamente pelas curvas DDSP (`filter_a_knob` /
+                # `filter_b_knob`), sem duplicar um insert `fx_out="filter_sweep"` em série.
+                fx_out = None
             elif style == "vinyl_brake_cut":
                 brake_len = min(2.0, n_beats * 0.25)
                 fx_out = EffectSpec(
@@ -883,33 +881,104 @@ class AutoMixPlanner:
                     use_stems = True
                     stem_mode = "drum_swap"
 
-            # Mashup: a voz de A sobre o instrumental de B, quando a virada escolhida já serve (planner/mashup.py)
-            # Numa escolha de fora do motor, só vira mashup quando foi pedido.
-            if choice is None or choice.mashup:
-                mashup = check_mashup(
+            # Mashup: a voz de A sobre o instrumental de B (`planner/mashup.py`).
+            # - Numa escolha de fora do motor, só vira mashup quando foi pedido;
+            # - No motor automático, evita dois mashups seguidos e respeita `allow_mashups`;
+            # - Se a janela padrão não casou (ex.: `cue_selector` escolheu outro sem voz), procura uma janela
+            #   dedicada de mashup (gancho vocal de A × groove instrumental de B) em `club`/`festival`.
+            if choice is not None:
+                if choice.mashup:
+                    mashup, mashup_hm = resolve_mashup_pitch(
+                        a, b, cue_outs[i], cue_ins[i + 1], n_beats,
+                        style=style,
+                        pitch_a=pitch_shifts[i],
+                        hm=hm,
+                        allow_pitch_shift=self.opt.allow_pitch_shift,
+                        b_scale=b_scale,
+                        has_loops=loop_a is not None or loop_b is not None,
+                        creativity=self.opt.creativity,
+                        neural_stems=neural_stems,
+                        delivers_drop_b=delivers_drop_b,
+                        allow_mashups=self.opt.allow_mashups,
+                    )
+                else:
+                    mashup, mashup_hm = _NO_MASHUP, hm
+            elif not self.opt.allow_mashups:
+                mashup, mashup_hm = MashupCheck(False, "mashups desativados"), hm
+            elif prev_was_mashup:
+                mashup, mashup_hm = MashupCheck(False, "evita mashups consecutivos"), hm
+            else:
+                mashup, mashup_hm = resolve_mashup_pitch(
                     a, b, cue_outs[i], cue_ins[i + 1], n_beats,
                     style=style,
                     pitch_a=pitch_shifts[i],
-                    pitch_b=pitch_shifts[i + 1],
-                    camelot_score=hm.score,
+                    hm=hm,
+                    allow_pitch_shift=self.opt.allow_pitch_shift,
                     b_scale=b_scale,
                     has_loops=loop_a is not None or loop_b is not None,
                     creativity=self.opt.creativity,
                     neural_stems=neural_stems,
+                    delivers_drop_b=delivers_drop_b,
+                    allow_mashups=self.opt.allow_mashups,
                 )
-            else:
-                mashup = _NO_MASHUP
+                if (
+                    not mashup.ok
+                    and not delivers_drop_b
+                    and style in MASHUP_STYLES
+                    and loop_a is None
+                    and loop_b is None
+                ):
+                    dedicated = find_mashup_cue_pair(
+                        a, b,
+                        pitch_a=pitch_shifts[i],
+                        allow_pitch_shift=self.opt.allow_pitch_shift,
+                        n_beats=n_beats,
+                        min_cue_in_a=min_cue_in_a,
+                        min_drop_sustain_until=min_sustain_until_a,
+                        mix_mode=self.opt.mix_mode,
+                        creativity=self.opt.creativity,
+                        neural_stems=neural_stems,
+                        allow_mashups=self.opt.allow_mashups,
+                    )
+                    if dedicated is not None:
+                        cue_dec, mashup, mashup_hm = dedicated
+                        cue_outs[i] = cue_dec.cue_out_a
+                        cue_ins[i + 1] = cue_dec.cue_in_b
+                        n_beats = cue_dec.transition_beats
+                        win_a = (cue_outs[i] - n_beats, cue_outs[i])
+                        win_b = (cue_ins[i + 1], cue_ins[i + 1] + n_beats)
+                        wctx = window_context(
+                            a, b, cue_outs[i], cue_ins[i + 1], n_beats, cue_dec.archetype, self.opt,
+                        )
+                        b_scale = wctx.b_scale
+                        loop_a = None
+                        loop_b = None
+                        if wctx.delivers_drop_b:
+                            anchor = drop_delivery_beat(cue_ins[i + 1], n_beats)
+                            target_drop_b = min(wctx.delivered_drops_b, key=lambda d: abs(d - anchor))
+                            min_sustain_until_a = target_drop_b + 32
+                        elif wctx.delivered_drops_b and cue_dec.archetype != "drop_x_intro_buildup":
+                            min_sustain_until_a = wctx.delivered_drops_b[0] + 32
+                        else:
+                            min_sustain_until_a = None
+
             if choice is not None and choice.mashup and not mashup.ok:
                 if strict:
                     raise PlanDirectiveError(i, f"o mashup não cabe nesta janela ({mashup.reason})")
                 self.fallbacks.append((i, f"mashup sem efeito: {mashup.reason}"))
             if mashup.ok:
+                hm = mashup_hm
+                if self.opt.allow_pitch_shift:
+                    pitch_shifts[i + 1] = hm.pitch_shift
                 style = "stem_vocal_bridge"
                 recent_styles[-1] = style
                 fx_out = None
                 fx_in = None
+                loop_a = None
+                loop_b = None
                 use_stems = True
                 stem_mode = "vocal_mashup_a"
+            prev_was_mashup = stem_mode == "vocal_mashup_a"
 
             if self.opt.dry_run:
                 # Rascunho: decisões conferidas sem otimizar curvas
@@ -936,7 +1005,7 @@ class AutoMixPlanner:
                     b_scale=b_scale,
                 )
             else:
-                # Otimização DDSP com contexto real pós-loop, stems e b_scale
+                # Otimização DDSP com contexto real pós-loop, stems, FX e b_scale
                 curves, ddsp_metrics = optimize_transition_ddsp(
                     a.profile, b.profile,
                     cue_out_a=cue_outs[i],
@@ -953,6 +1022,8 @@ class AutoMixPlanner:
                     loop_b=loop_b,
                     stem_mode=stem_mode,
                     b_scale=b_scale,
+                    fx_out=fx_out,
+                    fx_in=fx_in,
                 )
 
             # Escolha da rampa de andamento
@@ -997,6 +1068,11 @@ class AutoMixPlanner:
                             "mashup_vocal_b": mashup.vocal_b,
                             "mashup_tiv": mashup.tiv,
                             "mashup_level_gap_db": mashup.level_gap_db,
+                            **(
+                                {"mashup_swap_beat": float(mashup.swap_beat)}
+                                if mashup.swap_beat > max(1, a.grid.beats_per_bar)
+                                else {}
+                            ),
                         }
                         if mashup.ok
                         else {}

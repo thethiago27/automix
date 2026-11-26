@@ -98,6 +98,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
     public var addTrackFx: Bool
     public var allowLoops: Bool
     public var allowCuts: Bool
+    public var allowMashups: Bool
     public var ddspSteps: Int
     public var autoReview: Bool
     public var reviewModel: String?
@@ -106,6 +107,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
     public var reviewInstructions: String?
     public var reviewAllowReorder: Bool
     public var reviewAudioAudit: Bool
+    public var reviewAudioListen: Bool
     public var reviewMaxTurns: Int?
     /// `.llm`: a IA monta o mix e a revisão faz o ajuste final (usa os campos `review*`).
     public var planner: MixPlannerKind
@@ -123,6 +125,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         case addTrackFx = "add_track_fx"
         case allowLoops = "allow_loops"
         case allowCuts = "allow_cuts"
+        case allowMashups = "allow_mashups"
         case ddspSteps = "ddsp_steps"
         case autoReview = "auto_review"
         case reviewModel = "review_model"
@@ -131,6 +134,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         case reviewInstructions = "review_instructions"
         case reviewAllowReorder = "review_allow_reorder"
         case reviewAudioAudit = "review_audio_audit"
+        case reviewAudioListen = "review_audio_listen"
         case reviewMaxTurns = "review_max_turns"
         case planner
     }
@@ -148,6 +152,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         addTrackFx: Bool = true,
         allowLoops: Bool = true,
         allowCuts: Bool = true,
+        allowMashups: Bool = true,
         ddspSteps: Int = 110,
         autoReview: Bool = false,
         reviewModel: String? = nil,
@@ -156,6 +161,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         reviewInstructions: String? = nil,
         reviewAllowReorder: Bool = true,
         reviewAudioAudit: Bool = false,
+        reviewAudioListen: Bool = false,
         reviewMaxTurns: Int? = nil,
         planner: MixPlannerKind = .engine
     ) {
@@ -171,6 +177,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         self.addTrackFx = addTrackFx
         self.allowLoops = allowLoops
         self.allowCuts = allowCuts
+        self.allowMashups = allowMashups
         self.ddspSteps = ddspSteps
         self.autoReview = autoReview
         self.reviewModel = reviewModel
@@ -179,6 +186,7 @@ public struct AutoPlanRequestPayload: Encodable, Hashable, Sendable {
         self.reviewInstructions = reviewInstructions
         self.reviewAllowReorder = reviewAllowReorder
         self.reviewAudioAudit = reviewAudioAudit
+        self.reviewAudioListen = reviewAudioListen
         self.reviewMaxTurns = reviewMaxTurns
         self.planner = planner
     }
@@ -193,6 +201,7 @@ public struct ReviewPlanRequestPayload: Encodable, Hashable, Sendable {
     public var allowReorder: Bool
     public var allowAudioAudit: Bool
     public var includeDiagnosticImage: Bool
+    public var includeTransitionAudio: Bool
     public var userInstructions: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -204,6 +213,7 @@ public struct ReviewPlanRequestPayload: Encodable, Hashable, Sendable {
         case allowReorder = "allow_reorder"
         case allowAudioAudit = "allow_audio_audit"
         case includeDiagnosticImage = "include_diagnostic_image"
+        case includeTransitionAudio = "include_transition_audio"
         case userInstructions = "user_instructions"
     }
 
@@ -216,6 +226,7 @@ public struct ReviewPlanRequestPayload: Encodable, Hashable, Sendable {
         allowReorder: Bool = true,
         allowAudioAudit: Bool = true,
         includeDiagnosticImage: Bool = false,
+        includeTransitionAudio: Bool = false,
         userInstructions: String? = nil
     ) {
         self.modelId = modelId
@@ -226,6 +237,7 @@ public struct ReviewPlanRequestPayload: Encodable, Hashable, Sendable {
         self.allowReorder = allowReorder
         self.allowAudioAudit = allowAudioAudit
         self.includeDiagnosticImage = includeDiagnosticImage
+        self.includeTransitionAudio = includeTransitionAudio
         self.userInstructions = userInstructions
     }
 }
@@ -871,12 +883,12 @@ public final class StudioAPIClient {
         try await requestJSON("/api/plan/review", method: "POST", ifMatch: true, payload: payload)
     }
 
-    public func saveAiGatewayKey(_ apiKey: String) async throws -> LlmReviewHealthResponse {
-        try await requestRawJSON("/api/settings/ai-gateway-key", method: "PUT", jsonObject: ["api_key": apiKey])
+    public func saveGeminiKey(_ apiKey: String) async throws -> LlmReviewHealthResponse {
+        try await requestRawJSON("/api/settings/gemini-key", method: "PUT", jsonObject: ["api_key": apiKey])
     }
 
-    public func deleteAiGatewayKey() async throws -> LlmReviewHealthResponse {
-        try await request("/api/settings/ai-gateway-key", method: "DELETE")
+    public func deleteGeminiKey() async throws -> LlmReviewHealthResponse {
+        try await request("/api/settings/gemini-key", method: "DELETE")
     }
 
     public func listReviews() async throws -> ListReviewsResponse {

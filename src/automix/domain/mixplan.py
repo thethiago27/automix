@@ -24,6 +24,7 @@ TransitionStyle = Literal[
     "loop_out_blend",
     "backspin_cut",
     "riser_drop_swap",
+    "crossfade",
 ]
 
 TRANSITION_STYLES: tuple[TransitionStyle, ...] = (
@@ -37,6 +38,7 @@ TRANSITION_STYLES: tuple[TransitionStyle, ...] = (
     "loop_out_blend",
     "backspin_cut",
     "riser_drop_swap",
+    "crossfade",
 )
 
 EffectKind = Literal[

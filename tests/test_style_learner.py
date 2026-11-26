@@ -247,9 +247,20 @@ def test_learner_refits_resets_without_deleting_and_reloads(tmp_path: Path) -> N
     assert learner.refit([a, b]).n_preferences == 1
     assert StyleLearner(td).summary()["votes"] == 1
 
-    # Troca à mão confirmada na exportação entra como fonte própria
-    learner.record_edit({**_window(a.file, b.file), "from_style": "bass_swap", "to_style": "filter_sweep"})
+    # Troca à mão confirmada na exportação entra como fonte própria (inclui crossfade)
+    learner.record_edit({**_window(a.file, b.file), "from_style": "bass_swap", "to_style": "crossfade"})
     assert learner.refit([a, b]).n_preferences == 2 and learner.summary()["edits"] == 1
+
+    # Cache salvo com lista antiga de estilos (ex.: 10 estilos antes de `crossfade`) refaz o ajuste ao abrir
+    state_path = td / StyleLearner.STATE_FILE
+    saved = json.loads(state_path.read_text(encoding="utf-8"))
+    saved["model"]["styles"] = [s for s in TRANSITION_STYLES if s != "crossfade"]
+    state_path.write_text(json.dumps(saved), encoding="utf-8")
+    migrated = StyleLearner(td)
+    assert migrated.model().is_empty  # cache desatualizado é descartado
+    refitted = migrated.ensure_fitted([a, b])
+    assert refitted.n_preferences == 2
+    assert ("crossfade", "bass_swap") in refitted.observed
 
 
 # --- Planner: começa igual à regra e usa o que foi aprendido ---

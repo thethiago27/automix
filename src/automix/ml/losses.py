@@ -68,6 +68,11 @@ def weights_for_style(style: TransitionStyle) -> LossWeights:
             loudness=2.2, bass_clash=5.4, vocal_clash=4.2, spectral_masking=1.6, smoothness=0.6, filter_reg=0.15,
             tension_release=2.4, erb_unmask=0.9, is_drop_style=True,
         )
+    if style == "crossfade":
+        return LossWeights(
+            loudness=3.2, bass_clash=0.4, vocal_clash=0.6, spectral_masking=0.3, smoothness=2.8,
+            band_balance=1.2, filter_reg=1.0, tension_release=0.0, erb_unmask=0.0, is_drop_style=False,
+        )
     if style == "backspin_cut":
         return LossWeights(
             loudness=1.5, bass_clash=4.8, vocal_clash=4.5, spectral_masking=1.8, smoothness=0.35, filter_reg=0.25,
@@ -189,16 +194,41 @@ class PsychoacousticMixLoss(nn.Module):
             + 0.5 * _per_sample_mean((torch.log(mix["mix_high"] + eps) - torch.log(target_high + eps)) ** 2)
         ) / 2.2
 
-        # 6. Suavidade dos movimentos de fader/EQ/filtro (1ª e 2ª derivadas finitas)
+        # 6. Suavidade dos movimentos de fader/EQ/filtro/FX wet (1ª e 2ª derivadas, reversões curtas e saltos)
         all_curves = torch.stack([
             curves.gain_a, curves.gain_b,
             curves.eq_a_low, curves.eq_a_mid, curves.eq_a_high,
             curves.eq_b_low, curves.eq_b_mid, curves.eq_b_high,
             curves.filter_a_knob, curves.filter_b_knob,
-        ], dim=-1)  # (B, T, 10)
+            curves.fx_a_wet, curves.fx_b_wet,
+        ], dim=-1)  # (B, T, 12)
         d1 = all_curves[:, 1:, :] - all_curves[:, :-1, :]
         d2 = d1[:, 1:, :] - d1[:, :-1, :]
-        l_smooth = _per_sample_mean(d1 ** 2) * 3.0 + _per_sample_mean(d2 ** 2) * 18.0
+        # Penaliza oscilações curtas (reversões de sinal entre passos consecutivos) em todas as curvas
+        rev_prod = -(d1[:, :-1, :] * d1[:, 1:, :])
+        l_rev = _per_sample_mean(torch.sqrt(F.relu(rev_prod) + 1e-8) - 1e-4)
+        # Regularização específica para envios wet (TV, curvatura e limite de salto por passo)
+        d1_fx = d1[..., 10:12]
+        d2_fx = d2[..., 10:12]
+        l_fx_smooth = (
+            _per_sample_mean(torch.sqrt(d1_fx ** 2 + 1e-8) - 1e-4) * 1.2
+            + _per_sample_mean(d2_fx ** 2) * 24.0
+            + _per_sample_mean(F.relu(torch.abs(d1_fx) - 0.14) ** 2) * 16.0
+        )
+        # Penalidade explícita de monotonicidade em faders (age também sobre curvas legadas/externas)
+        fader_back_a = F.relu(curves.gain_a[:, 1:] - curves.gain_a[:, :-1])
+        fader_back_b = F.relu(curves.gain_b[:, :-1] - curves.gain_b[:, 1:])
+        l_fader_mono = (
+            _per_sample_mean(fader_back_a + fader_back_b) * 8.0
+            + _per_sample_mean(fader_back_a ** 2 + fader_back_b ** 2) * 30.0
+        )
+        l_smooth = (
+            _per_sample_mean(d1 ** 2) * 3.0
+            + _per_sample_mean(d2 ** 2) * 20.0
+            + l_rev * 4.5
+            + l_fx_smooth
+            + l_fader_mono
+        )
 
         # 7. Regularização de filtro por Variação Total suave por partes (não esmaga varreduras expressivas a zero!)
         df_a1 = curves.filter_a_knob[:, 1:] - curves.filter_a_knob[:, :-1]

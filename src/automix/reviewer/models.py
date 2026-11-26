@@ -1,4 +1,4 @@
-"""Modelos de dados, opções e relatório estruturado do revisor automático via LLM (Vercel AI Gateway)."""
+"""Modelos de dados, opções e relatório estruturado do revisor automático via Google Antigravity SDK (Gemini)."""
 
 from __future__ import annotations
 
@@ -12,61 +12,51 @@ import pydantic
 from ..domain import MixPlan
 from .storage import make_review_id
 
-# Modelo padrão roteado automaticamente pelo Vercel AI Gateway (ai.get_model)
-DEFAULT_REVIEW_MODEL = "anthropic/claude-sonnet-5.5"
+# Modelo padrão do Google Antigravity SDK (Gemini direto)
+DEFAULT_REVIEW_MODEL = "gemini-4-hydrogen"
 
-# Somente provedores Anthropic e Google Gemini são permitidos no revisor
-ALLOWED_MODEL_PREFIXES: tuple[str, ...] = ("anthropic/", "google/gemini-")
+# Somente modelos Google Gemini são permitidos no motor Antigravity SDK
+ALLOWED_MODEL_PREFIXES: tuple[str, ...] = ("gemini-",)
+
+
+def normalize_review_model_id(model_id: str) -> str:
+    """Normaliza IDs Gemini (ex.: remove prefixo opcional `google/` ou `models/`)."""
+    clean = model_id.strip()
+    lower = clean.lower()
+    for strip_prefix in ("google/", "models/"):
+        if lower.startswith(strip_prefix) and lower[len(strip_prefix):].startswith("gemini-"):
+            return clean[len(strip_prefix):].strip()
+    return clean
 
 
 def is_allowed_review_model(model_id: str) -> bool:
-    """Retorna True apenas para IDs da Anthropic (`anthropic/...`) ou Google Gemini (`google/gemini-...`)."""
-    clean = model_id.strip()
-    if clean.lower().startswith("gateway:"):
-        clean = clean.split(":", 1)[1].strip()
+    """Retorna True apenas para identificadores Google Gemini (`gemini-...`)."""
+    clean = normalize_review_model_id(model_id)
     lower = clean.lower()
+    if "/" in lower or ":" in lower:
+        return False
     return any(lower.startswith(prefix) and len(lower) > len(prefix) for prefix in ALLOWED_MODEL_PREFIXES)
 
 
-# Modelos curados disponíveis no Vercel AI Gateway (exibidos na GUI e ajuda da CLI)
-SUGGESTED_GATEWAY_MODELS: tuple[dict[str, str], ...] = (
+# Modelos Gemini curados para o Google Antigravity SDK (exibidos na GUI e ajuda da CLI)
+SUGGESTED_GEMINI_MODELS: tuple[dict[str, str], ...] = (
     {
-        "id": "anthropic/claude-sonnet-5.5",
-        "label": "Claude Sonnet 5.5 (Anthropic)",
-        "note": "Equilíbrio ideal entre raciocínio musical, precisão de ferramentas e velocidade",
+        "id": "gemini-4-hydrogen",
+        "label": "Gemini 4 Hydrogen (Google)",
+        "note": "Padrão do Google Antigravity SDK: rápido e ágil para revisões multimodais no dia a dia",
     },
     {
-        "id": "anthropic/claude-opus-5.5",
-        "label": "Claude Opus 5.5 (Anthropic)",
-        "note": "Alta profundidade analítica para revisões agênticas longas e sets complexos",
-    },
-    {
-        "id": "anthropic/claude-fable-5.2",
-        "label": "Claude Fable 5.2 (Anthropic)",
-        "note": "Máximo poder de raciocínio adaptativo para diagnósticos e correções exigentes",
-    },
-    {
-        "id": "anthropic/claude-haiku-5.5",
-        "label": "Claude Haiku 5.5 (Anthropic)",
-        "note": "Revisão ultrarrápida e muito econômica com raciocínio adaptativo",
-    },
-    {
-        "id": "google/gemini-4-neon",
+        "id": "gemini-4-neon",
         "label": "Gemini 4 Neon (Google)",
         "note": "Raciocínio multimodal de ponta com baixa latência e ótima inspeção visual espectral",
     },
     {
-        "id": "google/gemini-4-carbon",
+        "id": "gemini-4-carbon",
         "label": "Gemini 4 Carbon (Google)",
         "note": "Raciocínio profundo para revisões multi-etapas e planejamento de longo horizonte",
     },
     {
-        "id": "google/gemini-4-hydrogen",
-        "label": "Gemini 4 Hydrogen (Google)",
-        "note": "Rápido e ágil da geração Gemini 4 para revisões multimodais no dia a dia",
-    },
-    {
-        "id": "google/gemini-3.8-flash",
+        "id": "gemini-3.8-flash",
         "label": "Gemini 3.8 Flash (Google)",
         "note": "Alta eficiência e baixo custo com excelente uso de ferramentas e visão espectral",
     },
@@ -222,6 +212,8 @@ class TransitionAudit(pydantic.BaseModel):
     ddsp_band_balance: float
     ddsp_smoothness: float
     max_simultaneous_bass: float
+    curve_reversals: int = 0
+    fader_backtrack: float = 0.0
     fx_out: dict[str, Any] | None = None
     fx_in: dict[str, Any] | None = None
     loop_a: dict[str, Any] | None = None
@@ -328,7 +320,7 @@ class LLMReviewVerdict(pydantic.BaseModel):
 
 @dataclass
 class ReviewOptions:
-    """Configurações da revisão automática por LLM via Vercel AI Gateway."""
+    """Configurações da revisão automática por LLM via Google Antigravity SDK (Gemini)."""
 
     model_id: str | None = None
     api_key: str | None = None
@@ -337,6 +329,7 @@ class ReviewOptions:
     allow_reorder: bool = True
     allow_audio_audit: bool = True
     include_diagnostic_image: bool = False
+    include_transition_audio: bool = False
     user_instructions: str | None = None
     language: str = "pt-BR"
     base_dir: Path | None = None
@@ -349,11 +342,12 @@ class ReviewOptions:
 
 @dataclass
 class ComposeOptions:
-    """Configurações da composição de um mix pela IA ("Criar com IA") via Vercel AI Gateway."""
+    """Configurações da composição de um mix pela IA ("Criar com IA") via Google Antigravity SDK (Gemini)."""
 
     model_id: str | None = None
     api_key: str | None = None
     max_turns: int = 8  # provisório: o envio de todas as escolhas cabe em 3-4 turnos
+    include_audio_listen: bool = False
     user_instructions: str | None = None
     language: str = "pt-BR"
     turn_timeout: float = 120.0

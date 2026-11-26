@@ -446,23 +446,24 @@ def test_manual_style_change_teaches_the_model_only_when_exported(tmp_path: Path
 def test_cancel_between_llm_turns_stops_the_real_agent_without_extra_calls() -> None:
     """O laço do agente para no fim do turno e nada de nova chamada ao LLM (nem a síntese do veredito)."""
     from automix.reviewer import ReviewOptions, review_mix_plan
-    from tests.test_reviewer import _assistant_tool_msg, _make_flawed_plan, _make_scripted_model
+    from tests.test_reviewer import _assistant_tool_msg, _make_flawed_plan, _make_scripted_factory
 
     plan, analyses = _make_flawed_plan()
-    model, prov = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg([("get_mix_audit", {})]),
         _assistant_tool_msg([("finalize_review", {"verdict": "approved", "summary": "ok"})]),
     ])
 
     def _cancel_after_first_turn() -> bool:
-        return len(prov._calls) >= 1
+        return bool(factory.calls) and factory.calls[0]["turns_dispatched"] >= 1
 
     with pytest.raises(OperationCancelled):
         review_mix_plan(
-            plan, analyses, model=model, should_cancel=_cancel_after_first_turn,
+            plan, analyses, agent_factory=factory, should_cancel=_cancel_after_first_turn,
             options=ReviewOptions(ddsp_steps=30, max_turns=6, allow_audio_audit=False),
         )
-    assert len(prov._calls) == 1
+    assert len(factory.calls) == 1
+    assert factory.calls[0]["turns_dispatched"] == 1
 
 
 def test_cancel_snapshot_is_atomic_and_consistent(tmp_path: Path, gated: _GatedReview) -> None:

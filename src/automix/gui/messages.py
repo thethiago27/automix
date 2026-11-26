@@ -28,6 +28,7 @@ STYLE_TITLES: dict[str, str] = {
     "loop_out_blend": "Loop na saída",
     "backspin_cut": "Spinback no prato",
     "riser_drop_swap": "Subida no drop",
+    "crossfade": "Crossfade",
 }
 
 # Mesmos rótulos de `VERDICT_LABEL` em frontend/src/components/ReviewModal.tsx.
@@ -47,7 +48,8 @@ _REVIEW_TOOL_STEPS: dict[str, str] = {
     "update_transition": "A IA está ajustando uma transição…",
     "update_track_settings": "A IA está ajustando uma música…",
     "reorder_setlist": "A IA está mudando a ordem das músicas…",
-    "audit_transition_audio": "A IA está ouvindo uma transição…",
+    "audit_transition_audio": "A IA está medindo o áudio de uma transição…",
+    "request_transition_audio": "A IA pediu para ouvir o áudio de uma transição…",
     "revert_last_change": "A IA está desfazendo o último ajuste…",
     "finalize_review": "A IA está fechando a revisão…",
 }
@@ -56,6 +58,7 @@ REVIEW_FALLBACK = "A IA está revisando o mix…"
 _COMPOSE_TOOL_STEPS: dict[str, str] = {
     "inspect_track": "A IA está ouvindo as músicas…",
     "list_transition_options": "A IA está comparando entradas e saídas…",
+    "preview_transition_option": "A IA pediu para ouvir uma opção de transição…",
     "submit_mix": "A IA montou a ordem e as transições…",
     "finalize_composition": "A IA está explicando as escolhas…",
 }
@@ -322,6 +325,10 @@ def review_step(raw: str) -> str | None:
         return "Carregando as análises das músicas…"
     if text.startswith("Renderizando folha diagnóstica"):
         return "Preparando uma imagem do mix para a IA analisar…"
+    if text.startswith("Renderizando trechos de áudio"):
+        return "Preparando o áudio das transições para a IA ouvir…"
+    if text.startswith("Enviando áudio renderizado"):
+        return "A IA está ouvindo o áudio atualizado das transições…"
     if text.startswith("Iniciando revisão"):
         return "A IA começou a revisar o mix…"
     if text.startswith("Consolidando relatório"):
@@ -332,8 +339,8 @@ def review_step(raw: str) -> str | None:
 def describe_error(exc: BaseException) -> str:
     """Explicação curta de uma exceção. Os casos conhecidos ganham uma dica do que fazer."""
     text = str(exc).strip()
-    if "AI_GATEWAY_API_KEY" in text:
-        return "Falta a chave AI_GATEWAY_API_KEY. Cole a chave na janela da revisão ou defina no terminal."
+    if "GEMINI_API_KEY" in text:
+        return "Falta a chave GEMINI_API_KEY. Cole a chave na janela da revisão ou defina no terminal."
     if isinstance(exc, FileNotFoundError):
         name = getattr(exc, "filename", None)
         return f"Arquivo não encontrado: {name}" if name else (text or "Arquivo não encontrado.")
@@ -364,6 +371,10 @@ def compose_step(raw: str) -> str | None:
     text = raw.strip()
     if text.startswith("Preparando a biblioteca"):
         return "Preparando as músicas para a IA…"
+    if text.startswith("Renderizando prévias de áudio"):
+        return "Preparando prévias das músicas para a IA ouvir…"
+    if text.startswith("Enviando prévia de áudio"):
+        return "A IA está ouvindo a prévia de uma transição…"
     if text.startswith("Iniciando composição"):
         return "A IA começou a montar o mix…"
     if text.startswith("! Envio com"):

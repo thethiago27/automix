@@ -24,6 +24,7 @@ public struct TransitionDetailView: View {
     private static let orderedStyles: [TransitionStyle] = [
         .bass_swap,
         .eq_blend,
+        .crossfade,
         .filter_sweep,
         .echo_out,
         .stem_vocal_bridge,
@@ -356,7 +357,7 @@ public struct TransitionDetailView: View {
         }
     }
 
-    // MARK: - 10 Estilos de Transição
+    // MARK: - Estilos de Transição
 
     @ViewBuilder
     private func styleSelectorSection(tr: PlanTransition) -> some View {

@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ..domain import AutomationCurves, BeatSpectralProfile, LoopSpec, tonnetz_distance
+from ..domain import AutomationCurves, BeatSpectralProfile, LoopSpec, TransitionStyle, tonnetz_distance
 
 
 @dataclass(frozen=True)
@@ -138,39 +138,52 @@ def _apply_stem_mode_to_profiles(
         return pa_out, pb
 
     if stem_mode == "vocal_mashup_a":
-        # Espelha `_vocal_mashup_gains` do render em batidas (compasso de 4): o instrumental de A sai no 1º compasso,
-        # a voz de A segue até o último e a voz de B só volta no último compasso
+        # Espelha `_vocal_mashup_gains` do render em batidas (compasso de 4):
+        # - 1º compasso: instrumental de A sai e o de B entra em equal-power; o grave troca seco na batida `bpb`
+        #   (A fica com o grave no 1º compasso e B assume do 2º em diante, sem sobreposição);
+        # - miolo: voz de A sobre o instrumental de B; voz de B muda;
+        # - último compasso: voz de A sai e a de B volta.
         bpb = 4.0
         ia = np.arange(len(pa), dtype=np.float32)
         ib = np.arange(len(pb), dtype=np.float32)
-        inst_g = np.clip(1.0 - ia / bpb, 0.0, 1.0)
-        voc_g = np.clip((len(pa) - ia) / bpb, 0.0, 1.0)
+        entry_a = np.clip(ia / bpb, 0.0, 1.0)
+        entry_b = np.clip(ib / bpb, 0.0, 1.0)
+        inst_a_g = np.where(ia >= bpb, 0.0, np.cos(0.5 * np.pi * entry_a)).astype(np.float32)
+        inst_b_g = np.where(ib >= bpb, 1.0, np.sin(0.5 * np.pi * entry_b)).astype(np.float32)
+        bass_a_g = (ia < bpb).astype(np.float32)
+        bass_b_g = (ib >= bpb).astype(np.float32)
+        voc_a_g = np.clip((len(pa) - ia) / bpb, 0.0, 1.0)
         voc_b_g = np.clip((ib - (len(pb) - bpb)) / bpb, 0.0, 1.0)
-        inst_db = 20.0 * np.log10(np.clip(inst_g, 0.06, 1.0))
-        mid_mix = np.maximum(inst_g, np.clip(pa.vocal_activity, 0.0, 1.0) * voc_g)
-        mid_scale_b = 1.0 - 0.45 * np.clip(pb.vocal_activity, 0.0, 1.0) * (1.0 - voc_b_g)
+        inst_a_db = 20.0 * np.log10(np.clip(inst_a_g, 0.06, 1.0))
+        inst_b_db = 20.0 * np.log10(np.clip(inst_b_g, 0.06, 1.0))
+        bass_a_db = 20.0 * np.log10(np.where(bass_a_g > 0.5, 1.0, 0.01)).astype(np.float32)
+        bass_b_db = 20.0 * np.log10(np.where(bass_b_g > 0.5, 1.0, 0.01)).astype(np.float32)
+        mid_mix_a = np.maximum(inst_a_g, np.clip(pa.vocal_activity, 0.0, 1.0) * voc_a_g)
+        mid_scale_b = np.clip(inst_b_g, 0.08, 1.0) * (
+            1.0 - 0.45 * np.clip(pb.vocal_activity, 0.0, 1.0) * (1.0 - voc_b_g)
+        )
         pa_out = BeatSpectralProfile(
-            rms=(pa.rms * np.clip(mid_mix, 0.10, 1.0)).astype(np.float32),
-            low_db=(pa.low_db + inst_db).astype(np.float32),
-            mid_db=(pa.mid_db + 20.0 * np.log10(np.clip(mid_mix, 0.08, 1.0))).astype(np.float32),
-            high_db=(pa.high_db + 0.7 * inst_db).astype(np.float32),
+            rms=(pa.rms * np.clip(mid_mix_a, 0.10, 1.0)).astype(np.float32),
+            low_db=(pa.low_db + bass_a_db).astype(np.float32),
+            mid_db=(pa.mid_db + 20.0 * np.log10(np.clip(mid_mix_a, 0.08, 1.0))).astype(np.float32),
+            high_db=(pa.high_db + 0.7 * inst_a_db).astype(np.float32),
             peak=pa.peak,
             centroid=pa.centroid,
             flatness=pa.flatness,
-            percussive_ratio=(pa.percussive_ratio * inst_g).astype(np.float32),
-            vocal_activity=(pa.vocal_activity * voc_g).astype(np.float32),
+            percussive_ratio=(pa.percussive_ratio * inst_a_g).astype(np.float32),
+            vocal_activity=(pa.vocal_activity * voc_a_g).astype(np.float32),
             chroma=pa.chroma,
             mfcc=pa.mfcc,
         )
         pb_out = BeatSpectralProfile(
-            rms=pb.rms,
-            low_db=pb.low_db,
-            mid_db=(pb.mid_db + 20.0 * np.log10(np.clip(mid_scale_b, 0.25, 1.0))).astype(np.float32),
-            high_db=pb.high_db,
+            rms=(pb.rms * np.clip(np.maximum(inst_b_g, bass_b_g), 0.10, 1.0)).astype(np.float32),
+            low_db=(pb.low_db + bass_b_db).astype(np.float32),
+            mid_db=(pb.mid_db + 20.0 * np.log10(np.clip(mid_scale_b, 0.08, 1.0))).astype(np.float32),
+            high_db=(pb.high_db + 0.7 * inst_b_db).astype(np.float32),
             peak=pb.peak,
             centroid=pb.centroid,
             flatness=pb.flatness,
-            percussive_ratio=pb.percussive_ratio,
+            percussive_ratio=(pb.percussive_ratio * inst_b_g).astype(np.float32),
             vocal_activity=(pb.vocal_activity * voc_b_g).astype(np.float32),
             chroma=pb.chroma,
             mfcc=pb.mfcc,
@@ -379,57 +392,207 @@ class DecodedCurves:
         )
 
 
-def decode_mixer_params(raw: torch.Tensor, allow_filter: bool = True) -> DecodedCurves:
-    """Decodifica tensor irrestrito `(B, T, 12)` em curvas fisicamente válidas com contorno exato.
+# Restrições direcionais de filtro Color FX por estilo: (sinal_a, max_a, sinal_b, max_b).
+# sinal: +1 = somente HPF [0, +max] crescendo em A; -1 = somente LPF [-max, 0] abrindo em B; 0 = desligado.
+STYLE_FILTER_LIMITS: dict[TransitionStyle, tuple[int, float, int, float]] = {
+    "bass_swap": (0, 0.0, 0, 0.0),
+    "eq_blend": (0, 0.0, 0, 0.0),
+    "stem_vocal_bridge": (0, 0.0, 0, 0.0),
+    "crossfade": (0, 0.0, 0, 0.0),
+    "filter_sweep": (1, 0.85, -1, 0.80),
+    "loop_out_blend": (1, 0.75, -1, 0.55),
+    "riser_drop_swap": (1, 0.80, 0, 0.0),
+    "echo_out": (1, 0.65, 0, 0.0),
+    "drop_swap": (1, 0.55, 0, 0.0),
+    "vinyl_brake_cut": (1, 0.55, 0, 0.0),
+    "backspin_cut": (1, 0.55, 0, 0.0),
+}
 
-    Contornos impostos analiticamente:
-    - Em u=0: gain_a=1, eq_a=1, filter_a=0, fx_a=0; gain_b=0
-    - Em u=1: gain_a=0; gain_b=1, eq_b=1, filter_b=0, fx_b=0
+
+def _monotonic_inc_01(step_logits: torch.Tensor) -> torch.Tensor:
+    """Constrói curva diferenciável monotonicamente não-decrescente `(B, T)` indo exatamente de 0.0 a 1.0."""
+    b, n_steps = step_logits.shape
+    zeros = torch.zeros((b, 1), device=step_logits.device, dtype=step_logits.dtype)
+    ones = torch.ones((b, 1), device=step_logits.device, dtype=step_logits.dtype)
+    if n_steps <= 1:
+        return torch.cat([zeros, ones], dim=-1)
+    weights = torch.softmax(step_logits, dim=-1)
+    cum = torch.cumsum(weights, dim=-1)
+    mid = torch.clamp(cum[:, :-1], min=0.0, max=1.0)
+    return torch.cat([zeros, mid, ones], dim=-1)
+
+
+def _monotonic_dec_10(step_logits: torch.Tensor) -> torch.Tensor:
+    """Constrói curva diferenciável monotonicamente não-crescente `(B, T)` indo exatamente de 1.0 a 0.0."""
+    b, n_steps = step_logits.shape
+    ones = torch.ones((b, 1), device=step_logits.device, dtype=step_logits.dtype)
+    zeros = torch.zeros((b, 1), device=step_logits.device, dtype=step_logits.dtype)
+    if n_steps <= 1:
+        return torch.cat([ones, zeros], dim=-1)
+    weights = torch.softmax(step_logits, dim=-1)
+    cum = torch.cumsum(weights, dim=-1)
+    mid = torch.clamp(1.0 - cum[:, :-1], min=0.0, max=1.0)
+    return torch.cat([ones, mid, zeros], dim=-1)
+
+
+def encode_monotonic_dec(curve: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """Codifica uma curva `1 -> 0` em logits de passo para `_monotonic_dec_10` (comprimento T)."""
+    arr = np.asarray(curve, dtype=np.float64)
+    mono = np.minimum.accumulate(np.clip(arr, 0.0, 1.0))
+    mono[0], mono[-1] = 1.0, 0.0
+    deltas = np.maximum(-np.diff(mono), eps)
+    out = np.zeros(len(arr), dtype=np.float32)
+    out[1:] = np.log(deltas / np.sum(deltas)).astype(np.float32)
+    return out
+
+
+def encode_monotonic_inc(curve: np.ndarray, eps: float = 1e-4) -> np.ndarray:
+    """Codifica uma curva `0 -> 1` em logits de passo para `_monotonic_inc_01` (comprimento T)."""
+    arr = np.asarray(curve, dtype=np.float64)
+    mono = np.maximum.accumulate(np.clip(arr, 0.0, 1.0))
+    mono[0], mono[-1] = 0.0, 1.0
+    deltas = np.maximum(np.diff(mono), eps)
+    out = np.zeros(len(arr), dtype=np.float32)
+    out[1:] = np.log(deltas / np.sum(deltas)).astype(np.float32)
+    return out
+
+
+def encode_signed_sweep(
+    curve: np.ndarray,
+    *,
+    increasing_mag: bool,
+    max_abs: float,
+    fixed_sign: int | None = None,
+    eps: float = 1e-4,
+) -> np.ndarray:
+    """Codifica uma varredura monotônica (filtro ou envio FX) em `[amp_logit, step_logits...]`."""
+    arr = np.asarray(curve, dtype=np.float64)
+    n = len(arr)
+    out = np.zeros(n, dtype=np.float32)
+    if n < 2 or max_abs <= 1e-6:
+        return out
+
+    mag = np.abs(arr)
+    peak = float(np.max(mag))
+    if fixed_sign is not None:
+        if fixed_sign == 0:
+            return out
+        signed_mag = np.maximum(0.0, arr * float(fixed_sign))
+        peak = float(np.max(signed_mag))
+        ratio = float(np.clip(peak / max_abs, 0.02, 0.98))
+        out[0] = float(np.log(ratio / (1.0 - ratio)))
+        shape_src = signed_mag / max(peak, 1e-6) if peak > 1e-5 else np.linspace(0.0, 1.0, n)
+    else:
+        sign = 1.0 if float(np.sum(arr)) >= 0.0 else -1.0
+        ratio = float(np.clip(sign * peak / max_abs, -0.96, 0.96))
+        out[0] = float(np.arctanh(ratio))
+        shape_src = mag / max(peak, 1e-6) if peak > 1e-5 else np.linspace(0.0, 1.0, n)
+
+    if peak <= 1e-5:
+        out[1:] = 0.0
+        return out
+
+    if increasing_mag:
+        step_enc = encode_monotonic_inc(shape_src, eps=eps)
+    else:
+        step_enc = encode_monotonic_dec(shape_src, eps=eps)
+    out[1:] = step_enc[1:]
+    return out
+
+
+def decode_mixer_params(
+    raw: torch.Tensor,
+    allow_filter: bool = True,
+    *,
+    style: TransitionStyle | None = None,
+    allow_filter_a: bool = True,
+    allow_filter_b: bool = True,
+    allow_fx_a: bool = True,
+    allow_fx_b: bool = True,
+) -> DecodedCurves:
+    """Decodifica tensor irrestrito `(B, T, 12)` em curvas fisicamente válidas com contorno e monotonicidade exatos.
+
+    Garantias analíticas por construção:
+    - `gain_a`: monotonicamente não-crescente de `1.0` (u=0) a `0.0` (u=1);
+    - `gain_b`: monotonicamente não-decrescente de `0.0` (u=0) a `1.0` (u=1);
+    - `eq_a_*`: `1.0` em u=0; `eq_b_*`: `1.0` em u=1;
+    - `filter_a_knob`: monotônico a partir de `0.0` em u=0, com polaridade/teto limitados pelo `style`;
+    - `filter_b_knob`: monotônico abrindo até `0.0` em u=1, com polaridade/teto limitados pelo `style`;
+    - `fx_a_wet`: monotônico não-decrescente a partir de `0.0` em u=0;
+    - `fx_b_wet`: monotônico não-crescente até `0.0` em u=1.
     """
     _, t, _ = raw.shape
     u = torch.linspace(0.0, 1.0, t, device=raw.device, dtype=raw.dtype).unsqueeze(0)  # (1, T)
-    # Janelas suaves de contorno (exatamente 0 nos extremos que precisam ser fixados)
-    env_a = torch.cos(0.5 * np.pi * u) ** 2       # 1 em u=0, 0 em u=1
-    env_b = torch.sin(0.5 * np.pi * u) ** 2       # 0 em u=0, 1 em u=1
-    interior = torch.sin(np.pi * u)               # 0 em u=0 e u=1, 1 no meio
 
-    # Faders: interpolam livremente no interior mas respeitam 1->0 (A) e 0->1 (B)
-    sig_ga = torch.sigmoid(raw[..., 0])
-    sig_gb = torch.sigmoid(raw[..., 1])
-    gain_a = env_a + interior * (sig_ga - env_a)
-    gain_b = env_b + interior * (sig_gb - env_b)
+    # Faders estritamente monotônicos por construção: A desce 1->0, B sobe 0->1
+    gain_a = _monotonic_dec_10(raw[:, 1:, 0])
+    gain_b = _monotonic_inc_01(raw[:, 1:, 1])
 
-    # EQ 3 bandas em [0.0, 1.15]: A parte de 1.0 em u=0; B termina em 1.0 em u=1
-    def _eq_a(ch: int) -> torch.Tensor:
-        val = 1.15 * torch.sigmoid(raw[..., ch])
-        # Garante EQ=1.0 em u=0
-        return 1.0 * (1.0 - torch.clamp(u / 0.12, 0.0, 1.0)) + val * torch.clamp(u / 0.12, 0.0, 1.0)
+    # EQ 3 bandas em [0.0, 1.15]: A parte de 1.0 em u=0; B termina em 1.0 em u=1.
+    # No estilo `crossfade` o EQ fica estritamente plano (1.0), cruzando apenas os faders.
+    if style == "crossfade":
+        ones = torch.ones_like(gain_a)
+        eq_a_low = eq_a_mid = eq_a_high = ones
+        eq_b_low = eq_b_mid = eq_b_high = ones
+    else:
+        def _eq_a(ch: int) -> torch.Tensor:
+            val = 1.15 * torch.sigmoid(raw[..., ch])
+            # Garante EQ=1.0 em u=0
+            return 1.0 * (1.0 - torch.clamp(u / 0.12, 0.0, 1.0)) + val * torch.clamp(u / 0.12, 0.0, 1.0)
 
-    def _eq_b(ch: int) -> torch.Tensor:
-        val = 1.15 * torch.sigmoid(raw[..., ch])
-        # Garante EQ=1.0 em u=1
-        tail = torch.clamp((1.0 - u) / 0.12, 0.0, 1.0)
-        return 1.0 * (1.0 - tail) + val * tail
+        def _eq_b(ch: int) -> torch.Tensor:
+            val = 1.15 * torch.sigmoid(raw[..., ch])
+            # Garante EQ=1.0 em u=1
+            tail = torch.clamp((1.0 - u) / 0.12, 0.0, 1.0)
+            return 1.0 * (1.0 - tail) + val * tail
 
-    eq_a_low = _eq_a(2)
-    eq_a_mid = _eq_a(3)
-    eq_a_high = _eq_a(4)
-    eq_b_low = _eq_b(5)
-    eq_b_mid = _eq_b(6)
-    eq_b_high = _eq_b(7)
+        eq_a_low = _eq_a(2)
+        eq_a_mid = _eq_a(3)
+        eq_a_high = _eq_a(4)
+        eq_b_low = _eq_b(5)
+        eq_b_mid = _eq_b(6)
+        eq_b_high = _eq_b(7)
 
+    # Filtros Color FX monotônicos com direção/limite por estilo (zero inversões no meio da virada)
     if allow_filter:
-        # Filter knob limitado em [-0.85, +0.85] e zerado no lado aberto da respectiva faixa
-        fade_in_a = torch.clamp(u / 0.15, 0.0, 1.0)
-        fade_out_b = torch.clamp((1.0 - u) / 0.15, 0.0, 1.0)
-        filter_a_knob = 0.85 * torch.tanh(raw[..., 8]) * fade_in_a
-        filter_b_knob = 0.85 * torch.tanh(raw[..., 9]) * fade_out_b
+        if style is not None:
+            sign_a, max_a, sign_b, max_b = STYLE_FILTER_LIMITS[style]
+            if allow_filter_a and sign_a != 0 and max_a > 0.0:
+                amp_a = (float(sign_a) * max_a) * torch.sigmoid(raw[:, :1, 8])
+                filter_a_knob = amp_a * _monotonic_inc_01(raw[:, 1:, 8])
+            else:
+                filter_a_knob = torch.zeros_like(gain_a)
+            if allow_filter_b and sign_b != 0 and max_b > 0.0:
+                amp_b = (float(sign_b) * max_b) * torch.sigmoid(raw[:, :1, 9])
+                filter_b_knob = amp_b * _monotonic_dec_10(raw[:, 1:, 9])
+            else:
+                filter_b_knob = torch.zeros_like(gain_b)
+        else:
+            if allow_filter_a:
+                amp_a = 0.85 * torch.tanh(raw[:, :1, 8])
+                filter_a_knob = amp_a * _monotonic_inc_01(raw[:, 1:, 8])
+            else:
+                filter_a_knob = torch.zeros_like(gain_a)
+            if allow_filter_b:
+                amp_b = 0.85 * torch.tanh(raw[:, :1, 9])
+                filter_b_knob = amp_b * _monotonic_dec_10(raw[:, 1:, 9])
+            else:
+                filter_b_knob = torch.zeros_like(gain_b)
     else:
         filter_a_knob = torch.zeros_like(gain_a)
         filter_b_knob = torch.zeros_like(gain_b)
 
-    fx_a_wet = 0.85 * torch.sigmoid(raw[..., 10]) * torch.clamp(u / 0.25, 0.0, 1.0)
-    fx_b_wet = 0.85 * torch.sigmoid(raw[..., 11]) * torch.clamp((1.0 - u) / 0.25, 0.0, 1.0)
+    # Envios wet monotônicos (A cresce 0->amp na saída; B decresce amp->0 na entrada)
+    if allow_fx_a:
+        amp_fx_a = 0.85 * torch.sigmoid(raw[:, :1, 10])
+        fx_a_wet = amp_fx_a * _monotonic_inc_01(raw[:, 1:, 10])
+    else:
+        fx_a_wet = torch.zeros_like(gain_a)
+    if allow_fx_b:
+        amp_fx_b = 0.85 * torch.sigmoid(raw[:, :1, 11])
+        fx_b_wet = amp_fx_b * _monotonic_dec_10(raw[:, 1:, 11])
+    else:
+        fx_b_wet = torch.zeros_like(gain_b)
 
     return DecodedCurves(
         gain_a=gain_a, gain_b=gain_b,

@@ -329,14 +329,25 @@ final class APIClientTests: XCTestCase {
 
         let llm = AutoPlanRequestPayload(
             autoReview: false,
-            reviewModel: "anthropic/claude-sonnet-5.5",
+            reviewModel: "gemini-4-neon",
             reviewInstructions: "começar calmo",
+            reviewAudioListen: true,
             planner: .llm
         )
         let obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(llm)) as? [String: Any]
         XCTAssertEqual(obj?["planner"] as? String, "llm")
-        XCTAssertEqual(obj?["review_model"] as? String, "anthropic/claude-sonnet-5.5")
+        XCTAssertEqual(obj?["review_model"] as? String, "gemini-4-neon")
         XCTAssertEqual(obj?["review_instructions"] as? String, "começar calmo")
+        XCTAssertEqual(obj?["review_audio_listen"] as? Bool, true)
         XCTAssertEqual(MixPlannerKind(rawValue: "llm"), .llm)
+
+        let revPayload = ReviewPlanRequestPayload(
+            modelId: "gemini-4-neon",
+            includeDiagnosticImage: true,
+            includeTransitionAudio: true
+        )
+        let revObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(revPayload)) as? [String: Any]
+        XCTAssertEqual(revObj?["include_diagnostic_image"] as? Bool, true)
+        XCTAssertEqual(revObj?["include_transition_audio"] as? Bool, true)
     }
 }

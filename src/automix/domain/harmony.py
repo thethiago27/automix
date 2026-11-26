@@ -152,18 +152,27 @@ def _raw_compatibility(k1: MusicalKey, k2: MusicalKey) -> tuple[float, str]:
     return max(0.15, 0.50 - 0.06 * abs_steps - (0.08 if not same_mode else 0.0)), "clash"
 
 
-def harmonic_compatibility(k1: MusicalKey, k2: MusicalKey, allow_pitch_shift: bool = True) -> HarmonicMatch:
+def harmonic_compatibility(
+    k1: MusicalKey,
+    k2: MusicalKey,
+    allow_pitch_shift: bool = True,
+    *,
+    max_pitch_shift: int = 1,
+) -> HarmonicMatch:
     """Avalia compatibilidade harmônica entre k1 (saindo) e k2 (entrando).
 
-    Quando `allow_pitch_shift=True`, testa também ±1 semitom em k2 (com penalidade
-    acústica de 0.07 por semitom para evitar alterar timbres desnecessariamente).
+    Quando `allow_pitch_shift=True`, testa deslocamentos de até `±max_pitch_shift` semitons em k2
+    (padrão ±1; penalidade acústica de 0.07 por semitom para evitar alterar timbres sem ganho real).
     """
     base_score, base_rel = _raw_compatibility(k1, k2)
     best = HarmonicMatch(base_score, base_rel, 0)
-    if not allow_pitch_shift or base_score >= 0.90:
+    if not allow_pitch_shift or base_score >= 0.90 or max_pitch_shift < 1:
         return best
 
-    for shift in (-1, 1):
+    shifts: list[int] = []
+    for step in range(1, int(max_pitch_shift) + 1):
+        shifts.extend((-step, step))
+    for shift in shifts:
         shifted_score, shifted_rel = _raw_compatibility(k1, k2.transpose(shift))
         penalized = shifted_score - 0.07 * abs(shift)
         if penalized > best.score + 0.04:

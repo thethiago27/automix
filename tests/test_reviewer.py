@@ -1,25 +1,23 @@
-"""Testes completos do revisor/corretor automático LLM via Vercel AI Gateway (`ai-sdk-python`)."""
+"""Testes completos do revisor/corretor automático LLM via Google Antigravity SDK (`google-antigravity`)."""
 
 from __future__ import annotations
 
 import json
 import os
 import time
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import ai
 import numpy as np
-import pydantic
 import pytest
 import soundfile as sf
-from ai.providers import base as ai_provider_base
-from ai.types import events as ai_events
-from ai.types import messages as ai_messages
-from ai.types import tools as ai_tools
-from ai.types import usage as ai_usage
 from fastapi.testclient import TestClient
+from google.antigravity import LocalAgentConfig
+from google.antigravity import types as agy_types
+from google.antigravity.connections.local.local_connection import interactions_config_converter
+from google.antigravity.tools.tool_runner import ToolRunner
 
 from automix.analysis import analyze_track
 from automix.cli import main as cli_main
@@ -49,26 +47,30 @@ from automix.ml import load_reviewed_transitions
 from automix.reviewer import (
     DEFAULT_REVIEW_MODEL,
     PROMPT_STYLE_RULES,
-    SUGGESTED_GATEWAY_MODELS,
+    SUGGESTED_GEMINI_MODELS,
     LLMReviewVerdict,
     ReviewOptions,
     ReviewSession,
     audit_mix_plan,
     audit_rendered_transition,
-    delete_saved_gateway_key,
+    build_antigravity_config,
+    delete_saved_gemini_key,
     delete_saved_review,
-    get_gateway_status,
+    encode_audio_for_llm,
+    get_llm_status,
     is_allowed_review_model,
     list_saved_reviews,
-    load_saved_gateway_key,
+    load_saved_gemini_key,
     load_saved_review,
     mask_api_key,
-    resolve_gateway_api_key,
-    resolve_gateway_model,
+    render_plan_transition_audios,
+    render_transition_audio_clip,
+    resolve_gemini_api_key,
     resolve_model_id,
     review_mix_plan,
-    save_gateway_key,
+    save_gemini_key,
     save_review_archive,
+    serialize_file_attachment,
     style_flag_for,
 )
 from automix.reviewer.agent import _SYSTEM_PROMPT, _build_initial_prompt, _build_session_tools
@@ -78,100 +80,225 @@ from automix.reviewer.audit import (
     repair_transition_post_render,
 )
 from automix.reviewer.session import VALID_RAMPS, VALID_STEM_MODES, default_fx_for_style
-from automix.reviewer.storage import serialize_ai_messages
 
-# --- Helper: Scripted deterministic AI SDK Provider (sem chamadas de rede) ---
+# --- Helper: Scripted deterministic Google Antigravity Agent (sem chamadas de rede) ---
 
 
-class _ScriptedProvider(ai_provider_base.Provider[Any]):
-    """Provider determinístico compatível com `ai.Agent`, `ai.stream` e `ai.generate` para testes."""
+@dataclass
+class _ScriptedTurn:
+    calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    text: str = ""
+    reasoning: str = ""
+    structured_output: dict[str, Any] | None = None
+    input_tokens: int = 320
+    output_tokens: int = 85
+    reasoning_tokens: int | None = None
 
-    provider_class_id: str = "scripted-test"
-    name: str = "scripted-gateway"
-    default_base_url: str = "https://ai-gateway.vercel.sh/v4/ai"
 
-    _responses: list[ai_messages.Message] = pydantic.PrivateAttr(default_factory=list)
-    _calls: list[dict[str, Any]] = pydantic.PrivateAttr(default_factory=list)
+class _ScriptedConversation:
+    def __init__(self) -> None:
+        self.total_usage = agy_types.UsageMetadata(
+            prompt_token_count=0,
+            candidates_token_count=0,
+            thoughts_token_count=None,
+            total_token_count=0,
+        )
 
-    def __init__(self, responses: list[ai_messages.Message], **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self._responses = list(responses)
-        self._calls = []
 
-    def is_configured(self) -> bool:
-        return True
-
-    def default_protocol(self) -> ai_provider_base.ProviderProtocol[Any]:
-        raise NotImplementedError
-
-    def stream(
+class _ScriptedChatResponse:
+    def __init__(
         self,
-        model: ai.Model,
-        messages: list[ai_messages.Message],
+        turns: list[_ScriptedTurn],
+        tool_runner: ToolRunner,
+        conversation: _ScriptedConversation,
         *,
-        tools: Sequence[ai_tools.Tool] | None = None,
-        output_type: type[pydantic.BaseModel] | None = None,
-        params: Any = None,
-    ) -> AsyncGenerator[ai_events.Event]:
-        self._calls.append({
-            "model_id": model.id,
-            "n_messages": len(messages),
-            "tool_names": [t.name for t in (tools or ())],
-            "output_type": output_type.__name__ if output_type else None,
-        })
-        if not self._responses:
-            raise AssertionError("ScriptedProvider sem respostas restantes")
-        msg = self._responses.pop(0)
+        max_calls: int,
+        record: dict[str, Any],
+    ) -> None:
+        self._turns = turns
+        self._tool_runner = tool_runner
+        self._conversation = conversation
+        self._max_calls = max(1, int(max_calls))
+        self._record = record
+        self._cancelled = False
+        self._final_structured: dict[str, Any] | None = None
+        self._collected_text: list[str] = []
 
-        async def _gen() -> AsyncGenerator[ai_events.Event]:
-            async for ev in ai_events._replay_message_events(msg):
-                if isinstance(ev, ai_events.StreamEnd) and msg.usage is not None:
-                    yield ev.model_copy(update={"usage": msg.usage})
-                else:
-                    yield ev
+    @property
+    def usage_metadata(self) -> agy_types.UsageMetadata:
+        return self._conversation.total_usage
+
+    async def cancel(self) -> None:
+        self._cancelled = True
+
+    def _add_usage(self, turn: _ScriptedTurn) -> None:
+        u = self._conversation.total_usage
+        thoughts = (u.thoughts_token_count or 0) + (turn.reasoning_tokens or 0)
+        has_thoughts = u.thoughts_token_count is not None or turn.reasoning_tokens is not None
+        prompt = (u.prompt_token_count or 0) + turn.input_tokens
+        cand = (u.candidates_token_count or 0) + turn.output_tokens
+        self._conversation.total_usage = agy_types.UsageMetadata(
+            prompt_token_count=prompt,
+            candidates_token_count=cand,
+            thoughts_token_count=thoughts if has_thoughts else None,
+            total_token_count=prompt + cand + (thoughts if has_thoughts else 0),
+        )
+
+    @property
+    def chunks(self) -> AsyncIterator[agy_types.StreamChunk | agy_types.ToolCall]:
+        async def _gen() -> AsyncIterator[agy_types.StreamChunk | agy_types.ToolCall]:
+            step_idx = 0
+            while self._turns and step_idx < self._max_calls:
+                if self._cancelled:
+                    raise agy_types.AntigravityCancelledError("cancelled")
+                turn = self._turns.pop(0)
+                step_idx += 1
+                self._record["turns_dispatched"] += 1
+                self._add_usage(turn)
+                if turn.reasoning:
+                    yield agy_types.Thought(step_index=step_idx, text=turn.reasoning)
+                if turn.text:
+                    self._collected_text.append(turn.text)
+                    yield agy_types.Text(step_index=step_idx, text=turn.text)
+                if turn.structured_output is not None:
+                    self._final_structured = turn.structured_output
+                # Emite todas as chamadas paralelas do turno antes de executá-las (igual ao LocalHarness/Gemini)
+                step_id = f"step_{step_idx}"
+                for i, (tname, targs) in enumerate(turn.calls):
+                    if self._cancelled:
+                        raise agy_types.AntigravityCancelledError("cancelled")
+                    call_id = f"call_{step_idx}_{i}_{tname}"
+                    yield agy_types.ToolCall(id=call_id, step_id=step_id, name=tname, args=dict(targs))
+                for tname, targs in turn.calls:
+                    if self._cancelled:
+                        raise agy_types.AntigravityCancelledError("cancelled")
+                    await self._tool_runner.execute(tname, **dict(targs))
+                if not turn.calls:
+                    break
 
         return _gen()
 
+    async def structured_output(self) -> dict[str, Any] | None:
+        if not self._turns:
+            return self._final_structured
+        turn = self._turns.pop(0)
+        self._add_usage(turn)
+        if turn.structured_output is not None:
+            self._final_structured = turn.structured_output
+            return self._final_structured
+        if turn.text.strip().startswith("{"):
+            self._final_structured = json.loads(turn.text)
+            return self._final_structured
+        return None
 
-def _make_scripted_model(
-    responses: list[ai_messages.Message],
-    model_id: str = DEFAULT_REVIEW_MODEL,
-) -> tuple[ai.Model, _ScriptedProvider]:
-    prov = _ScriptedProvider(responses)
-    return ai.Model(id=model_id, provider=prov), prov
+    async def text(self) -> str:
+        if self._collected_text:
+            return "".join(self._collected_text)
+        if self._turns:
+            turn = self._turns.pop(0)
+            self._add_usage(turn)
+            return turn.text
+        return ""
+
+
+class _ScriptedAntigravityAgent:
+    def __init__(
+        self,
+        config: LocalAgentConfig,
+        turns: list[_ScriptedTurn],
+        call_log: list[dict[str, Any]],
+    ) -> None:
+        self.config = config
+        self._turns = turns
+        self._call_log = call_log
+        self.conversation = _ScriptedConversation()
+        self._tool_runner = ToolRunner(config.tools or [])
+        # Valida todos os schemas customizados contra o conversor oficial do Google Antigravity SDK
+        for fn in config.tools or []:
+            interactions_config_converter.callable_to_function_tool_dict(fn, tool_runner=self._tool_runner)
+        self._record: dict[str, Any] = {
+            "model_id": config.model,
+            "tool_names": list(self._tool_runner.tool_names),
+            "enabled_tools": [t.value for t in (config.capabilities.enabled_tools or [])]
+            if config.capabilities and config.capabilities.enabled_tools is not None
+            else None,
+            "response_schema": config.response_schema,
+            "max_model_calls": config.budget_config.max_model_calls if config.budget_config else None,
+            "has_image": False,
+            "chat_calls": 0,
+            "audio_attachments": [],
+            "turns_dispatched": 0,
+        }
+        self._call_log.append(self._record)
+
+    async def __aenter__(self) -> _ScriptedAntigravityAgent:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        return None
+
+    async def chat(self, prompt: Any) -> _ScriptedChatResponse:
+        self._record["chat_calls"] += 1
+        if isinstance(prompt, list):
+            if any(isinstance(p, agy_types.Image) for p in prompt):
+                self._record["has_image"] = True
+            audios = [p for p in prompt if isinstance(p, agy_types.Audio)]
+            if audios:
+                self._record["audio_attachments"].append(audios)
+        max_calls = (self.config.budget_config.max_model_calls or 10) if self.config.budget_config else 10
+        return _ScriptedChatResponse(
+            self._turns, self._tool_runner, self.conversation, max_calls=max_calls, record=self._record,
+        )
+
+
+class _ScriptedAgentFactory:
+    """Factory determinística para `review_mix_plan` e `compose_mix_plan` usando tipos reais do Antigravity SDK."""
+
+    def __init__(self, turns: list[_ScriptedTurn]) -> None:
+        self._turns = list(turns)
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, config: LocalAgentConfig) -> _ScriptedAntigravityAgent:
+        return _ScriptedAntigravityAgent(config, self._turns, self.calls)
+
+
+def _make_scripted_factory(turns: list[_ScriptedTurn]) -> _ScriptedAgentFactory:
+    return _ScriptedAgentFactory(turns)
 
 
 def _assistant_tool_msg(
     calls: list[tuple[str, dict[str, Any]]],
     *,
+    reasoning: str = "",
+    text: str = "",
     input_tokens: int = 320,
     output_tokens: int = 85,
-) -> ai_messages.Message:
-    parts = [
-        ai_messages.ToolCallPart(
-            tool_call_id=f"call_{i}_{name}",
-            tool_name=name,
-            tool_args=json.dumps(args),
-        )
-        for i, (name, args) in enumerate(calls)
-    ]
-    return ai_messages.Message(
-        role="assistant",
-        parts=parts,
-        usage=ai_usage.Usage(input_tokens=input_tokens, output_tokens=output_tokens),
+    reasoning_tokens: int | None = None,
+) -> _ScriptedTurn:
+    return _ScriptedTurn(
+        calls=calls,
+        reasoning=reasoning,
+        text=text,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
 
 
 def _assistant_text_msg(
     text: str,
     *,
+    reasoning: str = "",
+    structured_output: dict[str, Any] | None = None,
     input_tokens: int = 210,
     output_tokens: int = 60,
-) -> ai_messages.Message:
-    return ai_messages.Message(
-        role="assistant",
-        parts=[ai_messages.TextPart(text=text)],
-        usage=ai_usage.Usage(input_tokens=input_tokens, output_tokens=output_tokens),
+) -> _ScriptedTurn:
+    return _ScriptedTurn(
+        text=text,
+        reasoning=reasoning,
+        structured_output=structured_output,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
 
@@ -419,7 +546,7 @@ def test_deterministic_audit_detects_flaws_and_session_fixes_them() -> None:
 def test_agentic_review_loop_with_tools_and_finalize() -> None:
     plan, analyses = _make_flawed_plan()
 
-    model, prov = _make_scripted_model([
+    factory = _make_scripted_factory([
         # Turno 1: inspeciona e corrige t1/t2 + transição 0
         _assistant_tool_msg([
             ("inspect_transition_window", {"transition_index": 0}),
@@ -467,7 +594,7 @@ def test_agentic_review_loop_with_tools_and_finalize() -> None:
         plan,
         analyses,
         options=ReviewOptions(ddsp_steps=40, max_turns=6, allow_audio_audit=False),
-        model=model,
+        agent_factory=factory,
         progress=logs.append,
     )
 
@@ -477,23 +604,25 @@ def test_agentic_review_loop_with_tools_and_finalize() -> None:
     assert res.turns_used == 3
     assert res.usage["total_tokens"] == (320 + 85) * 3
     assert any("[LLM Review" in n for n in res.plan.notes)
-    assert len(prov._calls) == 3
-    assert "update_transition" in prov._calls[0]["tool_names"]
-    assert "finalize_review" in prov._calls[0]["tool_names"]
+    assert len(factory.calls) == 1
+    assert factory.calls[0]["enabled_tools"] == []
+    assert factory.calls[0]["max_model_calls"] == 6
+    assert "update_transition" in factory.calls[0]["tool_names"]
+    assert "finalize_review" in factory.calls[0]["tool_names"]
     res.plan.validate()
 
 
 def test_agentic_review_fallback_structured_generate() -> None:
-    """Se o modelo encerra sem `finalize_review`, usa `ai.generate(..., output_type=LLMReviewVerdict)`."""
+    """Se o modelo encerra sem `finalize_review`, usa saída estruturada (`response_schema=LLMReviewVerdict`)."""
     plan, analyses = _make_flawed_plan()
-    fallback_json = LLMReviewVerdict(
+    fallback_dict = LLMReviewVerdict(
         verdict="improved",
         summary="Transição 1 otimizada com bass_swap e curvas DDSP limpas.",
         highlights=["Bass swap DDSP na transição 1"],
         remaining_recommendations=[],
-    ).model_dump_json()
+    ).model_dump()
 
-    model, prov = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg([
             ("update_transition", {
                 "transition_index": 1, "style": "bass_swap", "beats": 16,
@@ -501,76 +630,92 @@ def test_agentic_review_fallback_structured_generate() -> None:
             }),
         ]),
         _assistant_text_msg("Concluí as correções necessárias no roteiro."),
-        _assistant_text_msg(fallback_json),
+        _assistant_text_msg("", structured_output=fallback_dict),
     ])
 
     res = review_mix_plan(
         plan,
         analyses,
         options=ReviewOptions(ddsp_steps=40, max_turns=5, allow_audio_audit=False),
-        model=model,
+        agent_factory=factory,
     )
 
     assert res.verdict == "improved"
     assert "bass_swap" in res.summary
-    assert len(prov._calls) == 3
-    # Terceira chamada deve ter usado output_type=LLMReviewVerdict (sem tools)
-    assert prov._calls[2]["output_type"] == "LLMReviewVerdict"
-    assert prov._calls[2]["tool_names"] == []
+    assert len(factory.calls) == 2
+    # Segunda sessão (síntese) usa response_schema=LLMReviewVerdict, sem tools DJ e apenas finish habilitado
+    assert factory.calls[1]["response_schema"] is not None
+    assert factory.calls[1]["tool_names"] == []
+    assert factory.calls[1]["enabled_tools"] == ["finish"]
 
 
-def test_gateway_resolution_and_missing_key_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_antigravity_resolution_and_missing_key_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AUTOMIX_HOME", str(tmp_path / "automix_home"))
-    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
-    monkeypatch.delenv("VERCEL", raising=False)
-    monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
     monkeypatch.delenv("AUTOMIX_REVIEW_MODEL", raising=False)
-    monkeypatch.delenv("AI_SDK_DEFAULT_MODEL", raising=False)
 
-    assert DEFAULT_REVIEW_MODEL == "anthropic/claude-sonnet-5.5"
-    suggested_ids = [m["id"] for m in SUGGESTED_GATEWAY_MODELS]
+    assert DEFAULT_REVIEW_MODEL == "gemini-4-hydrogen"
+    suggested_ids = [m["id"] for m in SUGGESTED_GEMINI_MODELS]
     assert DEFAULT_REVIEW_MODEL in suggested_ids
     assert all(is_allowed_review_model(mid) for mid in suggested_ids)
-    assert any(mid.startswith("anthropic/") for mid in suggested_ids)
-    assert any(mid.startswith("google/gemini-") for mid in suggested_ids)
-    assert not any(mid.startswith("openai/") for mid in suggested_ids)
+    assert all(mid.startswith("gemini-") for mid in suggested_ids)
+    assert not any(mid.startswith(("anthropic/", "openai/")) for mid in suggested_ids)
 
-    status = get_gateway_status()
+    status = get_llm_status()
     assert status["available"] is True
     assert status["configured"] is False
-    assert status["provider"] == "ai-gateway"
+    assert status["provider"] == "google-antigravity"
+    assert status["env_var"] == "GEMINI_API_KEY"
     assert status["default_model"] == DEFAULT_REVIEW_MODEL
     assert len(status["suggested_models"]) >= 4
 
-    # Com api_key explícita, modelos Anthropic e Google Gemini funcionam sem alterar o ambiente
-    for allowed_id in ("anthropic/claude-sonnet-5.5", "google/gemini-4-neon", "gateway:google/gemini-3.8-flash"):
-        m_with_key = resolve_gateway_model(allowed_id, api_key="vck_test_dummy")
-        assert m_with_key.provider.name == "ai-gateway"
-        assert m_with_key.provider.is_configured() is True
+    # Com api_key explícita, modelos Gemini (incluindo prefixo legado `google/`) constroem LocalAgentConfig válido
+    for raw_id, expected_id in (
+        ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ("gemini-4-neon", "gemini-4-neon"),
+        ("google/gemini-3.8-flash", "gemini-3.8-flash"),
+    ):
+        cfg, resolved = build_antigravity_config(model_id=raw_id, api_key="AIza_test_dummy")
+        assert resolved == expected_id
+        assert cfg.model == expected_id
+        assert cfg.api_key == "AIza_test_dummy"
+        assert cfg.capabilities is not None and cfg.capabilities.enabled_tools == []
 
-    # Modelos fora da Anthropic / Google Gemini (ou sem sufixo) são rejeitados
-    for blocked_id in ("openai/gpt-5", "openai/gpt-4o", "google/gemma-4-31b-it", "anthropic/", "google/gemini-"):
+    # Modelos fora do Google Gemini (Anthropic, OpenAI, gateway:, Gemma) são rejeitados
+    for blocked_id in (
+        "anthropic/claude-sonnet-5.5",
+        "openai/gpt-5",
+        "gateway:google/gemini-3.8-flash",
+        "google/gemma-4-31b-it",
+        "gemini-",
+    ):
         assert not is_allowed_review_model(blocked_id)
         with pytest.raises(ValueError, match="não permitido"):
             resolve_model_id(blocked_id)
         with pytest.raises(ValueError, match="não permitido"):
-            resolve_gateway_model(blocked_id, api_key="vck_test_dummy")
+            build_antigravity_config(model_id=blocked_id, api_key="AIza_test_dummy")
 
-    # Variáveis de ambiente legadas de outro provedor não quebram /api/health
+    # Variável de ambiente inválida não quebra /api/health
     monkeypatch.setenv("AUTOMIX_REVIEW_MODEL", "openai/gpt-5")
     with pytest.raises(ValueError, match="não permitido"):
         resolve_model_id()
-    assert get_gateway_status()["default_model"] == DEFAULT_REVIEW_MODEL
+    assert get_llm_status()["default_model"] == DEFAULT_REVIEW_MODEL
     monkeypatch.delenv("AUTOMIX_REVIEW_MODEL", raising=False)
 
-    monkeypatch.setenv("AI_SDK_DEFAULT_MODEL", "openai/gpt-5")
-    assert resolve_model_id() == DEFAULT_REVIEW_MODEL
-    assert get_gateway_status()["default_model"] == DEFAULT_REVIEW_MODEL
-    monkeypatch.delenv("AI_SDK_DEFAULT_MODEL", raising=False)
+    # Vertex AI ADC via env ativa modo vertex automaticamente
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    assert resolve_gemini_api_key(None) == (None, "vertex")
+    cfg_vtx, _ = build_antigravity_config(model_id="gemini-4-neon")
+    assert cfg_vtx.vertex is True
+    assert get_llm_status()["configured"] is True
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
 
-    # Sem chave nem modelo injetado, review_mix_plan retorna erro amigável
+    # Sem chave nem factory injetada, review_mix_plan retorna erro amigável mencionando GEMINI_API_KEY
     plan, analyses = _make_flawed_plan()
-    with pytest.raises(RuntimeError, match="AI_GATEWAY_API_KEY"):
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
         review_mix_plan(plan, analyses, options=ReviewOptions(allow_audio_audit=False))
 
 
@@ -616,14 +761,9 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     parsed = json.loads(report_json.read_text(encoding="utf-8"))
     assert "overall_score" in parsed
 
-    # 4. CLI `automix review` com modelo mockado (via monkeypatch em resolve_gateway_model)
-    def _fake_resolve(
-        model_id: str | None = None,
-        *,
-        api_key: str | None = None,
-        studio_root: Path | None = None,
-    ) -> ai.Model:
-        m, _ = _make_scripted_model([
+    # 4. CLI `automix review` com agente mockado (via monkeypatch em create_antigravity_agent)
+    def _fake_agent(config: LocalAgentConfig) -> _ScriptedAntigravityAgent:
+        return _make_scripted_factory([
             _assistant_tool_msg([
                 ("update_transition", {
                     "transition_index": 0, "style": "bass_swap", "beats": 16,
@@ -637,11 +777,10 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
                     "highlights": ["Curvas DDSP refinadas"],
                 }),
             ]),
-        ])
-        return m
+        ])(config)
 
     monkeypatch.setenv("AUTOMIX_HOME", str(tmp_path / "automix_home"))
-    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _fake_resolve)
+    monkeypatch.setattr("automix.reviewer.agent.create_antigravity_agent", _fake_agent)
     out_reviewed = tmp_path / "mix_reviewed.yaml"
     cli_dataset = tmp_path / "training" / "reviewed.jsonl"
     cli_report = tmp_path / "review.json"
@@ -690,8 +829,8 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     assert aud_r.status_code == 200
     assert 0.0 <= aud_r.json()["overall_score"] <= 100.0
 
-    # Modelos fora da Anthropic / Google Gemini retornam HTTP 400 nos endpoints da GUI
-    bad_rev = client.post("/api/plan/review", json={"model_id": "openai/gpt-5"})
+    # Modelos fora do Google Gemini retornam HTTP 400 nos endpoints da GUI
+    bad_rev = client.post("/api/plan/review", json={"model_id": "anthropic/claude-sonnet-5.5"})
     assert bad_rev.status_code == 400
     bad_auto = client.post("/api/plan/auto", json={"auto_review": True, "review_model": "openai/gpt-5"})
     assert bad_auto.status_code == 400
@@ -715,20 +854,14 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
 
     # 6. Auto-plan com `auto_review=True` em uma única chamada (CLI + GUI).
     # A IA aprova sem ajustes: a nota não cai, então a transição vira exemplo de treino.
-    def _approve_only(
-        model_id: str | None = None,
-        *,
-        api_key: str | None = None,
-        studio_root: Path | None = None,
-    ) -> ai.Model:
-        m, _ = _make_scripted_model([
+    def _approve_only(config: LocalAgentConfig) -> _ScriptedAntigravityAgent:
+        return _make_scripted_factory([
             _assistant_tool_msg([
                 ("finalize_review", {"verdict": "impeccable", "summary": "Set aprovado sem ajustes."}),
             ]),
-        ])
-        return m
+        ])(config)
 
-    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _approve_only)
+    monkeypatch.setattr("automix.reviewer.agent.create_antigravity_agent", _approve_only)
     auto_rev_r = client.post("/api/plan/auto", json={"ddsp_steps": 30, "auto_review": True})
     assert auto_rev_r.status_code == 200
     auto_rev_job = _wait_job(client, auto_rev_r.json()["job_id"])
@@ -758,35 +891,36 @@ def test_real_audio_audit_cli_and_gui_review_endpoints(tmp_path: Path, monkeypat
     assert sf.info(str(paths[0])).samplerate == 44100
 
 
-def test_saved_gateway_key_storage_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
-    monkeypatch.delenv("VERCEL", raising=False)
-    monkeypatch.delenv("VERCEL_OIDC_TOKEN", raising=False)
+def test_saved_gemini_key_storage_and_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
 
     studio_root = tmp_path / "studio_ws"
     monkeypatch.setenv("AUTOMIX_HOME", str(studio_root))
 
-    assert load_saved_gateway_key(studio_root) is None
-    assert resolve_gateway_api_key(None, studio_root=studio_root) == (None, "none")
-    assert mask_api_key("vck_saved_secret_1234") == "vck_••••1234"
+    assert load_saved_gemini_key(studio_root) is None
+    assert resolve_gemini_api_key(None, studio_root=studio_root) == (None, "none")
+    assert mask_api_key("AIza_saved_secret_1234") == "AIza••••1234"
     assert mask_api_key("short") == "••••"
 
     # Salva chave com permissão 0o600
-    secret_path = save_gateway_key("  vck_saved_secret_1234  ", studio_root=studio_root)
+    secret_path = save_gemini_key("  AIza_saved_secret_1234  ", studio_root=studio_root)
     assert secret_path == studio_root / "secrets.json"
     assert secret_path.exists()
     if os.name == "posix":
         assert (secret_path.stat().st_mode & 0o777) == 0o600
-    assert load_saved_gateway_key(studio_root) == "vck_saved_secret_1234"
+    assert load_saved_gemini_key(studio_root) == "AIza_saved_secret_1234"
 
     # Precedência: explicit > saved > env
-    monkeypatch.setenv("AI_GATEWAY_API_KEY", "vck_env_fallback_9999")
-    assert resolve_gateway_api_key("vck_explicit_0000", studio_root=studio_root) == ("vck_explicit_0000", "explicit")
-    assert resolve_gateway_api_key(None, studio_root=studio_root) == ("vck_saved_secret_1234", "saved")
-    assert delete_saved_gateway_key(studio_root) is True
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_env_fallback_9999")
+    assert resolve_gemini_api_key("AIza_explicit_0000", studio_root=studio_root) == ("AIza_explicit_0000", "explicit")
+    assert resolve_gemini_api_key(None, studio_root=studio_root) == ("AIza_saved_secret_1234", "saved")
+    assert delete_saved_gemini_key(studio_root) is True
     assert not secret_path.exists()
-    assert resolve_gateway_api_key(None, studio_root=studio_root) == ("vck_env_fallback_9999", "env")
-    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    assert resolve_gemini_api_key(None, studio_root=studio_root) == ("AIza_env_fallback_9999", "env")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
     # Endpoints REST da GUI
     state = StudioState(workspace_dir=studio_root)
@@ -797,26 +931,27 @@ def test_saved_gateway_key_storage_and_api(tmp_path: Path, monkeypatch: pytest.M
     assert h0["key_source"] == "none"
     assert h0["has_saved_key"] is False
 
-    bad_put = client.put("/api/settings/ai-gateway-key", json={"api_key": "   "})
+    bad_put = client.put("/api/settings/gemini-key", json={"api_key": "   "})
     assert bad_put.status_code == 400
 
-    put_res = client.put("/api/settings/ai-gateway-key", json={"api_key": "vck_gui_secret_5678"})
+    put_res = client.put("/api/settings/gemini-key", json={"api_key": "AIza_gui_secret_5678"})
     assert put_res.status_code == 200
     h1 = put_res.json()["llm_review"]
     assert h1["configured"] is True
     assert h1["key_source"] == "saved"
-    assert h1["key_hint"] == "vck_••••5678"
+    assert h1["key_hint"] == "AIza••••5678"
     assert h1["has_saved_key"] is True
 
     health_resp = client.get("/api/health")
-    assert "vck_gui_secret_5678" not in health_resp.text
-    assert health_resp.json()["llm_review"]["key_hint"] == "vck_••••5678"
+    assert "AIza_gui_secret_5678" not in health_resp.text
+    assert health_resp.json()["llm_review"]["key_hint"] == "AIza••••5678"
 
-    # resolve_gateway_model usa automaticamente a chave salva em studio_root
-    resolved = resolve_gateway_model("anthropic/claude-sonnet-5.5", studio_root=studio_root)
-    assert resolved.provider.is_configured() is True
+    # build_antigravity_config usa automaticamente a chave salva em studio_root
+    cfg, resolved_id = build_antigravity_config(model_id="gemini-4-neon", studio_root=studio_root)
+    assert resolved_id == "gemini-4-neon"
+    assert cfg.api_key == "AIza_gui_secret_5678"
 
-    del_res = client.delete("/api/settings/ai-gateway-key")
+    del_res = client.delete("/api/settings/gemini-key")
     assert del_res.status_code == 200
     h2 = del_res.json()["llm_review"]
     assert h2["configured"] is False
@@ -826,36 +961,33 @@ def test_saved_gateway_key_storage_and_api(tmp_path: Path, monkeypatch: pytest.M
 def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     plan, analyses = _make_flawed_plan()
 
-    # Mensagem com ReasoningPart + TextPart + ToolCallPart, seguida por síntese fallback
-    reasoning_and_tool = ai_messages.Message(
-        role="assistant",
-        parts=[
-            ai_messages.ReasoningPart(text="Analisando choque de graves e alinhamento de compasso."),
-            ai_messages.TextPart(text="Vou corrigir a transição 1 primeiro."),
-            ai_messages.ToolCallPart(
-                tool_call_id="call_r1",
-                tool_name="update_transition",
-                tool_args=json.dumps({
-                    "transition_index": 1,
-                    "style": "bass_swap",
-                    "beats": 16,
-                    "reason": "Corrigir echo_out sem fx_out",
-                }),
-            ),
+    # Turno com Thought (reasoning) + Text + ToolCall, seguido por síntese estruturada fallback
+    reasoning_and_tool = _assistant_tool_msg(
+        [
+            ("update_transition", {
+                "transition_index": 1,
+                "style": "bass_swap",
+                "beats": 16,
+                "reason": "Corrigir echo_out sem fx_out",
+            }),
         ],
-        usage=ai_usage.Usage(input_tokens=400, output_tokens=110, reasoning_tokens=60),
+        reasoning="Analisando choque de graves e alinhamento de compasso.",
+        text="Vou corrigir a transição 1 primeiro.",
+        input_tokens=400,
+        output_tokens=110,
+        reasoning_tokens=60,
     )
-    fallback_json = LLMReviewVerdict(
+    fallback_dict = LLMReviewVerdict(
         verdict="improved",
         summary="Transição 1 corrigida com bass_swap e DDSP.",
         highlights=["Bass swap aplicado na transição 1"],
         remaining_recommendations=[],
-    ).model_dump_json()
+    ).model_dump()
 
-    model, _ = _make_scripted_model([
+    factory = _make_scripted_factory([
         reasoning_and_tool,
         _assistant_text_msg("Concluído, pronto para consolidar."),
-        _assistant_text_msg(fallback_json),
+        _assistant_text_msg("", structured_output=fallback_dict),
     ])
 
     res = review_mix_plan(
@@ -867,7 +999,7 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
             allow_audio_audit=False,
             user_instructions="Priorize viradas limpas",
         ),
-        model=model,
+        agent_factory=factory,
     )
 
     assert res.user_instructions == "Priorize viradas limpas"
@@ -886,9 +1018,8 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
     assert light["tool_calls_count"] == 1
     assert light["assistant_messages_count"] >= 2
 
-    # FilePart serializa somente metadados (nunca bytes crus)
-    file_msg = ai.user_message("Analise", ai.file_part(b"PNGDATA", media_type="image/png", filename="diag.png"))
-    serialized_file = serialize_ai_messages([file_msg])[0]["parts"][1]
+    # Anexo multimodal serializa somente metadados (nunca bytes crus)
+    serialized_file = serialize_file_attachment(b"PNGDATA", media_type="image/png", filename="diag.png")
     assert serialized_file == {"kind": "file", "media_type": "image/png", "filename": "diag.png", "size_bytes": 7}
 
     # Salva arquivo .json + .md, lista, carrega e remove (com bloqueio de path traversal)
@@ -905,7 +1036,8 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
     assert not json_path.exists() and not md_path.exists()
 
     # Integração GUI: save_api_key=True + revisão + conflito pendente + /api/reviews CRUD + CLI --save-api-key
-    monkeypatch.delenv("AI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     studio_root = tmp_path / "gui_studio"
     monkeypatch.setenv("AUTOMIX_HOME", str(studio_root))
     demo_paths = generate_demo_tracks(tmp_path / "demo")[:2]
@@ -917,38 +1049,28 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
     auto_r = client.post("/api/plan/auto", json={"ddsp_steps": 30})
     _wait_job(client, auto_r.json()["job_id"])
 
-    def _scripted_gateway(
-        model_id: str | None = None,
-        *,
-        api_key: str | None = None,
-        studio_root: Path | None = None,
-    ) -> ai.Model:
-        assert api_key == "vck_gui_inline_9876" or load_saved_gateway_key(studio_root) == "vck_gui_inline_9876"
-        m, _ = _make_scripted_model([
-            ai_messages.Message(
-                role="assistant",
-                parts=[
-                    ai_messages.ReasoningPart(text="Verificando fase e graves."),
-                    ai_messages.ToolCallPart(
-                        tool_call_id="call_fin",
-                        tool_name="finalize_review",
-                        tool_args=json.dumps({
-                            "verdict": "impeccable",
-                            "summary": "Set validado com raciocínio salvo.",
-                            "highlights": ["Graves limpos"],
-                        }),
-                    ),
+    def _scripted_gemini(config: LocalAgentConfig) -> _ScriptedAntigravityAgent:
+        assert config.api_key == "AIza_gui_inline_9876" or load_saved_gemini_key(studio_root) == "AIza_gui_inline_9876"
+        return _make_scripted_factory([
+            _assistant_tool_msg(
+                [
+                    ("finalize_review", {
+                        "verdict": "impeccable",
+                        "summary": "Set validado com raciocínio salvo.",
+                        "highlights": ["Graves limpos"],
+                    }),
                 ],
-                usage=ai_usage.Usage(input_tokens=150, output_tokens=50),
+                reasoning="Verificando fase e graves.",
+                input_tokens=150,
+                output_tokens=50,
             ),
-        ])
-        return m
+        ])(config)
 
-    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _scripted_gateway)
+    monkeypatch.setattr("automix.reviewer.agent.create_antigravity_agent", _scripted_gemini)
     rev_r = client.post(
         "/api/plan/review",
         json={
-            "api_key": "vck_gui_inline_9876",
+            "api_key": "AIza_gui_inline_9876",
             "save_api_key": True,
             "ddsp_steps": 30,
             "allow_audio_audit": False,
@@ -957,7 +1079,7 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
     assert rev_r.status_code == 200
     rev_job = _wait_job(client, rev_r.json()["job_id"])
     assert rev_job["status"] == "done", rev_job.get("error")
-    assert load_saved_gateway_key(studio_root) == "vck_gui_inline_9876"
+    assert load_saved_gemini_key(studio_root) == "AIza_gui_inline_9876"
 
     listed = client.get("/api/reviews")
     assert listed.status_code == 200
@@ -975,7 +1097,7 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
         for m in detail_json["transcript"]
         for p in m["parts"]
     )
-    assert "vck_gui_inline_9876" not in detail.text
+    assert "AIza_gui_inline_9876" not in detail.text
 
     assert client.get("/api/reviews/..%2Fsecrets").status_code == 404
     assert client.delete(f"/api/reviews/{rid}").status_code == 200
@@ -983,19 +1105,13 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
     assert client.get("/api/reviews").json()["reviews"] == []
 
     # Conflito (pending_review) também arquiva o output completo do LLM com `conflict=True`
-    def _conflict_gateway(
-        model_id: str | None = None,
-        *,
-        api_key: str | None = None,
-        studio_root: Path | None = None,
-    ) -> ai.Model:
+    def _conflict_gemini(config: LocalAgentConfig) -> _ScriptedAntigravityAgent:
         state.plan = state.plan  # incrementa plan_version simulando edição concorrente
-        m, _ = _make_scripted_model([
+        return _make_scripted_factory([
             _assistant_tool_msg([("finalize_review", {"verdict": "approved", "summary": "Conflito arquivado."})]),
-        ])
-        return m
+        ])(config)
 
-    monkeypatch.setattr("automix.reviewer.agent.resolve_gateway_model", _conflict_gateway)
+    monkeypatch.setattr("automix.reviewer.agent.create_antigravity_agent", _conflict_gemini)
     conf_r = client.post("/api/plan/review", json={"ddsp_steps": 30, "allow_audio_audit": False})
     assert conf_r.status_code == 200
     conf_job = _wait_job(client, conf_r.json()["job_id"])
@@ -1009,18 +1125,18 @@ def test_llm_transcript_capture_and_review_archive(tmp_path: Path, monkeypatch: 
     cli_mix = tmp_path / "cli_mix.yaml"
     save_mixplan(state.plan, cli_mix)
     monkeypatch.setattr(
-        "automix.reviewer.agent.resolve_gateway_model",
-        lambda model_id=None, *, api_key=None, studio_root=None: _make_scripted_model([
+        "automix.reviewer.agent.create_antigravity_agent",
+        lambda config: _make_scripted_factory([
             _assistant_tool_msg([("finalize_review", {"verdict": "approved", "summary": "CLI ok."})]),
-        ])[0],
+        ])(config),
     )
     rc = cli_main([
         "review", str(cli_mix),
-        "--api-key", "vck_cli_saved_5555", "--save-api-key",
+        "--api-key", "AIza_cli_saved_5555", "--save-api-key",
         "--ddsp-steps", "30", "--no-audio-audit", "--no-neural",
     ])
     assert rc == 0
-    assert load_saved_gateway_key(studio_root) == "vck_cli_saved_5555"
+    assert load_saved_gemini_key(studio_root) == "AIza_cli_saved_5555"
     assert len(list_saved_reviews(tmp_path / "reviews")) == 1
 
 
@@ -1087,8 +1203,10 @@ def test_prompt_and_tool_schemas_stay_in_sync_with_domain_and_audit() -> None:
     assert "audit_transition_audio" not in prompt_restr
 
     # 4. Schemas JSON de ferramentas expõem enums completos de estilos, efeitos, loops, rampas, stems e cortes
-    tools_by_name = {t.name: t for t in _build_session_tools(sess_full, {"verdict": None})}
-    ut_params = tools_by_name["update_transition"].tool.model_dump()["spec"]["params"]
+    tools_by_name = {t.__name__: t for t in _build_session_tools(sess_full, {"verdict": None})}
+    ut_params = interactions_config_converter.callable_to_function_tool_dict(
+        tools_by_name["update_transition"]
+    )["parameters"]
     ut_defs = ut_params["$defs"]
     assert set(ut_params["properties"]["style"]["anyOf"][0]["enum"]) == set(TRANSITION_STYLES)
     assert set(ut_params["properties"]["tempo_ramp"]["anyOf"][0]["enum"]) == set(VALID_RAMPS)
@@ -1097,12 +1215,14 @@ def test_prompt_and_tool_schemas_stay_in_sync_with_domain_and_audit() -> None:
     assert set(ut_defs["LoopToolArg"]["properties"]["mode"]["enum"]) == set(LOOP_MODES)
     assert set(ut_defs["LoopToolArg"]["properties"]["role"]["anyOf"][0]["enum"]) == set(LOOP_ROLES)
 
-    trk_params = tools_by_name["update_track_settings"].tool.model_dump()["spec"]["params"]
+    trk_params = interactions_config_converter.callable_to_function_tool_dict(
+        tools_by_name["update_track_settings"]
+    )["parameters"]
     trk_defs = trk_params["$defs"]
     assert set(trk_defs["BeatCutToolArg"]["required"]) == {"start_beat", "end_beat"}
 
     # 5. Validação ponta a ponta das ferramentas tipadas via loop agêntico
-    model, _ = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg([
             ("update_track_settings", {
                 "track_id": "t1",
@@ -1131,7 +1251,7 @@ def test_prompt_and_tool_schemas_stay_in_sync_with_domain_and_audit() -> None:
         plan,
         analyses,
         options=ReviewOptions(ddsp_steps=30, max_turns=4, allow_audio_audit=False),
-        model=model,
+        agent_factory=factory,
     )
     assert res.verdict == "improved"
     assert res.plan.tracks[0].gain_db == 0.5
@@ -1156,9 +1276,9 @@ def _wait_job(client: TestClient, job_id: str, timeout: float = 45.0) -> dict:
 
 
 def test_lufs_momentary_vs_short_term_entropy_defensive_styles_and_post_render_repair(tmp_path: Path) -> None:
-    # 1. default_fx_for_style: filter_sweep e tail_beats >= 2.0 em echo_out
+    # 1. default_fx_for_style: filter_sweep usa curvas DDSP (sem fx_out duplicado) e echo_out tem tail_beats >= 2.0
     fs_fx = default_fx_for_style("filter_sweep", 16)
-    assert fs_fx is not None and fs_fx.kind == "filter_sweep"
+    assert fs_fx is None
     echo_fx = default_fx_for_style("echo_out", 16)
     assert echo_fx is not None and float(echo_fx.params.get("tail_beats", 0.0)) >= 2.0
 
@@ -1521,7 +1641,7 @@ def test_inspect_track_window_drops_incremental_solo_fx_and_guardrails() -> None
     assert {"SOLO_STOP_FX", "SOLO_FX_OVERLAP", "SOLO_VOCAL_TRUNCATION", "CUT_NOT_BAR_ALIGNED"} <= solo_codes
 
     # 6. Agente LLM consegue chamar inspect_track_window e add_solo_fx ponta a ponta
-    model, _ = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg([
             ("inspect_track_window", {"track_id": "t1", "start_beat": 112, "end_beat": 136}),
         ]),
@@ -1541,6 +1661,276 @@ def test_inspect_track_window_drops_incremental_solo_fx_and_guardrails() -> None
             ddsp_steps=20, max_turns=4, allow_audio_audit=False,
             user_instructions="Adicione um sub_drop no segundo drop da primeira música.",
         ),
-        model=model,
+        agent_factory=factory,
     )
     assert [(f.kind, f.at_beat) for f in rev.plan.tracks[0].fx] == [("filter_sweep", 44.0), ("sub_drop", 128.0)]
+
+
+def test_multimodal_audio_listening_and_post_edit_relisten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Valida escuta real via `types.Audio`: codificação MP3/WAV, envio inicial, `request_transition_audio` e API."""
+    # 1. Codificação de áudio (WAV fallback e MP3 quando ffmpeg está disponível) aceita por `agy_types.Audio`
+    sr = 44100
+    t = np.linspace(0.0, 1.0, sr, endpoint=False, dtype=np.float32)
+    tone = np.stack([0.3 * np.sin(2.0 * np.pi * 220.0 * t), 0.3 * np.sin(2.0 * np.pi * 330.0 * t)], axis=0)
+    wav_bytes, wav_mime, wav_ext = encode_audio_for_llm(tone, sr, prefer_mp3=False)
+    assert wav_mime == "audio/wav" and wav_ext == ".wav" and len(wav_bytes) > 1000
+    assert agy_types.Audio(data=wav_bytes, mime_type=wav_mime, description="wav ok").mime_type == "audio/wav"
+
+    auto_bytes, auto_mime, auto_ext = encode_audio_for_llm(tone, sr, prefer_mp3=True)
+    assert auto_mime in agy_types.SUPPORTED_AUDIO_MIMES and auto_ext in (".mp3", ".wav")
+    assert len(auto_bytes) > 500
+    assert agy_types.Audio(data=auto_bytes, mime_type=auto_mime, description="auto ok").data == auto_bytes
+
+    # 2. Renderiza clipes reais de 2 faixas demo (1 transição)
+    demo_paths = generate_demo_tracks(tmp_path / "demo_listen")[:2]
+    ana_list = [analyze_track(p, prefer_neural_beats=False) for p in demo_paths]
+    plan = MixPlan(
+        tracks=[
+            TrackEntry(
+                id="t1", file=str(demo_paths[0]), bpm=ana_list[0].bpm, key=ana_list[0].key.camelot,
+                lufs=ana_list[0].lufs, cue_in=0, cue_out=48,
+            ),
+            TrackEntry(
+                id="t2", file=str(demo_paths[1]), bpm=ana_list[1].bpm, key=ana_list[1].key.camelot,
+                lufs=ana_list[1].lufs, cue_in=0, cue_out=48,
+            ),
+        ],
+        transitions=[
+            TransitionSpec(
+                from_id="t1", to_id="t2", style="bass_swap", beats=16, tempo_ramp="s_curve",
+                curves=AutomationCurves.bass_swap_template(33),
+            ),
+        ],
+    )
+    analyses = {"t1": ana_list[0], "t2": ana_list[1]}
+
+    clip = render_transition_audio_clip(plan, 0, analyses=analyses, base_dir=tmp_path, lead_seconds=2.0)
+    assert clip.transition_index == 0
+    assert clip.duration_seconds > 4.0
+    assert clip.mime_type in ("audio/mp3", "audio/wav")
+    assert clip.filename.startswith("transition_00_t1_to_t2.")
+    assert "solo A" in clip.description and "virada" in clip.description and "solo B" in clip.description
+
+    clips = render_plan_transition_audios(plan, analyses=analyses, base_dir=tmp_path, max_clips=4)
+    assert len(clips) == 1 and clips[0].transition_index == 0
+
+    # 3. Fluxo ponta a ponta com audição inicial + edição + `request_transition_audio` (re-audição na mesma conversa!)
+    factory = _make_scripted_factory([
+        _assistant_tool_msg([
+            ("update_transition", {
+                "transition_index": 0,
+                "style": "filter_sweep",
+                "beats": 16,
+                "reason": "Ouvindo a virada, um filter_sweep deixa a entrada mais suave.",
+            }),
+            ("request_transition_audio", {"transition_index": 0, "lead_seconds": 2.0}),
+        ]),
+        _assistant_text_msg("Aguardando o áudio atualizado da transição 0 para validar de ouvido."),
+        # Segunda chamada `agent.chat` na mesma sessão entrega o novo `types.Audio` pós-ajuste!
+        _assistant_tool_msg([
+            ("finalize_review", {
+                "verdict": "improved",
+                "summary": "Virada ajustada para filter_sweep e validada de ouvido.",
+                "highlights": ["Transição 0 ouvida antes e depois do ajuste"],
+            }),
+        ]),
+    ])
+
+    logs: list[str] = []
+    res = review_mix_plan(
+        plan,
+        analyses,
+        options=ReviewOptions(
+            ddsp_steps=30,
+            max_turns=6,
+            allow_audio_audit=False,
+            include_transition_audio=True,
+            base_dir=tmp_path,
+        ),
+        agent_factory=factory,
+        progress=logs.append,
+    )
+
+    assert res.verdict == "improved"
+    assert res.plan.transitions[0].style == "filter_sweep"
+    assert len(factory.calls) == 1
+    assert "request_transition_audio" in factory.calls[0]["tool_names"]
+    # Duas chamadas `agent.chat` na mesma sessão: inicial (com áudio original) + follow-up (com áudio pós-edição)
+    assert factory.calls[0]["chat_calls"] == 2
+    assert len(factory.calls[0]["audio_attachments"]) == 2
+    assert len(factory.calls[0]["audio_attachments"][0]) == 1
+    assert len(factory.calls[0]["audio_attachments"][1]) == 1
+    assert "bass_swap" in (factory.calls[0]["audio_attachments"][0][0].description or "")
+    assert "filter_sweep" in (factory.calls[0]["audio_attachments"][1][0].description or "")
+
+    # Transcrição registra apenas metadados de arquivo de áudio (nunca bytes crus)
+    file_parts = [p for m in res.transcript for p in m["parts"] if p.get("kind") == "file"]
+    assert len(file_parts) == 2
+    assert all(p["media_type"] in ("audio/mp3", "audio/wav") and p["size_bytes"] > 500 for p in file_parts)
+    assert any("Renderizando trechos de áudio" in line for line in logs)
+    assert any("Enviando áudio renderizado" in line for line in logs)
+
+    # 4. Integração via API FastAPI (`include_transition_audio=True`) e CLI (`--audio-listen`)
+    captured_audios: list[int] = []
+
+    def _capture_agent(config: LocalAgentConfig) -> _ScriptedAntigravityAgent:
+        f = _make_scripted_factory([
+            _assistant_tool_msg([("finalize_review", {"verdict": "approved", "summary": "Ouvido e aprovado."})]),
+        ])
+        agent = f(config)
+        orig_chat = agent.chat
+
+        async def _wrapped_chat(prompt: Any) -> _ScriptedChatResponse:
+            if isinstance(prompt, list):
+                captured_audios.append(sum(1 for p in prompt if isinstance(p, agy_types.Audio)))
+            return await orig_chat(prompt)
+
+        agent.chat = _wrapped_chat  # type: ignore[method-assign]
+        return agent
+
+    monkeypatch.setenv("AUTOMIX_HOME", str(tmp_path / "audio_home"))
+    monkeypatch.setattr("automix.reviewer.agent.create_antigravity_agent", _capture_agent)
+
+    state = StudioState(workspace_dir=tmp_path / "gui_listen")
+    client = TestClient(create_app(state))
+    imp = client.post("/api/tracks/import", json={"paths": [str(demo_paths[0]), str(demo_paths[1])], "no_neural": True})
+    _wait_job(client, imp.json()["job_id"])
+    auto_r = client.post("/api/plan/auto", json={"ddsp_steps": 20})
+    _wait_job(client, auto_r.json()["job_id"])
+
+    rev_r = client.post(
+        "/api/plan/review",
+        json={"ddsp_steps": 30, "allow_audio_audit": False, "include_transition_audio": True},
+    )
+    assert rev_r.status_code == 200
+    rev_job = _wait_job(client, rev_r.json()["job_id"])
+    assert rev_job["status"] == "done", rev_job.get("error")
+    assert captured_audios and captured_audios[-1] == 1
+
+    mix_yaml = tmp_path / "listen_cli.yaml"
+    save_mixplan(plan, mix_yaml)
+    rc = cli_main([
+        "review", str(mix_yaml), "--audio-listen", "--ddsp-steps", "20", "--no-audio-audit", "--no-neural",
+    ])
+    assert rc == 0
+    assert len(captured_audios) == 2 and captured_audios[-1] == 1
+
+
+def test_audit_rejects_non_monotonic_and_oscillating_curves_and_accounts_for_filter_bass() -> None:
+    """Auditoria rejeita faders com recuo e curvas oscilantes, penalizando score; e conta filtro em max_sim_bass."""
+    a1 = _make_synthetic_analysis("t1.wav", bpm=124.0, key_str="8A", vocal_level=0.05)
+    a2 = _make_synthetic_analysis("t2.wav", bpm=124.0, key_str="8A", vocal_level=0.05)
+    tracks = [
+        TrackEntry(id="t1", file=a1.file, bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56),
+        TrackEntry(id="t2", file=a2.file, bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=56),
+    ]
+    ana = {"t1": a1, "t2": a2}
+
+    u = np.linspace(0.0, 1.0, 33)
+    ones = tuple(1.0 for _ in u)
+    zeros = tuple(0.0 for _ in u)
+
+    # Curva limpa e monotônica com HPF forte em A (remove grave de A antes de B subir)
+    clean_curves = AutomationCurves(
+        u=tuple(float(x) for x in u),
+        gain_a=tuple(float(1.0 - x) for x in u),
+        gain_b=tuple(float(x) for x in u),
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=tuple(float(min(0.85, 1.7 * x)) for x in u),
+        filter_b_knob=tuple(float(-0.65 * (1.0 - x)) for x in u),
+        fx_a_wet=zeros, fx_b_wet=zeros,
+    )
+    # Curva problemática: gain_b sobe -> recua -> sobe, filtro e fx_a_wet ziguezagueiam
+    bad_gb = tuple(
+        float(v)
+        for v in np.interp(u, [0.0, 0.35, 0.55, 0.75, 1.0], [0.0, 0.55, 0.05, 0.65, 1.0])
+    )
+    bad_fa = tuple(float(0.6 if i % 2 == 1 else -0.4) if 0 < i < 32 else 0.0 for i in range(33))
+    bad_fx = tuple(float(0.65 if i % 2 == 1 else 0.05) if i > 0 else 0.0 for i in range(33))
+    bad_curves = AutomationCurves(
+        u=clean_curves.u,
+        gain_a=clean_curves.gain_a,
+        gain_b=bad_gb,
+        eq_a_low=ones, eq_a_mid=ones, eq_a_high=ones,
+        eq_b_low=ones, eq_b_mid=ones, eq_b_high=ones,
+        filter_a_knob=bad_fa,
+        filter_b_knob=zeros,
+        fx_a_wet=bad_fx,
+        fx_b_wet=zeros,
+    )
+
+    rep_clean = audit_mix_plan(
+        MixPlan(tracks=tracks, transitions=[TransitionSpec("t1", "t2", "filter_sweep", 16, curves=clean_curves)]),
+        ana,
+    )
+    rep_bad = audit_mix_plan(
+        MixPlan(tracks=tracks, transitions=[TransitionSpec("t1", "t2", "filter_sweep", 16, curves=bad_curves)]),
+        ana,
+    )
+
+    clean_codes = {i.code for i in rep_clean.issues}
+    bad_codes = {i.code for i in rep_bad.issues}
+    assert "CURVE_NON_MONOTONIC" not in clean_codes
+    assert "CURVE_UNSMOOTH" not in clean_codes
+    assert rep_clean.transitions[0].max_simultaneous_bass < 0.25, "filtro HPF DDSP deveria reduzir max_simultaneous_bass"
+    assert "CURVE_NON_MONOTONIC" in bad_codes
+    assert "CURVE_UNSMOOTH" in bad_codes
+    assert rep_bad.overall_score < rep_clean.overall_score - 8.0
+
+
+def test_crossfade_style_review_session_and_audit_clean() -> None:
+    """Trocar para `crossfade` limpa FX/loops/stems, usa equal-power puro e não gera falsos avisos na auditoria."""
+    a1 = _make_synthetic_analysis("xf_a.wav", bpm=124.0, key_str="8A", vocal_level=0.05)
+    a2 = _make_synthetic_analysis("xf_b.wav", bpm=124.0, key_str="8A", vocal_level=0.05)
+    # Baixo suave na saída de A e entrada de B (ex.: outro/intro orgânico sem choque real de sub-grave)
+    a1.profile.low_db[48:64] = -32.0
+    a2.profile.low_db[0:16] = -32.0
+    tracks = [
+        TrackEntry(id="t1", file="xf_a.wav", bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=64),
+        TrackEntry(id="t2", file="xf_b.wav", bpm=124.0, key="8A", lufs=-14.0, cue_in=0, cue_out=64),
+    ]
+    tr_init = TransitionSpec(
+        from_id="t1",
+        to_id="t2",
+        style="riser_drop_swap",
+        beats=16,
+        use_stems=True,
+        stem_mode="vocal_bridge_a",
+        fx_out=EffectSpec(kind="noise_riser", at_beat=4.0, duration_beats=4.0),
+        fx_in=EffectSpec(kind="sub_drop", at_beat=8.0, duration_beats=2.0),
+        loop_a=LoopSpec(at_beat=48.0, length_beats=4.0, repeats=2, mode="repeat", role="loop_out"),
+        curves=AutomationCurves.bass_swap_template(33),
+    )
+    plan = MixPlan(tracks=tracks, transitions=[tr_init])
+    analyses = {"t1": a1, "t2": a2}
+
+    session = ReviewSession(plan, analyses, ddsp_steps=20, allow_audio_audit=False)
+    res = session.update_transition(0, style="crossfade", reason="efeitos não casam neste par")
+    assert res["ok"] is True
+
+    tr = session.plan.transitions[0]
+    assert tr.style == "crossfade"
+    assert tr.fx_out is None and tr.fx_in is None
+    assert tr.loop_a is None and tr.loop_b is None
+    assert tr.use_stems is False and tr.stem_mode == "none"
+    assert tr.curves == AutomationCurves.equal_power(33)
+
+    audit = session.current_audit
+    codes = {i.code for i in audit.issues}
+    assert "DDSP_UNDERPERFORMING" not in codes
+    assert "BASS_CLASH_HIGH" not in codes
+    assert "STYLE_FX_MISMATCH" not in codes
+    assert audit.transitions[0].score >= 85.0
+
+    # Quando ambos os decks realmente têm sub-grave forte na virada, o crossfade ainda acusa choque de grave
+    a1_heavy = _make_synthetic_analysis("xf_a.wav", bpm=124.0, key_str="8A", vocal_level=0.05)
+    a2_heavy = _make_synthetic_analysis("xf_b.wav", bpm=124.0, key_str="8A", vocal_level=0.05)
+    a1_heavy.profile.low_db[48:64] = -8.0
+    a2_heavy.profile.low_db[0:16] = -8.0
+    heavy_audit = audit_mix_plan(session.plan, {"t1": a1_heavy, "t2": a2_heavy})
+    heavy_codes = {i.code for i in heavy_audit.issues}
+    assert "BASS_CLASH_HIGH" in heavy_codes
+    assert "DDSP_UNDERPERFORMING" not in heavy_codes

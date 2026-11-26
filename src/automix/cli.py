@@ -4,7 +4,7 @@ Comandos:
 - `automix analyze <faixas_ou_pasta>`: analisa BPM, Camelot, LUFS, drop, seções e salva `.analysis.json`
 - `automix auto <faixas_ou_pasta>`: analisa, sequencia, otimiza com ML/DDSP (com `--review` opcional) e gera `mix.yaml`;
   com `--planner llm`, a IA escolhe a ordem, os pontos e os estilos e o motor executa
-- `automix review <mix.yaml>`: revisa automaticamente o mix.yaml com LLM via Vercel AI Gateway e corrige problemas
+- `automix review <mix.yaml>`: revisa automaticamente o mix.yaml com Google Gemini (Antigravity SDK) e corrige problemas
 - `automix render <mix.yaml>`: renderiza o set completo masterizado (WAV/FLAC/MP3)
 - `automix preview <mix.yaml>`: gera áudio só das transições + painel espectral PNG
 - `automix fx <musica>`: aplica efeito DJ sincronizado ao BPM em uma música
@@ -40,7 +40,7 @@ from .reviewer import (
     record_review_for_training,
     review_mix_plan,
     save_compose_failure_archive,
-    save_gateway_key,
+    save_gemini_key,
     save_review_archive,
 )
 
@@ -112,8 +112,8 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
     use_llm = args.planner == "llm"
     if (args.review or use_llm) and args.save_review_api_key and args.review_api_key and args.review_api_key.strip():
-        saved_key_path = save_gateway_key(args.review_api_key)
-        print(f"Chave AI Gateway salva em: {saved_key_path}")
+        saved_key_path = save_gemini_key(args.review_api_key)
+        print(f"Chave GEMINI_API_KEY salva em: {saved_key_path}")
 
     opts = PlanOptions(
         energy_arc=args.arc,
@@ -126,6 +126,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         add_track_fx=not args.no_fx,
         allow_loops=not args.no_loops,
         allow_cuts=not args.no_cuts,
+        allow_mashups=not args.no_mashups,
         ddsp_steps=args.ddsp_steps,
         model_path=args.model,
         base_dir=out_yaml.parent.resolve(),
@@ -133,7 +134,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
     composition: dict | None = None
     composer_summary: str | None = None
     if use_llm:
-        print("A IA está montando o mix (ordem, pontos de entrada/saída e estilos) via Vercel AI Gateway...")
+        print("A IA está montando o mix (ordem, pontos de entrada/saída e estilos) via Google Gemini...")
         try:
             comp = compose_mix_plan(
                 analyses,
@@ -141,6 +142,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
                     model_id=args.review_model,
                     api_key=args.review_api_key,
                     max_turns=args.compose_max_turns,
+                    include_audio_listen=args.review_audio_listen,
                     user_instructions=args.review_instructions,
                 ),
                 plan_options=opts,
@@ -168,7 +170,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
         if use_llm:
             print("\nAjuste final do mix composto pela IA (revisão LLM, sem reordenar)...")
         else:
-            print("\nIniciando revisão automática com LLM via Vercel AI Gateway...")
+            print("\nIniciando revisão automática com Google Gemini (Antigravity SDK)...")
         analyses_by_file = {a.file: a for a in analyses}
         rev_opts = ReviewOptions(
             model_id=args.review_model,
@@ -179,6 +181,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
             allow_reorder=not args.no_review_reorder and not use_llm,
             allow_audio_audit=args.review_audio_audit,
             include_diagnostic_image=args.review_diagnostic_image,
+            include_transition_audio=args.review_audio_listen,
             user_instructions=args.review_instructions,
             base_dir=out_yaml.parent.resolve(),
             plan_origin="llm" if use_llm else "engine",
@@ -244,7 +247,7 @@ def _print_review_summary(rev) -> None:
             print(f"  • {rec}")
     if rev.usage.get("total_tokens"):
         print(
-            f"Tokens AI Gateway: {rev.usage['input_tokens']} in / "
+            f"Tokens Gemini: {rev.usage['input_tokens']} in / "
             f"{rev.usage['output_tokens']} out ({rev.usage['total_tokens']} total)"
         )
 
@@ -301,8 +304,8 @@ def cmd_review(args: argparse.Namespace) -> int:
         return 0
 
     if args.save_api_key and args.api_key and args.api_key.strip():
-        saved_key_path = save_gateway_key(args.api_key)
-        print(f"Chave AI Gateway salva em: {saved_key_path}")
+        saved_key_path = save_gemini_key(args.api_key)
+        print(f"Chave GEMINI_API_KEY salva em: {saved_key_path}")
 
     opts = ReviewOptions(
         model_id=args.model,
@@ -312,6 +315,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         allow_reorder=not args.no_reorder,
         allow_audio_audit=not args.no_audio_audit,
         include_diagnostic_image=args.diagnostic_image,
+        include_transition_audio=args.audio_listen,
         user_instructions=args.instructions,
         base_dir=base_dir,
     )
@@ -581,6 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
     au.add_argument("--no-fx", action="store_true", help="não agenda efeitos DJ solo")
     au.add_argument("--no-loops", action="store_true", help="desativa loops automáticos (Loop-Out / Loop-In / solo)")
     au.add_argument("--no-cuts", action="store_true", help="desativa cortes internos em trechos parados")
+    au.add_argument("--no-mashups", action="store_true", help="desativa mashups automáticos por stems nas transições")
     au.add_argument(
         "--analysis-backend",
         default="auto",
@@ -599,17 +604,21 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["engine", "llm"],
         help=(
             "quem monta o mix: engine (motor AutoMix, padrão) ou llm (a IA escolhe ordem, pontos, durações e "
-            "estilos via Vercel AI Gateway, o motor executa e a revisão faz o ajuste final; usa --review-*)"
+            "estilos via Google Gemini / Antigravity SDK, o motor executa e a revisão faz o ajuste final; "
+            "usa --review-*)"
         ),
     )
     au.add_argument("--compose-max-turns", type=int, default=8,
                     help="máximo de turnos da IA para compor o mix com --planner llm")
-    au.add_argument("--review", action="store_true",
-                    help="executa revisão e correção automática com LLM via Vercel AI Gateway antes de renderizar")
+    au.add_argument(
+        "--review",
+        action="store_true",
+        help="executa revisão e correção automática com Google Gemini (Antigravity SDK) antes de renderizar",
+    )
     au.add_argument("--review-model", default=None,
-                    help=f"modelo Anthropic ou Google Gemini no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})")
+                    help=f"modelo Google Gemini no Antigravity SDK (padrão: {DEFAULT_REVIEW_MODEL})")
     au.add_argument("--review-api-key", default=None,
-                    help="chave AI_GATEWAY_API_KEY (opcional; usa chave salva ou variável de ambiente)")
+                    help="chave GEMINI_API_KEY (opcional; usa chave salva ou variável de ambiente)")
     au.add_argument("--save-review-api-key", action="store_true",
                     help="salva a chave informada em --review-api-key localmente (~/.automix/secrets.json)")
     au.add_argument("--review-instructions", default=None,
@@ -619,6 +628,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="permite ao LLM renderizar transições para auditar fisicamente o áudio DSP")
     au.add_argument("--review-diagnostic-image", action="store_true",
                     help="anexa folha diagnóstica espectral PNG para revisão multimodal")
+    au.add_argument(
+        "--review-audio-listen",
+        action="store_true",
+        help="envia áudio real (prévias na composição --planner llm e viradas na revisão) para o Gemini ouvir",
+    )
     au.add_argument("--no-review-reorder", action="store_true", help="impede o LLM de reordenar o setlist")
     au.add_argument("--training-data", metavar="ARQUIVO",
                     help="guarda as transições aprovadas pela revisão neste .jsonl para treinar o modelo")
@@ -629,16 +643,16 @@ def build_parser() -> argparse.ArgumentParser:
     # review
     rv = sub.add_parser(
         "review",
-        help="revisa automaticamente um mix.yaml com LLM (Vercel AI Gateway) e corrige problemas",
+        help="revisa automaticamente um mix.yaml com Google Gemini (Antigravity SDK) e corrige problemas",
     )
     rv.add_argument("plan", help="arquivo mix.yaml gerado pelo motor")
     rv.add_argument("-o", "--output", help="caminho de saída do YAML corrigido (padrão: sobrescreve o original)")
     rv.add_argument(
         "--model",
         default=None,
-        help=f"modelo Anthropic ou Google Gemini no Vercel AI Gateway (padrão: {DEFAULT_REVIEW_MODEL})",
+        help=f"modelo Google Gemini no Antigravity SDK (padrão: {DEFAULT_REVIEW_MODEL})",
     )
-    rv.add_argument("--api-key", default=None, help="chave AI_GATEWAY_API_KEY (padrão: salva ou env)")
+    rv.add_argument("--api-key", default=None, help="chave GEMINI_API_KEY (padrão: salva ou env)")
     rv.add_argument(
         "--save-api-key",
         action="store_true",
@@ -653,6 +667,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rv.add_argument(
         "--diagnostic-image", action="store_true", help="envia PNG espectral das viradas ao modelo (multimodal)",
+    )
+    rv.add_argument(
+        "--audio-listen", action="store_true",
+        help="envia o áudio real renderizado das transições para o Gemini ouvir (multimodal)",
     )
     rv.add_argument(
         "--audit-only", action="store_true", help="executa apenas a auditoria objetiva local sem chamar LLM",

@@ -37,9 +37,9 @@ final class MusicAndAuditTests: XCTestCase {
         XCTAssertEqual(MusicMetadata.camelotKeysMap["8B"], "C")
     }
 
-    func testAll10TransitionStylesHaveMetadata() {
-        XCTAssertEqual(TransitionStyle.allCases.count, 10)
-        XCTAssertEqual(MusicMetadata.transitionStyleMeta.count, 10)
+    func testAll11TransitionStylesHaveMetadata() {
+        XCTAssertEqual(TransitionStyle.allCases.count, 11)
+        XCTAssertEqual(MusicMetadata.transitionStyleMeta.count, 11)
         for style in TransitionStyle.allCases {
             let meta = MusicMetadata.transitionStyleMeta[style]
             XCTAssertNotNil(meta, "Missing TransitionStyleMeta for \(style.rawValue)")
@@ -48,6 +48,7 @@ final class MusicAndAuditTests: XCTestCase {
             XCTAssertFalse(meta?.desc.isEmpty ?? true)
             XCTAssertTrue(meta?.color.hasPrefix("#") == true)
         }
+        XCTAssertEqual(MusicMetadata.transitionStyleMeta[.crossfade]?.title, "Crossfade")
     }
 
     func testAll15EffectsAndDefaults() {

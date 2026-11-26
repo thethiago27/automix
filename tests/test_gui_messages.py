@@ -11,7 +11,7 @@ from automix.gui import messages
 from automix.render import render_mix
 from automix.reviewer import ReviewOptions, review_mix_plan
 from tests.test_render import _track
-from tests.test_reviewer import _assistant_tool_msg, _make_flawed_plan, _make_scripted_model
+from tests.test_reviewer import _assistant_tool_msg, _make_flawed_plan, _make_scripted_factory
 
 # Termos técnicos que não podem aparecer na mensagem principal da interface.
 JARGON = ("->", "LUFS", "dBTP", "EBU", "eq_blend", "bass_swap", "LLM", "score", "DDSP", "Gateway")
@@ -52,12 +52,15 @@ def test_unknown_render_message_falls_back_to_generic_text() -> None:
     assert messages.render_step("Mixando transição x -> y (eq_blend, 8 batidas)...", ["a", "b"]) == (
         "Fazendo uma transição (Mistura longa)…"
     )
+    assert messages.render_step("Mixando transição a -> b (crossfade, 8 batidas)...", ["a", "b"]) == (
+        "Juntando a música 1 com a 2 (Crossfade)…"
+    )
 
 
 def test_real_review_progress_maps_to_plain_steps() -> None:
     """As mensagens reais do revisor viram passos simples ou ficam só no log (None)."""
     plan, analyses = _make_flawed_plan()
-    model, _ = _make_scripted_model(
+    factory = _make_scripted_factory(
         [
             _assistant_tool_msg([("inspect_transition_window", {"transition_index": 0})]),
             _assistant_tool_msg(
@@ -94,7 +97,7 @@ def test_real_review_progress_maps_to_plain_steps() -> None:
         plan,
         analyses,
         options=ReviewOptions(ddsp_steps=20, max_turns=4, allow_audio_audit=False),
-        model=model,
+        agent_factory=factory,
         progress=raw.append,
     )
 
@@ -117,6 +120,14 @@ def test_unknown_review_tool_uses_generic_text() -> None:
     step_win = messages.review_step("  → LLM chamou ferramenta: inspect_track_window")
     assert step_win == "A IA está analisando um trecho da música…"
     _assert_plain(step_win)
+    step_listen_render = messages.review_step("Renderizando trechos de áudio das transições para escuta multimodal...")
+    step_listen_req = messages.review_step("  → LLM chamou ferramenta: request_transition_audio")
+    step_listen_send = messages.review_step("Enviando áudio renderizado de 1 transição(ões) para a IA ouvir...")
+    assert step_listen_render == "Preparando o áudio das transições para a IA ouvir…"
+    assert step_listen_req == "A IA pediu para ouvir o áudio de uma transição…"
+    assert step_listen_send == "A IA está ouvindo o áudio atualizado das transições…"
+    for text in (step_listen_render, step_listen_req, step_listen_send):
+        _assert_plain(text)
 
 
 @pytest.mark.parametrize(
@@ -137,9 +148,11 @@ def test_format_duration() -> None:
 
 
 def test_job_failure_explains_known_errors() -> None:
-    key_err = RuntimeError("Vercel AI Gateway não configurado: defina a variável de ambiente AI_GATEWAY_API_KEY")
+    key_err = RuntimeError(
+        "Google Gemini (Antigravity SDK) não configurado: defina a variável de ambiente GEMINI_API_KEY"
+    )
     assert messages.job_failure("review", key_err) == (
-        "A revisão com IA não terminou. Falta a chave AI_GATEWAY_API_KEY. "
+        "A revisão com IA não terminou. Falta a chave GEMINI_API_KEY. "
         "Cole a chave na janela da revisão ou defina no terminal."
     )
     missing = FileNotFoundError(2, "No such file", "/x/musica.wav")
@@ -235,7 +248,7 @@ def test_real_compose_progress_maps_to_plain_steps() -> None:
     from tests.test_planner_golden import _long4
 
     session = ComposeSession(_long4(), PlanOptions(ddsp_steps=2))
-    model, _ = _make_scripted_model([
+    factory = _make_scripted_factory([
         _assistant_tool_msg([("inspect_track", {"track": "m1"}), *_list_calls(ORDER)]),
         _assistant_tool_msg([("submit_mix", {"order": ORDER, "transitions": _naive(session, ORDER)})]),
         _assistant_tool_msg([("submit_mix", {"order": ORDER, "transitions": _chain(session, ORDER)})]),
@@ -243,7 +256,7 @@ def test_real_compose_progress_maps_to_plain_steps() -> None:
     ])
     raw: list[str] = []
     compose_mix_plan(
-        _long4(), options=ComposeOptions(), plan_options=PlanOptions(ddsp_steps=2), model=model,
+        _long4(), options=ComposeOptions(), plan_options=PlanOptions(ddsp_steps=2), agent_factory=factory,
         progress=raw.append,
     )
     plain = [messages.compose_step(m) for m in raw]
@@ -265,6 +278,14 @@ def test_real_compose_progress_maps_to_plain_steps() -> None:
         _assert_plain(text)
     assert messages.compose_step("  → LLM chamou ferramenta: nova") == messages.COMPOSE_FALLBACK
     assert messages.compose_step("Composição concluída: 4 músicas, 3 transições (0 completada(s) pelo motor).") is None
+    comp_listen_pre = messages.compose_step("Renderizando prévias de áudio das músicas para escuta multimodal...")
+    comp_listen_tool = messages.compose_step("  → LLM chamou ferramenta: preview_transition_option")
+    comp_listen_send = messages.compose_step("Enviando prévia de áudio de 1 opção(ões) para a IA ouvir...")
+    assert comp_listen_pre == "Preparando prévias das músicas para a IA ouvir…"
+    assert comp_listen_tool == "A IA pediu para ouvir uma opção de transição…"
+    assert comp_listen_send == "A IA está ouvindo a prévia de uma transição…"
+    for text in (comp_listen_pre, comp_listen_tool, comp_listen_send):
+        _assert_plain(text)
 
 
 def test_ai_mode_cancel_and_failure_messages_are_plain() -> None:

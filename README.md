@@ -24,17 +24,17 @@ automix auto musicas/ --render set_final.wav --preview
   - **`TransitionPolicyNet` (`1D-ResNet + BiGRU`)**: rede neural treinável (`automix train`) em modo *self-supervised* diretamente através do mixer diferenciável para classificar estilos de transição e prever curvas em milissegundos.
   - **Suporte a Stems (`drums`, `bass`, `vocals`, `other`)**: integra `demucs-mlx` (nativo Apple Silicon M4), `demucs` (PyTorch) e um separador DSP aditivo exato como fallback offline.
 - **Revisão e Correção Automática com LLM (`automix review` / `--review`)**:
-  - Agente revisor construído com o **AI SDK for Python (`ai`)** roteando nativamente via **Vercel AI Gateway** (`anthropic/claude-sonnet-5.5`, `anthropic/claude-opus-5.5`, `google/gemini-4-neon`, `google/gemini-4-carbon`, `google/gemini-3.8-flash`, etc. — somente Anthropic e Google Gemini);
-  - A chave do AI Gateway pode ser salva localmente pela interface ou CLI (`~/.automix/secrets.json`, permissão `0o600`), sem precisar reconfigurar variáveis de ambiente a cada sessão;
+  - Agente revisor construído com o **Google Antigravity SDK (`google-antigravity`)** conectando diretamente à API do **Google Gemini** (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-3.8-flash`);
+  - A chave `GEMINI_API_KEY` (Google AI Studio) pode ser salva localmente pela interface ou CLI (`~/.automix/secrets.json`, permissão `0o600`), sem precisar reconfigurar variáveis de ambiente a cada sessão;
   - Todo output completo do LLM (raciocínio, respostas, chamadas/retornos de ferramentas, logs e resumo) é salvo automaticamente em `reviews/` (`.json` + `.md`) para conferência posterior pela interface ou editor;
   - Audita o roteiro gerado (choque de graves, choque vocal, compatibilidade Camelot/Tonnetz, alinhamento de compassos/frases, duração solo, coerência estilo ↔ FX e arco de energia);
-  - Usa ferramentas reais de estúdio DJ (`@ai.tool`) para ajustar estilos, ativar stems, alinhar cues/pitch, reordenar o setlist, **re-otimizar as curvas DDSP** automaticamente e até **auditar fisicamente o áudio DSP renderizado** (dips/surges de volume, pico `<250 Hz`, sync de kick e coerência de emendas), revertendo qualquer tentativa que não melhore o resultado.
+  - Usa ferramentas reais de estúdio DJ (`ToolWithSchema`) para ajustar estilos, ativar stems, alinhar cues/pitch, reordenar o setlist, **re-otimizar as curvas DDSP** automaticamente, **auditar fisicamente o áudio DSP renderizado** (dips/surges de volume, pico `<250 Hz`, sync de kick e coerência de emendas) e **ouvir diretamente o áudio das transições** via entrada multimodal `types.Audio` (`--audio-listen` / `--review-audio-listen`), revertendo qualquer tentativa que não melhore o resultado.
   - **Ensina a rede neural**: as transições de revisões que não pioraram a nota (e terminaram com nota ≥ 70) viram exemplos de treino da `TransitionPolicyNet`, com o estilo final escolhido pela revisão como rótulo. Sem elas, a rede só aprende a imitar a regra fixa do planner; com elas, o treino mede (por validação cruzada por par de músicas, com intervalo de confiança) se a rede concorda com a revisão mais do que a regra fixa. Cada troca de estilo registra qual problema da auditoria estava aberto: as trocas "forçadas por bandeira" (a IA aplicou a regra do próprio prompt, ex.: graves batendo → `bass_swap`) ficam fora do treino por padrão (`--include-flag-forced` para incluir). No AutoMix Studio isso é automático e compartilhado entre projetos (`~/.automix/training/reviewed_transitions.jsonl`); na CLI, use `--training-data`.
   - **Não sobrescreve suas edições**: a revisão trabalha numa cópia do mix; se você mudar o mix enquanto ela roda, o resultado fica guardado como revisão pendente para você decidir. As edições da interface mandam a versão do mix (`If-Match`) e são recusadas (412) se ele mudou no meio. Qualquer tarefa longa pode ser cancelada.
   - **Regra × modelo se decide de ouvido**: na tela de cada transição, o teste às cegas toca a versão da regra fixa e a do modelo em ordem sorteada e guarda o seu voto.
 - **Criar o mix com o motor ou com a IA (`--planner llm` / "Quem monta o mix" no Criar Mix)**:
   - **Motor AutoMix** (padrão): o sequenciador, o seletor de trechos e a regra + modelo embutido decidem tudo, rápido e sem internet;
-  - **IA**: o LLM escolhe a ordem das músicas e, em cada transição, onde a música sai, onde a próxima entra, a duração e o estilo — mas **só entre os pontos alinhados ao compasso que o motor calcula** (`list_transition_options`). O envio é conferido pelo mesmo laço do planner em modo rascunho (sem DDSP), que aponta o que não cabe com as opções viáveis mais próximas. O motor executa as escolhas (pitch, loops, stems, FX do estilo, curvas DDSP, rampas, cortes) e a revisão faz o ajuste final sem reordenar. Se a IA não terminar, o motor completa as transições que faltarem e o plano diz quais;
+  - **IA**: o LLM escolhe a ordem das músicas e, em cada transição, onde a música sai, onde a próxima entra, a duração e o estilo — mas **só entre os pontos alinhados ao compasso que o motor calcula** (`list_transition_options`). Com `--review-audio-listen` (ou **Escuta real** no Criar Mix), o Gemini também ouve trechos reais das músicas (`types.Audio`), pode pré-ouvir opções candidatas de transição (`preview_transition_option`) antes de enviar e confere de ouvido as viradas finais na revisão. O envio é conferido pelo mesmo laço do planner em modo rascunho (sem DDSP), que aponta o que não cabe com as opções viáveis mais próximas. O motor executa as escolhas (pitch, loops, stems, FX do estilo, curvas DDSP, rampas, cortes) e a revisão faz o ajuste final sem reordenar. Se a IA não terminar, o motor completa as transições que faltarem e o plano diz quais;
   - A IA vê, em cada opção, o estilo que o AutoMix escolheria ali (com o que ele aprendeu com você) e não vê a ordem do motor. Onde ela discorda, a escolha final vira um sinal fraco (peso 0,5, como as revisões) para o modelo embutido (`source: "llm_compose"` em `reviewed_transitions.jsonl`). A composição inteira (escolhas e transcrição) vai para `reviews/` junto com a revisão.
 - **Workspace de projetos no AutoMix Studio (`automix gui`)**:
   - Cada set é tratado como um **projeto persistente** (`project.json`, `mix.yaml`, uploads, renders, prévias, efeitos e cache de waveforms) salvo automaticamente a cada alteração;
@@ -50,10 +50,10 @@ automix auto musicas/ --render set_final.wav --preview
 
 ## Instalação
 
-Requer **Python 3.12+** (recomendado com [`uv`](https://docs.astral.sh/uv/)) e `ffmpeg` opcional para exportar MP3/M4A. Para revisão automática com LLM, configure sua chave do [Vercel AI Gateway](https://vercel.com/docs/ai-gateway/sdks-and-apis/ai-sdk-python):
+Requer **Python 3.12+** (recomendado com [`uv`](https://docs.astral.sh/uv/)) e `ffmpeg` opcional para exportar MP3/M4A. Para revisão automática com LLM, configure sua chave do [Google AI Studio](https://aistudio.google.com/app/api-keys) para o Google Antigravity SDK:
 
 ```bash
-export AI_GATEWAY_API_KEY="sua_chave_vercel_ai_gateway"
+export GEMINI_API_KEY="sua_chave_gemini"
 ```
 
 ```bash
@@ -75,7 +75,7 @@ cd macos/AutoMixStudio && swift build -c release
 | Comando | O que faz |
 |---|---|
 | `automix analyze musicas/` | Analisa BPM, Camelot, LUFS, drop, seções e salva `<faixa>.analysis.json` |
-| `automix auto musicas/ --review --render --preview` | Sequencia, otimiza com DDSP, **revisa e corrige com LLM (Vercel AI Gateway)** e renderiza |
+| `automix auto musicas/ --review --render --preview` | Sequencia, otimiza com DDSP, **revisa e corrige com Google Gemini (Antigravity SDK)** e renderiza |
 | `automix auto musicas/ --planner llm` | **A IA monta o mix** (ordem, pontos, durações e estilos entre as opções do motor); o motor executa e a revisão ajusta |
 | `automix review mix.yaml` | Audita e corrige automaticamente um `mix.yaml` existente via LLM (use `--audit-only` para auditoria local) |
 | `automix render mix.yaml -o set.wav` | Renderiza o set completo masterizado (`.wav`, `.flac`, `.mp3`, `.m4a`) |
@@ -123,7 +123,7 @@ Espelhando a separação limpa do `reelbeat`:
 | `src/automix/analysis/` | Análise espectral, `beat_this`/`librosa`, SSM + Novidade de Foote, estimativa tonal e separação de stems (`demucs-mlx`/`demucs`/DSP) |
 | `src/automix/ml/` | PyTorch `DifferentiableDJMixer`, `PsychoacousticMixLoss`, otimizador DDSP zero-shot, `TransitionPolicyNet` e trainer *self-supervised* |
 | `src/automix/planner/` | Sequenciador em grafo (Held-Karp / 2-opt), seletor de pares `(cue_out, cue_in)` e `AutoMixPlanner` |
-| `src/automix/reviewer/` | Auditor determinístico + Agente Revisor LLM via `ai-sdk-python` & Vercel AI Gateway com ferramentas DJ reais |
+| `src/automix/reviewer/` | Auditor determinístico + Agente Revisor LLM via `google-antigravity` (Google Gemini direto) com ferramentas DJ reais |
 | `src/automix/render/` | Renderizador multi-faixa com micro-crossfades de emenda, prévia das viradas e painel diagnóstico PNG |
 | `src/automix/io/` | Serialização JSON/YAML |
 | `src/automix/gui/` | AutoMix Studio API & Launcher: servidor FastAPI, streaming de áudio Range, waveforms RGB 3-bandas e launcher do app nativo macOS (`automix-gui`) |

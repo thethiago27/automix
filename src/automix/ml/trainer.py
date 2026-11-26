@@ -187,6 +187,8 @@ def infer_acoustic_style_target(
         return "echo_out"
     if creativity == "club" and abs(energy_jump) > 0.08 and perc_avg >= 0.35 and tiv_similarity < 0.65:
         return "filter_sweep"
+    if creativity == "subtle" and perc_avg < 0.25 and vocal_overlap <= 0.20:
+        return "crossfade"
 
     return "bass_swap"
 
